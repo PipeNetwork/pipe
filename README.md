@@ -68,7 +68,7 @@ credentials are saved before activation; resume an uncertain activation with
 `pipe credentials activate ID`.
 
 Configuration resolves explicit endpoint flags, `PIPE_CONTROL_API_URL`, the
-selected profile, then `https://api.pipedev.network/control-api`. Explicit existing
+selected profile, then `https://api.pipe.network/control-api`. Explicit existing
 endpoints remain unchanged. Storage discovers its gateway from the customer API;
 the current public S3 endpoint is `https://api.pipedev.network`.
 
@@ -577,7 +577,7 @@ credential-management permission requirements.
 ## First upload
 
 ```sh
-pipe profile create personal --control-api-url https://api.pipedev.network/control-api
+pipe profile create personal --control-api-url https://api.pipe.network/control-api
 pipe profile use personal
 pipe auth login --wallet /private/keypair.json --scope "account.read storage.read storage.write usage.read credentials.write"
 pipe payments config

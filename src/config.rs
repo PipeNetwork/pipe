@@ -262,12 +262,35 @@ impl ConfigStore {
 }
 
 pub fn default_api_url() -> &'static str {
-    "https://api.pipedev.network/control-api"
+    "https://api.pipe.network/control-api"
 }
 
 #[cfg(test)]
-mod rollback_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_profiles_use_the_public_api_and_keep_saved_endpoints() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.json");
+        let mut store = ConfigStore::load(path.to_str()).unwrap();
+        let (_, profile) = store.profile(None).unwrap();
+        assert_eq!(
+            profile.control_api_url,
+            "https://api.pipe.network/control-api"
+        );
+        assert_eq!(profile.s3_endpoint, None);
+
+        let saved = "https://compat.example/control-api";
+        store
+            .file
+            .profiles
+            .insert(DEFAULT_PROFILE.into(), Profile::new(saved));
+        store.save().unwrap();
+        let reloaded = ConfigStore::load(path.to_str()).unwrap();
+        assert_eq!(reloaded.profile(None).unwrap().1.control_api_url, saved);
+    }
+
     #[test]
     fn rollback_restores_explicit_endpoints_and_preserves_new_recovery_state() {
         let root = tempfile::tempdir().unwrap();
