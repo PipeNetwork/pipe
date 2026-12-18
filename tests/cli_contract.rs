@@ -315,9 +315,15 @@ async fn executable_headless_login_uses_private_machine_key_without_password() {
     ));
     success(pipe(root.path(), &["profile", "use", "test"]));
     let run_headless = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_pipe"))
+        let mut process = Command::new(env!("CARGO_BIN_EXE_pipe"));
+        // Linux detects a missing desktop from the environment below. Other
+        // platforms can still use their native stores, even in headless CI.
+        #[cfg(target_os = "linux")]
+        process.env_remove("PIPE_DISABLE_KEYRING");
+        #[cfg(not(target_os = "linux"))]
+        process.env("PIPE_DISABLE_KEYRING", "1");
+        process
             .current_dir(root.path())
-            .env_remove("PIPE_DISABLE_KEYRING")
             .env_remove("PIPE_CLI_SECRET_PASSWORD")
             .env_remove("PIPE_CLI_TOKEN")
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
