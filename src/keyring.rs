@@ -495,6 +495,8 @@ fn create_private_new(path: &Path, data: &[u8]) -> Result<bool> {
     };
     file.write_all(data)?;
     file.sync_all()?;
+    // As in atomic_private_write, only Unix supports opening the directory this way.
+    #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(true)
 }
