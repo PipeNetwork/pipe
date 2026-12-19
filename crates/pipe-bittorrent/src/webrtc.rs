@@ -13,7 +13,7 @@ use crate::stun::discover_reflexive_addr;
 use crate::swarm::{Swarm, SwarmNode};
 use crate::webseed::is_non_public_ip;
 use ed25519_dalek::{Signer as _, SigningKey};
-use pipe_pq::mldsa::{derive_mldsa_seed, PqDetachedSignature};
+use pipe_pq::mldsa::{PqDetachedSignature, PIPE_NODE_MLDSA_DOMAIN};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -407,7 +407,7 @@ fn sign_node_origin_headers(
 ) -> HeaderMap {
     let node_pk = hex::encode(signing_key.verifying_key().to_bytes());
     let ts_unix = chrono::Utc::now().timestamp();
-    let msg = format!("pipe-edge-origin-v1\n{node_pk}\n{route_id}\n{cache_key}\n{ts_unix}");
+    let msg = format!("pipe-edge-origin-v1\n{node_pk}\n{ts_unix}\n{route_id}\n{cache_key}");
     let sig_hex = hex::encode(signing_key.sign(msg.as_bytes()).to_bytes());
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -422,12 +422,17 @@ fn sign_node_origin_headers(
         HeaderName::from_static("x-pipe-node-sig"),
         HeaderValue::from_str(&sig_hex).unwrap(),
     );
-    let pq_seed = derive_mldsa_seed("pipe-bt-node-mldsa65-v1\n", &signing_key.to_bytes());
-    if let Ok(pq) = PqDetachedSignature::sign_mldsa65(&pq_seed, msg.as_bytes()) {
-        if let Ok(pq_json) = serde_json::to_string(&pq) {
-            if let Ok(val) = HeaderValue::from_str(&pq_json) {
-                headers.insert(HeaderName::from_static("x-pipe-node-pq-sig"), val);
-            }
+    if let Ok(pq) = PqDetachedSignature::sign_mldsa65_from_root(
+        PIPE_NODE_MLDSA_DOMAIN,
+        &signing_key.to_bytes(),
+        msg.as_bytes(),
+    ) {
+        if let (Ok(pk_val), Ok(sig_val)) = (
+            HeaderValue::from_str(&pq.pubkey_hex),
+            HeaderValue::from_str(&pq.signature_hex),
+        ) {
+            headers.insert(HeaderName::from_static("x-pipe-node-pq-pubkey"), pk_val);
+            headers.insert(HeaderName::from_static("x-pipe-node-pq-sig"), sig_val);
         }
     }
     headers
@@ -803,5 +808,49 @@ mod tests {
             "did not receive full model over WebRTC"
         );
         assert_eq!(hex::encode(Sha256::digest(&downloaded)), expected_sha);
+    }
+
+    #[test]
+    fn sign_node_origin_headers_matches_lattice_contract_and_fits_nginx_limits() {
+        use ed25519_dalek::{Signature, Verifier as _};
+        use pipe_pq::mldsa::{derive_mldsa_seed, mldsa65_pubkey_sha256, verify_mldsa65_hex};
+
+        let key = SigningKey::from_bytes(&[0x42; 32]);
+        let headers = sign_node_origin_headers(&key, "swarm-webrtc-poll", "poll");
+
+        let pk = headers.get("x-pipe-node-pubkey").unwrap().to_str().unwrap();
+        let ts = headers.get("x-pipe-node-ts").unwrap().to_str().unwrap();
+        let sig = headers.get("x-pipe-node-sig").unwrap().to_str().unwrap();
+        let pq_pk = headers
+            .get("x-pipe-node-pq-pubkey")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let pq_sig = headers.get("x-pipe-node-pq-sig").unwrap().to_str().unwrap();
+
+        // Every individual header must stay well below Nginx's default 8 KiB header-line buffer.
+        for (name, val) in &headers {
+            assert!(
+                name.as_str().len() + 2 + val.len() < 8192,
+                "header {name} exceeded 8 KiB: {} bytes",
+                val.len()
+            );
+        }
+
+        // Exact Lattice `verify_node_origin_headers` message layout.
+        let msg = format!("pipe-edge-origin-v1\n{pk}\n{ts}\nswarm-webrtc-poll\npoll");
+        let sig_bytes: [u8; 64] = hex::decode(sig).unwrap().try_into().unwrap();
+        key.verifying_key()
+            .verify(msg.as_bytes(), &Signature::from_bytes(&sig_bytes))
+            .expect("Ed25519 signature must match Lattice edge origin format");
+
+        // Exact ML-DSA-65 verification & unified PIPE_NODE_MLDSA_DOMAIN pin match.
+        verify_mldsa65_hex(pq_pk, pq_sig, msg.as_bytes())
+            .expect("ML-DSA-65 signature must verify over Lattice edge origin message");
+        let expected_fp =
+            mldsa65_pubkey_sha256(&derive_mldsa_seed(PIPE_NODE_MLDSA_DOMAIN, &key.to_bytes()))
+                .unwrap();
+        let actual_fp = hex::encode(Sha256::digest(hex::decode(pq_pk).unwrap()));
+        assert_eq!(actual_fp, expected_fp);
     }
 }
