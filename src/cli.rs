@@ -626,26 +626,26 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         );
         return match cli.command {
             Commands::Bt { command } => {
-                crate::bt::run(
+                Box::pin(crate::bt::run(
                     command,
                     api_url,
                     api_url_explicit,
                     cli.config.as_deref(),
                     cli.profile.as_deref(),
                     cli.json,
-                )
+                ))
                 .await
             }
             Commands::Models {
                 command: crate::models::Commands::Pull(args),
             } => {
-                crate::bt::run_pull(
+                Box::pin(crate::bt::run_pull(
                     *args,
                     api_url,
                     cli.config.as_deref(),
                     cli.profile.as_deref(),
                     cli.json,
-                )
+                ))
                 .await
             }
             _ => unreachable!(),

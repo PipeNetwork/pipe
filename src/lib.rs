@@ -45,7 +45,7 @@ pub async fn run_cli() -> anyhow::Result<()> {
     pipe_pq::tls::install_default();
     let cli = Cli::parse();
     let json = cli.json || matches!(cli.output, Some(output::Mode::Json | output::Mode::Jsonl));
-    match cli::run(cli).await {
+    match Box::pin(cli::run(cli)).await {
         Ok(()) => Ok(()),
         Err(error)
             if error.downcast_ref::<durable::ApplicationError>().is_some()

@@ -777,20 +777,27 @@ pub async fn run(
             output::print(&res, json_output)
         }
         Commands::Seed(args) => {
-            run_seed(
+            Box::pin(run_seed(
                 *args,
                 api_url,
                 api_url_explicit,
                 config_path,
                 profile_name,
                 json_output,
-            )
+            ))
             .await
         }
         Commands::Pull(args) => {
-            run_pull(*args, api_url, config_path, profile_name, json_output).await
+            Box::pin(run_pull(
+                *args,
+                api_url,
+                config_path,
+                profile_name,
+                json_output,
+            ))
+            .await
         }
-        Commands::Share(args) => run_share(*args, json_output).await,
+        Commands::Share(args) => Box::pin(run_share(*args, json_output)).await,
         Commands::Pack(args) => {
             let res = run_pack(args)?;
             output::print(&res, json_output)
@@ -800,7 +807,14 @@ pub async fn run(
             output::print(&res, json_output)
         }
         Commands::IndexHf(args) => {
-            let res = run_index_hf(args, api_url, config_path, profile_name, json_output).await?;
+            let res = Box::pin(run_index_hf(
+                args,
+                api_url,
+                config_path,
+                profile_name,
+                json_output,
+            ))
+            .await?;
             output::print(&res, json_output)
         }
         Commands::Status {
@@ -837,10 +851,10 @@ pub async fn run(
             output::print(&res, json_output)
         }
         Commands::CrossSeed(args) => {
-            let res = run_cross_seed_cli(args, api_url).await?;
+            let res = Box::pin(run_cross_seed_cli(args, api_url)).await?;
             output::print(&res, json_output)
         }
-        Commands::Proxy(args) => run_proxy_cli(args, api_url, json_output).await,
+        Commands::Proxy(args) => Box::pin(run_proxy_cli(args, api_url, json_output)).await,
         Commands::Leaderboard(args) => {
             let res = run_leaderboard_cli(args, api_url).await?;
             output::print(&res, json_output)
