@@ -659,6 +659,7 @@ fn is_dht_reply_packet(pkt: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

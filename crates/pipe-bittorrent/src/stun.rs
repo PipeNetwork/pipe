@@ -30,7 +30,7 @@ pub fn is_stun_binding_request(pkt: &[u8]) -> bool {
     }
     let attr_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
     // RFC 5389 §6: message length is a multiple of 4 and excludes the 20-byte header.
-    attr_len % 4 == 0 && 20 + attr_len == pkt.len()
+    attr_len.is_multiple_of(4) && 20 + attr_len == pkt.len()
 }
 
 /// Build an RFC 5389 Binding Success Response containing `XOR-MAPPED-ADDRESS` for `peer`.
@@ -101,7 +101,7 @@ pub fn parse_binding_response(pkt: &[u8], expected_tx_id: &[u8; 12]) -> Option<S
         return None;
     }
     let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    if msg_len % 4 != 0 || 20 + msg_len > pkt.len() {
+    if !msg_len.is_multiple_of(4) || 20 + msg_len > pkt.len() {
         return None;
     }
     if pkt[4..8] != STUN_MAGIC_COOKIE || &pkt[8..20] != expected_tx_id {

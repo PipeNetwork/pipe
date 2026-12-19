@@ -3362,7 +3362,7 @@ impl Swarm {
         let mut spawn_count = 0usize;
         let _ =
             self.active_webseed_workers
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     if cur >= worker_count {
                         spawn_count = 0;
                         None
@@ -3392,7 +3392,7 @@ impl Swarm {
                 }
                 if self
                     .counter
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                         (cur > cap).then_some(cur - 1)
                     })
                     .is_ok()
