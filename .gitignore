@@ -74,3 +74,9 @@ local_*
 !/docs/release/evidence/*.log
 
 !/docs/cli3-*.md
+!/docs/bittorrent-design.md
+!/docs/bittorrent-security-runbook.md
+!/deploy/sync-catalog-mirror.sh
+!/deploy/sync-curated-hf-models.sh
+!/scripts/check-bt-release-security.sh
+!/scripts/run-cross-repo-e2e.sh

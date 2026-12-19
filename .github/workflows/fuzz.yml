@@ -1,0 +1,62 @@
+name: Fuzz
+
+# Short cargo-fuzz (libFuzzer + AddressSanitizer) runs over every target in fuzz/. Not part of PR
+# CI: it needs nightly Rust and takes about 26 x the per-target time. Crashing inputs are uploaded
+# as the `fuzz-artifacts` artifact; reproduce one with
+#   cargo +nightly fuzz run <target> <file>
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds to fuzz each target"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.seconds || '300' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Verify fuzz lockfile
+        run: |
+          cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+          cargo fetch --manifest-path fuzz/Cargo.toml --locked
+      - name: Build fuzz targets
+        run: cargo fuzz build
+      - name: Run each fuzz target
+        shell: bash
+        run: |
+          failed=()
+          for t in $(cargo fuzz list); do
+            echo "::group::$t (${FUZZ_SECONDS}s)"
+            mkdir -p "fuzz/corpus/$t"
+            # fuzz/seeds/<target> is read-only seed input; new corpus entries go to fuzz/corpus/<target>.
+            if ! cargo fuzz run "$t" "fuzz/corpus/$t" "fuzz/seeds/$t" -- \
+                -max_total_time="$FUZZ_SECONDS" -timeout=10 -rss_limit_mb=2048 -print_final_stats=1; then
+              failed+=("$t")
+            fi
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::fuzz targets failed: ${failed[*]}"
+            exit 1
+          fi
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore

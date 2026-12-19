@@ -63,11 +63,13 @@ fn google_compute_engine_is_a_default_ssh_pair() {
     let home = tempfile::tempdir().unwrap();
     let ssh = home.path().join(".ssh");
     std::fs::create_dir(&ssh).unwrap();
+    // Legacy id_rsa pairs must NOT be auto-selected over modern Ed25519/ECDSA keys
     std::fs::write(ssh.join("id_rsa"), "private").unwrap();
+    std::fs::write(ssh.join("id_rsa.pub"), "ssh-rsa AAAA legacy\n").unwrap();
     let private = ssh.join("google_compute_engine");
     let public = ssh.join("google_compute_engine.pub");
     std::fs::write(&private, "private").unwrap();
-    std::fs::write(&public, "ssh-rsa AAAA test\n").unwrap();
+    std::fs::write(&public, "ssh-ed25519 AAAA test\n").unwrap();
     assert_eq!(default_public_identity_file_in(home.path()), Some(public));
     assert_eq!(default_identity_file_in(home.path()), Some(private));
 }

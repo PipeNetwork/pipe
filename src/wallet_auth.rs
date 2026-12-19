@@ -79,6 +79,24 @@ pub(crate) fn validate_session(session: &Session, scope: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const HDR_WALLET_PQ_ALG: &str = "x-pipe-wallet-pq-alg";
+pub(crate) const HDR_WALLET_PQ_PUBKEY: &str = "x-pipe-wallet-pq-pubkey";
+pub(crate) const HDR_WALLET_PQ_SIG: &str = "x-pipe-wallet-pq-sig";
+
+/// Sign a wallet authentication challenge message with the wallet's deterministic
+/// FIPS 204 `ML-DSA-65` key (`PIPE_WALLET_MLDSA_DOMAIN`).
+pub(crate) fn sign_wallet_challenge_pq(
+    signing: &ed25519_dalek::SigningKey,
+    message: &[u8],
+) -> Result<pipe_pq::mldsa::PqDetachedSignature> {
+    pipe_pq::mldsa::PqDetachedSignature::sign_mldsa65_from_root(
+        pipe_pq::mldsa::PIPE_WALLET_MLDSA_DOMAIN,
+        &signing.to_bytes(),
+        message,
+    )
+    .map_err(|e| anyhow::anyhow!("ML-DSA-65 wallet challenge signing failed: {e}"))
+}
+
 pub async fn login(
     client: &ControlClient,
     wallet_file: &str,
@@ -108,9 +126,13 @@ pub async fn login(
     let challenge: Challenge = serde_json::from_slice(&bounded_body(response, 16384).await?)?;
     validate(&challenge, &owner, scope, label)?;
     let signature = hex::encode(signing.sign(challenge.message.as_bytes()).to_bytes());
+    let pq_sig = sign_wallet_challenge_pq(&signing, challenge.message.as_bytes())?;
     let response = client
         .http
         .post(client.url("/v1/cli/auth/wallet/session"))
+        .header(HDR_WALLET_PQ_ALG, &pq_sig.algorithm)
+        .header(HDR_WALLET_PQ_PUBKEY, &pq_sig.pubkey_hex)
+        .header(HDR_WALLET_PQ_SIG, &pq_sig.signature_hex)
         .json(&json!({"challenge_id":challenge.challenge_id,"signature":signature}))
         .send()
         .await
@@ -159,5 +181,19 @@ mod tests {
         assert!(validate(&c, &owner, scope, "different device").is_err());
         c.expires_at += 1;
         assert!(validate(&c, &owner, scope, label).is_err());
+    }
+
+    #[test]
+    fn wallet_challenge_mldsa65_cosignature_verifies_and_rejects_tamper() {
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let msg = b"Pipe Platform authorization\ndomain: pipe-cli-v3\n";
+        let pq = sign_wallet_challenge_pq(&sk, msg).unwrap();
+        assert_eq!(pq.algorithm, pipe_pq::mldsa::ML_DSA_65_ALG);
+        assert_eq!(
+            pq.pubkey_sha256().unwrap(),
+            "ccb7fdf6ada3dc2b9805e483fa1443d9fb52321ed3d89902be5803108b8d303e"
+        );
+        pq.verify(msg).unwrap();
+        assert!(pq.verify(b"tampered challenge").is_err());
     }
 }

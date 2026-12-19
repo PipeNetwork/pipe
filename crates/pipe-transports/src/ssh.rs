@@ -5,7 +5,7 @@ use base64::{
 };
 use pipe_api::compute::Ssh;
 use sha2::{Digest, Sha256};
-use std::{net::IpAddr, path::Path, process::Stdio, time::Duration};
+use std::{net::IpAddr, path::Path, process::Stdio, sync::OnceLock, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 
 pub fn validate(connection: &Ssh) -> Result<&str> {
@@ -53,13 +53,9 @@ pub fn matching_key(line: &str, expected: &str) -> Result<(String, String)> {
     ensure!(
         matches!(
             parts[1],
-            "ssh-ed25519"
-                | "ssh-rsa"
-                | "ecdsa-sha2-nistp256"
-                | "ecdsa-sha2-nistp384"
-                | "ecdsa-sha2-nistp521"
+            "ssh-ed25519" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521"
         ),
-        "unsupported SSH host key type"
+        "unsupported or legacy SSH host key type (ssh-rsa is disabled; use Ed25519 or ECDSA)"
     );
     ensure!(parts[2].len() <= 16384, "SSH key exceeds bound");
     let blob = STANDARD
@@ -68,7 +64,7 @@ pub fn matching_key(line: &str, expected: &str) -> Result<(String, String)> {
     ensure!(blob.len() >= 4, "invalid SSH public key");
     let n = u32::from_be_bytes(blob[..4].try_into().unwrap()) as usize;
     ensure!(
-        blob.get(4..4 + n) == Some(parts[1].as_bytes()),
+        4usize.checked_add(n).and_then(|end| blob.get(4..end)) == Some(parts[1].as_bytes()),
         "SSH public key algorithm mismatch"
     );
     ensure!(
@@ -120,6 +116,54 @@ pub async fn scan(connection: &Ssh) -> Result<(String, String)> {
     anyhow::bail!("SSH host key conflicts with advertised fingerprint")
 }
 
+/// Query the local OpenSSH client once for supported post-quantum hybrid KEX algorithms,
+/// ordered from NIST FIPS 203 ML-KEM-768 hybrid down to NTRU Prime hybrid.
+fn supported_pq_kex() -> Option<&'static str> {
+    static PQ_KEX: OnceLock<Option<String>> = OnceLock::new();
+    PQ_KEX
+        .get_or_init(|| {
+            let out = std::process::Command::new("ssh")
+                .args(["-Q", "kex"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let available: std::collections::HashSet<&str> = text.lines().map(str::trim).collect();
+            let preferred = [
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512",
+                "sntrup761x25519-sha512@openssh.com",
+                "mlkem768nistp256-sha256",
+            ];
+            let chosen: Vec<&str> = preferred
+                .into_iter()
+                .filter(|alg| available.contains(alg))
+                .collect();
+            if chosen.is_empty() {
+                None
+            } else {
+                Some(chosen.join(","))
+            }
+        })
+        .as_deref()
+}
+
+/// Returns true when strict post-quantum SSH key exchange enforcement is enabled
+/// (`PIPE_SSH_REQUIRE_PQ_KEX=1`), refusing classical-only OpenSSH clients (<9.0).
+pub fn require_pq_ssh_kex() -> bool {
+    matches!(
+        std::env::var("PIPE_SSH_REQUIRE_PQ_KEX")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
 pub fn command(
     connection: &Ssh,
     alias: &str,
@@ -127,6 +171,29 @@ pub fn command(
     identity: Option<&Path>,
     remote: Option<&str>,
     batch: bool,
+) -> Result<Command> {
+    command_with_pq_policy(
+        connection,
+        alias,
+        known_hosts,
+        identity,
+        remote,
+        batch,
+        supported_pq_kex(),
+        require_pq_ssh_kex(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn command_with_pq_policy(
+    connection: &Ssh,
+    alias: &str,
+    known_hosts: &Path,
+    identity: Option<&Path>,
+    remote: Option<&str>,
+    batch: bool,
+    pq_kex: Option<&str>,
+    require_pq: bool,
 ) -> Result<Command> {
     validate(connection)?;
     ensure!(
@@ -179,11 +246,28 @@ pub fn command(
         "ConnectionAttempts=1",
         "-o",
         "ConnectTimeout=10",
+        "-o",
+        "Ciphers=chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
+        "-o",
+        "MACs=hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com",
+        "-o",
+        "HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp521,ecdsa-sha2-nistp384,ecdsa-sha2-nistp256",
     ])
     .arg("-o")
     .arg(format!("UserKnownHostsFile=\"{quoted}\""))
     .arg("-o")
     .arg(format!("HostKeyAlias={alias}"));
+    match pq_kex {
+        Some(kex) if !kex.trim().is_empty() => {
+            cmd.arg("-o").arg(format!("KexAlgorithms={kex}"));
+        }
+        _ if require_pq => {
+            anyhow::bail!(
+                "local OpenSSH client lacks post-quantum KEX (mlkem768x25519-sha256 / sntrup761x25519-sha512); upgrade to OpenSSH 9.9+ or unset PIPE_SSH_REQUIRE_PQ_KEX"
+            );
+        }
+        _ => {}
+    }
     if batch {
         cmd.args(["-o", "BatchMode=yes"]);
     }
@@ -247,8 +331,66 @@ mod tests {
             .collect();
         assert!(args.contains(&"StrictHostKeyChecking=yes"));
         assert!(args.contains(&"BatchMode=yes"));
+        assert!(args.contains(&"Ciphers=chacha20-poly1305@openssh.com,aes256-gcm@openssh.com"));
+        assert!(args.contains(&"MACs=hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com"));
+        assert!(args.contains(
+            &"HostKeyAlgorithms=ssh-ed25519,ecdsa-sha2-nistp521,ecdsa-sha2-nistp384,ecdsa-sha2-nistp256"
+        ));
         assert_eq!(args.last(), Some(&"echo $(remote-only)"));
         c.host_key_fingerprint = None;
         assert!(validate(&c).is_err());
+
+        // Legacy ssh-rsa host keys must be rejected
+        let mut rsa_blob = Vec::new();
+        for part in [b"ssh-rsa".as_slice(), &[1, 0, 1], &[0, 0x80, 1]] {
+            rsa_blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            rsa_blob.extend_from_slice(part);
+        }
+        let rsa_b64 = STANDARD.encode(&rsa_blob);
+        let rsa_fp = format!(
+            "SHA256:{}",
+            STANDARD_NO_PAD.encode(Sha256::digest(&rsa_blob))
+        );
+        assert!(matching_key(&format!("127.0.0.1 ssh-rsa {rsa_b64}"), &rsa_fp).is_err());
+    }
+
+    #[test]
+    fn ssh_pq_kex_strict_mode_enforces_mlkem_and_rejects_classical_only_openssh() {
+        let c = Ssh {
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "ubuntu".into(),
+            host_key_fingerprint: Some(format!("SHA256:{}", STANDARD_NO_PAD.encode([2; 32]))),
+        };
+        let pq_cmd = command_with_pq_policy(
+            &c,
+            "pipe-vm",
+            Path::new("/tmp/known_hosts"),
+            None,
+            Some("id"),
+            true,
+            Some("mlkem768x25519-sha256,sntrup761x25519-sha512"),
+            true,
+        )
+        .unwrap();
+        let pq_args: Vec<_> = pq_cmd
+            .as_std()
+            .get_args()
+            .map(|s| s.to_str().unwrap())
+            .collect();
+        assert!(pq_args.contains(&"KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512"));
+
+        let err = command_with_pq_policy(
+            &c,
+            "pipe-vm",
+            Path::new("/tmp/known_hosts"),
+            None,
+            Some("id"),
+            true,
+            None,
+            true,
+        )
+        .expect_err("strict PQ SSH mode must fail closed when OpenSSH lacks PQ KEX");
+        assert!(err.to_string().contains("post-quantum KEX"));
     }
 }

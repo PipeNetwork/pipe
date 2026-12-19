@@ -168,10 +168,15 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::platform::HostingCommands,
     },
-    /// Upload and publish models in your Models workspace.
+    /// Upload and publish models in your Models workspace, or pull public models over P2P.
     Models {
         #[command(subcommand)]
         command: crate::platform::ModelCommands,
+    },
+    /// Public open-weight BitTorrent seeding, pulling, canonical packing, and serverless DHT operations.
+    Bt {
+        #[command(subcommand)]
+        command: crate::bt::Commands,
     },
     Storage {
         #[command(subcommand)]
@@ -209,7 +214,8 @@ pub enum Commands {
         encrypt: bool,
         #[arg(
             long = "password-file",
-            help = "Read encryption password from a private file; otherwise prompt"
+            requires = "encrypt",
+            help = "Read encryption password from a private file; requires --encrypt"
         )]
         password: Option<String>,
         #[arg(long, help = "Resume a previously created multipart upload")]
@@ -222,7 +228,8 @@ pub enum Commands {
         decrypt: bool,
         #[arg(
             long = "password-file",
-            help = "Read decryption password from a private file; otherwise prompt"
+            requires = "decrypt",
+            help = "Read decryption password from a private file; requires --decrypt"
         )]
         password: Option<String>,
         #[arg(long)]
@@ -550,7 +557,8 @@ pub enum ObjectCommands {
         encrypt: bool,
         #[arg(
             long = "password-file",
-            help = "Read encryption password from a private file; otherwise prompt"
+            requires = "encrypt",
+            help = "Read encryption password from a private file; requires --encrypt"
         )]
         password: Option<String>,
         #[arg(long, help = "Resume a previously created multipart upload")]
@@ -563,7 +571,8 @@ pub enum ObjectCommands {
         decrypt: bool,
         #[arg(
             long = "password-file",
-            help = "Read decryption password from a private file; otherwise prompt"
+            requires = "decrypt",
+            help = "Read decryption password from a private file; requires --decrypt"
         )]
         password: Option<String>,
         #[arg(long)]
@@ -600,6 +609,47 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         Commands::Profile { command } => return profile_command(&cli, command).await,
         Commands::Config { command } => return config_command(&cli, command),
         _ => {}
+    }
+    // Public BitTorrent commands and `pipe models pull` never require Pipe login or hold secrets command_lock.
+    if matches!(
+        &cli.command,
+        Commands::Bt { .. }
+            | Commands::Models {
+                command: crate::models::Commands::Pull(_),
+            }
+    ) {
+        let api_url_explicit = cli.control_api_url.is_some() || cli.profile.is_some();
+        let api_url = crate::bt::resolve_api_url(
+            cli.control_api_url.as_deref(),
+            cli.config.as_deref(),
+            cli.profile.as_deref(),
+        );
+        return match cli.command {
+            Commands::Bt { command } => {
+                crate::bt::run(
+                    command,
+                    api_url,
+                    api_url_explicit,
+                    cli.config.as_deref(),
+                    cli.profile.as_deref(),
+                    cli.json,
+                )
+                .await
+            }
+            Commands::Models {
+                command: crate::models::Commands::Pull(args),
+            } => {
+                crate::bt::run_pull(
+                    *args,
+                    api_url,
+                    cli.config.as_deref(),
+                    cli.profile.as_deref(),
+                    cli.json,
+                )
+                .await
+            }
+            _ => unreachable!(),
+        };
     }
     let (mut store, name, profile) = context(&cli)?;
     let mut client = ControlClient::new(
@@ -834,7 +884,7 @@ pub async fn run(mut cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Profile { .. } | Commands::Config { .. } => unreachable!(),
+        Commands::Profile { .. } | Commands::Config { .. } | Commands::Bt { .. } => unreachable!(),
     }
 }
 
@@ -1305,12 +1355,8 @@ async fn s3_command(
             }
             CredentialCommands::Revoke { access_key_id } => {
                 validate_access_key(&access_key_id)?;
-                let active = client.active_s3_access_key()?;
                 let value = account::revoke_credential(client, &access_key_id).await?;
-                client.secrets.delete(&format!("s3:{access_key_id}"))?;
-                if active.as_deref() == Some(&access_key_id) {
-                    client.secrets.delete("s3_access_key")?;
-                }
+                client.delete_s3_credential(&access_key_id)?;
                 output::print(&value, json_output)
             }
             CredentialCommands::Create {
@@ -1321,7 +1367,10 @@ async fn s3_command(
                 mut permissions,
                 expires_at,
             } => {
-                let wallet = wallet.unwrap_or(client.current_wallet()?);
+                let wallet = match wallet {
+                    Some(wallet) => wallet,
+                    None => client.current_wallet()?,
+                };
                 if permissions.is_empty() {
                     permissions = vec!["read".into(), "write".into(), "list".into()];
                 }
@@ -1802,6 +1851,11 @@ async fn put_file_command(
     upload_id: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
+    if password.is_some() && !encrypt {
+        return Err(anyhow!(
+            "--password-file requires --encrypt; refusing to upload plaintext"
+        ));
+    }
     let (bucket, key) = remote_location(profile, destination)?;
     let s3 = s3_client(client, store, name, profile, S3Access::Write, Some(&bucket)).await?;
     let mut path = PathBuf::from(local);
@@ -1816,8 +1870,11 @@ async fn put_file_command(
         std::fs::create_dir_all(&directory)?;
         let spool = directory.join(format!("{identity}.enc"));
         let manifest = directory.join(format!("{identity}.json"));
-        let digest = hash_local(Path::new(local))?;
         if upload_id.is_some() {
+            let local_hash_path = PathBuf::from(local);
+            let digest = tokio::task::spawn_blocking(move || hash_local(&local_hash_path))
+                .await
+                .map_err(|e| anyhow!("local file hash task failed: {e}"))??;
             let saved: Value =
                 serde_json::from_slice(&std::fs::read(&manifest).map_err(|_| {
                     anyhow!(
@@ -1830,12 +1887,31 @@ async fn put_file_command(
                 ));
             }
         } else {
+            // Prompt BEFORE hashing & encrypting so a file modified while waiting for password
+            // input cannot produce a stale `source_hash` paired with newer ciphertext.
             let password = password_value(password, "Encryption password: ")?;
-            crypto::encrypt_file(Path::new(local), &spool, &password)?;
-            crate::keyring::atomic_private_write(
+            let local_enc_path = PathBuf::from(local);
+            let spool_enc_path = spool.clone();
+            let digest = tokio::task::spawn_blocking(move || -> Result<String> {
+                let before = std::fs::metadata(&local_enc_path)?;
+                let digest = hash_local(&local_enc_path)?;
+                crypto::encrypt_file(&local_enc_path, &spool_enc_path, &password)?;
+                let after = std::fs::metadata(&local_enc_path)?;
+                if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+                    let _ = std::fs::remove_file(&spool_enc_path);
+                    return Err(anyhow!("local file changed while encrypting"));
+                }
+                Ok(digest)
+            })
+            .await
+            .map_err(|e| anyhow!("encrypt file task failed: {e}"))??;
+            if let Err(err) = crate::keyring::atomic_private_write(
                 &manifest,
                 &serde_json::to_vec(&json!({"source_hash":digest}))?,
-            )?;
+            ) {
+                let _ = std::fs::remove_file(&spool);
+                return Err(err);
+            }
         }
         path = spool.clone();
         temporary = Some((spool, manifest));
@@ -1843,10 +1919,27 @@ async fn put_file_command(
     let upload_result = s3
         .put_file_resumable(&bucket, &key, &path, None, upload_id)
         .await;
-    if upload_result.is_ok() {
-        if let Some((spool, manifest)) = temporary {
-            std::fs::remove_file(spool)?;
-            std::fs::remove_file(manifest)?;
+    match &upload_result {
+        Ok(_) => {
+            if let Some((spool, manifest)) = temporary {
+                std::fs::remove_file(spool)?;
+                std::fs::remove_file(manifest)?;
+            }
+        }
+        Err(err) => {
+            // Clean up non-resumable encrypted spools (small single-PUT failures or failures
+            // before a multipart `upload_id` was created) so multi-GiB ciphertext does not leak.
+            if upload_id.is_none() {
+                if let Some((spool, manifest)) = temporary {
+                    let spool_len = std::fs::metadata(&spool).map(|m| m.len()).unwrap_or(0);
+                    let resumable = spool_len >= 8 * 1024 * 1024
+                        && format!("{err:#}").contains("resume with --upload-id ");
+                    if !resumable {
+                        let _ = std::fs::remove_file(spool);
+                        let _ = std::fs::remove_file(manifest);
+                    }
+                }
+            }
         }
     }
     upload_result.map_err(|error| explain_s3_write_error(error, &bucket))?;
@@ -1869,6 +1962,9 @@ async fn get_file_command(
     range: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
+    if password.is_some() && !decrypt {
+        return Err(anyhow!("--password-file requires --decrypt"));
+    }
     let (bucket, key) = remote_location(profile, remote)?;
     let s3 = s3_client(
         client,
@@ -1888,7 +1984,11 @@ async fn get_file_command(
     let target = PathBuf::from(local);
     let mut temporary = None;
     let output_path = if decrypt {
-        let temp = tempfile::NamedTempFile::new()?.into_temp_path();
+        let stage_dir = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let temp = tempfile::NamedTempFile::new_in(stage_dir)?.into_temp_path();
         let path = temp.to_path_buf();
         temporary = Some(temp);
         path
@@ -1909,8 +2009,15 @@ async fn get_file_command(
     };
     if decrypt {
         let password = password_value(password, "Decryption password: ")?;
-        let decrypt_result = crypto::decrypt_file(temporary.as_ref().unwrap(), &target, &password);
-        let _ = std::fs::remove_file(temporary.unwrap());
+        let temp_path = temporary.unwrap();
+        let src_dec = temp_path.to_path_buf();
+        let dst_dec = target.clone();
+        let decrypt_result = tokio::task::spawn_blocking(move || {
+            crypto::decrypt_file(&src_dec, &dst_dec, &password)
+        })
+        .await
+        .map_err(|e| anyhow!("decrypt file task failed: {e}"))?;
+        let _ = std::fs::remove_file(&temp_path);
         decrypt_result?;
     }
     output::print(
@@ -1920,19 +2027,82 @@ async fn get_file_command(
 }
 
 fn password_value(file: Option<&str>, prompt: &str) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
+    const MAX_PASSWORD_FILE_BYTES: u64 = 4096;
     let value = match file {
-        Some(file) => std::fs::read_to_string(file)?
-            .trim_end_matches(['\r', '\n'])
-            .to_owned(),
+        Some(file) => {
+            let path = Path::new(file);
+            let md = std::fs::symlink_metadata(path)
+                .with_context(|| format!("inspect password file {}", path.display()))?;
+            if md.file_type().is_symlink() || !md.is_file() {
+                return Err(anyhow!(
+                    "password file '{}' must be a regular non-symlink file",
+                    path.display()
+                ));
+            }
+            if md.len() > MAX_PASSWORD_FILE_BYTES {
+                return Err(anyhow!(
+                    "password file '{}' exceeds {} byte limit",
+                    path.display(),
+                    MAX_PASSWORD_FILE_BYTES
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if md.permissions().mode() & 0o077 != 0 {
+                    return Err(anyhow!(
+                        "password file '{}' permissions must be 0600 (currently {:04o})",
+                        path.display(),
+                        md.permissions().mode() & 0o777
+                    ));
+                }
+            }
+            let handle = std::fs::File::open(path)
+                .with_context(|| format!("open password file {}", path.display()))?;
+            let fmd = handle.metadata()?;
+            if !fmd.is_file() || fmd.len() > MAX_PASSWORD_FILE_BYTES {
+                return Err(anyhow!(
+                    "password file '{}' must be a regular file within size limit",
+                    path.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if fmd.dev() != md.dev() || fmd.ino() != md.ino() {
+                    return Err(anyhow!(
+                        "password file '{}' changed while opening",
+                        path.display()
+                    ));
+                }
+            }
+            let mut raw = zeroize::Zeroizing::new(Vec::new());
+            handle
+                .take(MAX_PASSWORD_FILE_BYTES + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 > MAX_PASSWORD_FILE_BYTES {
+                return Err(anyhow!(
+                    "password file '{}' exceeds {} byte limit",
+                    path.display(),
+                    MAX_PASSWORD_FILE_BYTES
+                ));
+            }
+            let text = zeroize::Zeroizing::new(
+                String::from_utf8(std::mem::take(&mut *raw))
+                    .context("password file must be valid UTF-8")?,
+            );
+            zeroize::Zeroizing::new(text.trim_end_matches(['\r', '\n']).to_owned())
+        }
         None => {
             output::require_input()?;
-            rpassword::prompt_password(prompt)?
+            zeroize::Zeroizing::new(rpassword::prompt_password(prompt)?)
         }
     };
     if value.is_empty() {
         return Err(anyhow!("password cannot be empty"));
     }
-    Ok(zeroize::Zeroizing::new(value))
+    Ok(value)
 }
 
 fn hash_local(path: &Path) -> Result<String> {
@@ -2003,7 +2173,7 @@ async fn rotate_credential(client: &ControlClient, access: &str, json_output: bo
     store_credential(client, &new)?;
     match account::revoke_credential(client, access).await {
         Ok(_) => {
-            client.secrets.delete(&format!("s3:{access}"))?;
+            client.delete_s3_credential(access)?;
             new["previous_revoked"] = json!(true);
         }
         Err(_) => {
@@ -2686,6 +2856,15 @@ fn destructive(command: &Commands) -> bool {
     if let Commands::Vm { command } = command {
         return crate::compute::vm_needs_confirmation(command);
     }
+    if let Commands::Bt { command } = command {
+        return crate::bt::needs_confirmation(command);
+    }
+    if let Commands::Models {
+        command: crate::models::Commands::Pull(args),
+    } = command
+    {
+        return args.turbo;
+    }
     matches!(
         command,
         Commands::Bucket {
@@ -2701,10 +2880,18 @@ fn destructive(command: &Commands) -> bool {
                 command: ObjectCommands::Delete { .. },
             },
         } | Commands::S3 {
-            command: S3Commands::Remove { .. } | S3Commands::RemoveBucket { .. },
+            command: S3Commands::Remove { .. }
+                | S3Commands::RemoveBucket { .. }
+                | S3Commands::Credential {
+                    command: CredentialCommands::Revoke { .. },
+                },
         } | Commands::Storage {
             command: StorageCommands::S3 {
-                command: S3Commands::Remove { .. } | S3Commands::RemoveBucket { .. },
+                command: S3Commands::Remove { .. }
+                    | S3Commands::RemoveBucket { .. }
+                    | S3Commands::Credential {
+                        command: CredentialCommands::Revoke { .. },
+                    },
             },
         } | Commands::Payments {
             command: PaymentCommands::Pay { .. }
@@ -2950,5 +3137,41 @@ mod tests {
             ("unknown_outcome", 8)
         );
         assert!(unknown.downcast_ref::<crate::s3::S3Error>().is_some());
+    }
+
+    #[test]
+    fn turbo_pull_requires_confirmation_across_bt_and_models_commands() {
+        let bt_turbo = Cli::try_parse_from([
+            "pipe",
+            "--yes",
+            "bt",
+            "pull",
+            "Qwen/Qwen3-32B-GGUF",
+            "--quant",
+            "Q4_K_M",
+            "--turbo",
+            "--max-spend",
+            "2.00",
+        ])
+        .unwrap();
+        assert!(bt_turbo.yes);
+        assert!(destructive(&bt_turbo.command));
+
+        let models_turbo = Cli::try_parse_from([
+            "pipe",
+            "models",
+            "pull",
+            "Qwen/Qwen3-32B-GGUF",
+            "--turbo",
+            "--max-spend",
+            "2.00",
+        ])
+        .unwrap();
+        assert!(!models_turbo.yes);
+        assert!(destructive(&models_turbo.command));
+
+        let models_free =
+            Cli::try_parse_from(["pipe", "models", "pull", "Qwen/Qwen3-32B-GGUF"]).unwrap();
+        assert!(!destructive(&models_free.command));
     }
 }

@@ -1,0 +1,37 @@
+[package]
+name = "pipe-wasm"
+version = "3.0.0-rc.3"
+edition = "2021"
+publish = false
+description = "Sandboxed Wasmtime multi-program runtime and host-accelerated ABI for selective Pipe Node workloads"
+
+[dependencies]
+bytes = "1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+pipe-bittorrent = { path = "../pipe-bittorrent" }
+pipe-pq = { path = "../pipe-pq" }
+rand = "0.8"
+reed-solomon-erasure = "6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.6"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "sync", "time"] }
+url = "2"
+wasmtime = { version = "48.0.11", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+# Per-thread CPU clock (`CLOCK_THREAD_CPUTIME_ID`) for the workload CPU governor.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"

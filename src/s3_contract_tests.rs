@@ -486,7 +486,13 @@ async fn resume_without_manifest_reuploads_same_size_parts() {
         .await
         .unwrap();
     let requests = server.received_requests().await.unwrap();
-    let parts: Vec<_> = requests.iter().filter(|r| r.method == "PUT").collect();
+    let mut parts: Vec<_> = requests.iter().filter(|r| r.method == "PUT").collect();
+    parts.sort_by_key(|r| {
+        r.url
+            .query_pairs()
+            .find_map(|(k, v)| (k == "partNumber").then(|| v.parse::<u32>().ok()).flatten())
+            .unwrap_or(0)
+    });
     assert_eq!(parts[0].body.len(), MULTIPART_PART_SIZE);
     assert_eq!(parts[1].body.len(), 91);
     assert_eq!(parts[0].body, data[..MULTIPART_PART_SIZE]);

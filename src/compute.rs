@@ -562,13 +562,21 @@ pub async fn run(c: &ControlClient, cmd: Commands, j: bool) -> Result<()> {
                     std::fs::File::open(&file)?
                         .take(16385)
                         .read_to_string(&mut key)?;
+                    let trimmed_key = key.trim();
+                    ensure!(
+                        !trimmed_key.starts_with("ssh-rsa ") && !trimmed_key.starts_with("ssh-dss "),
+                        "legacy ssh-rsa/ssh-dss keys are disabled; use Ed25519 (ssh-ed25519), ECDSA, or FIDO/SK keys"
+                    );
                     ensure!(
                         key.len() <= 16384
-                            && key.trim().lines().count() == 1
-                            && (key.starts_with("ssh-") || key.starts_with("ecdsa-")),
-                        "file must contain one OpenSSH public key"
+                            && trimmed_key.lines().count() == 1
+                            && (trimmed_key.starts_with("ssh-ed25519 ")
+                                || trimmed_key.starts_with("ecdsa-sha2-")
+                                || trimmed_key.starts_with("sk-ssh-ed25519@openssh.com ")
+                                || trimmed_key.starts_with("sk-ecdsa-sha2-nistp256@openssh.com ")),
+                        "file must contain one allowed OpenSSH public key (ssh-ed25519, ecdsa-sha2-*, or FIDO/SK)"
                     );
-                    keys.push(key.trim().into());
+                    keys.push(trimmed_key.into());
                 }
                 return submit(
                     c,
@@ -1071,7 +1079,7 @@ fn default_public_identity_file_in(home: &Path) -> Option<PathBuf> {
 }
 
 fn default_identity_candidates(home: &Path) -> Vec<PathBuf> {
-    ["id_ed25519", "id_ecdsa", "id_rsa", "google_compute_engine"]
+    ["id_ed25519", "id_ecdsa", "google_compute_engine"]
         .into_iter()
         .map(|name| home.join(".ssh").join(name))
         .collect()

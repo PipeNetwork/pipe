@@ -1,0 +1,35 @@
+# Multi-stage non-root container for running a Pipe BitTorrent open-weight seeder node.
+# Recommended production invocation:
+#   docker run -d --name pipe-bt-seeder --read-only --tmpfs /tmp \
+#     --cap-drop=ALL --security-opt=no-new-privileges \
+#     -p 6881:6881/tcp -p 6881:6881/udp -p 6882:6882/tcp -v pipe-bt-data:/data \
+#     pipe-bt-seeder --storage-budget 250GB --max-upload 10MB/s --port 6881 --no-upnp
+FROM rust:1.98-slim-bookworm AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release --bin pipe
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 pipe \
+    && useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin pipe \
+    && mkdir -p /data \
+    && chown -R 10001:10001 /data \
+    && chmod 0700 /data
+
+COPY --from=builder /src/target/release/pipe /usr/local/bin/pipe
+USER 10001:10001
+ENV PIPE_BT_DATA_DIR=/data
+EXPOSE 6881/tcp 6881/udp 6882/tcp
+VOLUME ["/data"]
+
+HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["/usr/local/bin/pipe", "bt", "status", "--require-running", "--json"]
+
+ENTRYPOINT ["/usr/local/bin/pipe", "bt", "seed"]
+CMD ["--storage-budget", "250GB", "--max-upload", "10MB/s", "--port", "6881"]

@@ -52,6 +52,12 @@ jobs:
         run: cargo fmt --all --check
       - name: Verify pinned contracts
         run: python scripts/cli-coverage.py --check
+      - name: Verify BitTorrent & Post-Quantum release security gate
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash scripts/check-bt-release-security.sh
+          python3 scripts/test-setup-bt-swarm.py
       - name: Verify publication safeguards
         run: python scripts/test-release-qualification.py
       - name: Native tests

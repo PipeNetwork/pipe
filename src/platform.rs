@@ -129,8 +129,7 @@ pub async fn credentials(client: &ControlClient, cmd: CredentialCommands, j: boo
                 &op["requestBody"]["content"]["application/json"]["schema"],
                 &body,
             )?;
-            client.secrets.set("storage-probe", "ready")?;
-            client.secrets.delete("storage-probe")?;
+            client.secrets.probe_writable()?;
             let value = client.post("/v1/cli/credentials", body).await?;
             validate_response("platformCliCreateCredential", "200", &value)?;
             let mut granted: Vec<&str> = value["scopes"]

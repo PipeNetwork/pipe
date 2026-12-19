@@ -85,6 +85,7 @@ fn redact(value: &mut Value) {
                         | "authorization"
                         | "device_code"
                         | "token"
+                        | "lease_token"
                         | "api_key"
                         | "accept_token"
                         | "accept_url"
@@ -173,7 +174,7 @@ mod tests {
     use super::*;
     #[test]
     fn secrets_are_removed_recursively() {
-        let mut value = serde_json::json!({"items":[{"secret_access_key":"secret","access_token":"token","name":"safe"}],"refresh_token":"refresh","accept_token":"invitation","accept_url":"https://fixture.test/invite/secret"});
+        let mut value = serde_json::json!({"items":[{"secret_access_key":"secret","access_token":"token","lease_token":"pbt_lease_secret","name":"safe"}],"refresh_token":"refresh","accept_token":"invitation","accept_url":"https://fixture.test/invite/secret"});
         redact(&mut value);
         assert_eq!(value, serde_json::json!({"items":[{"name":"safe"}]}));
     }

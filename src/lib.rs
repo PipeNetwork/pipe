@@ -5,6 +5,7 @@ mod doctor;
 mod account;
 mod account_keys;
 mod auth;
+mod bt;
 mod cli;
 mod compute;
 mod compute_journal;
@@ -41,6 +42,7 @@ use clap::Parser;
 pub use cli::Cli;
 
 pub async fn run_cli() -> anyhow::Result<()> {
+    pipe_pq::tls::install_default();
     let cli = Cli::parse();
     let json = cli.json || matches!(cli.output, Some(output::Mode::Json | output::Mode::Jsonl));
     match cli::run(cli).await {

@@ -840,7 +840,10 @@ create/rotate are the explicit exceptions for a newly issued S3 secret. Object
 list emits one JSON document per page. Failed commands return a nonzero exit
 status; JSON mode includes an error document. Progress and recovery notices go
 to stderr. HTTPS is mandatory for configured endpoints, except loopback HTTP
-for local testing. Redirects are disabled.
+for local testing, and uses `aws-lc-rs` with post-quantum hybrid `X25519MLKEM768`
+key exchange and 256-bit-only AEAD cipher suites (`AES-256-GCM`, `ChaCha20-Poly1305`).
+Pipe BitTorrent manifests, heartbeats, and Edge CDN policies/envelopes carry hybrid
+`Ed25519 + FIPS 204 ML-DSA-65` signatures. Redirects are disabled.
 
 ```sh
 cargo fmt --check
@@ -870,3 +873,72 @@ retain their current state, including unresolved payment and transfer records.
 report with platform availability flags, client version, OS, architecture and
 journal file sizes. It excludes tokens, account identifiers and journal contents. Client
 telemetry is off; the report is never uploaded automatically.
+
+## Public open-weight models over BitTorrent (`pipe bt`)
+
+Pipe uses S3 for private customer data and paid storage workspaces, and a pure-Rust
+Hybrid BitTorrent v1+v2 (**BEP-52** + **BEP-47** + **BEP-29 uTP** + **BEP-5/44 DHT** +
+**BEP-19 WebSeeds**) stack for public open-weight models. Public BitTorrent commands
+require no Pipe login and store state in an isolated data directory (`PIPE_BT_DATA_DIR`,
+defaulting to the platform local data dir under `pipe/bt`), never touching Pipe
+credentials or holding the secret store lock. See [bittorrent-design.md](docs/bittorrent-design.md).
+
+```sh
+# Pull a public model via P2P + automatic Pipe/HF WebSeed fallback (no login required)
+# `--quant` selects GGUF/safetensors weights case-insensitively plus companion config/tokenizer files,
+# and prints ready-to-run `llama-server` / `vllm serve` launch snippets on completion.
+pipe models pull Qwen/Qwen3-32B-GGUF --quant Q4_K_M --seed --max-upload 5MB
+
+# Delegate storage & bandwidth with the interactive setup wizard (or --no-input flags, presets, IPv6 bind)
+pipe bt init --preset gguf --bind ::
+pipe bt seed
+
+# Standalone / API-independent mode (works even without api.pipedev.network)
+pipe bt pack ./my-mlx-model --name acme/my-mlx-model
+pipe bt verify ./my-mlx-model --torrent my-model.pipe.torrent
+pipe bt index-hf Qwen/Qwen3-0.6B-FP8 --out-dir ./torrents
+pipe bt seed --standalone --storage-budget 250GB --torrent-dir ./torrents
+pipe models pull acme/coder-7b --dht
+
+# Zero-copy SHA-256 cross-seeding of existing local HF/MLX/Ollama/LM Studio caches
+pipe bt cross-seed --auto --dry-run
+pipe bt cross-seed --auto --daemon
+
+# Seedbox handoff (qBittorrent / Transmission / aria2c)
+pipe bt seed --storage-budget 500GB --watch-dir /srv/torrents/watch --no-p2p
+
+# Drop-in local HF_ENDPOINT proxy for transformers, vllm, and mlx_lm
+pipe bt proxy --addr 127.0.0.1:8081
+export HF_ENDPOINT=http://127.0.0.1:8081
+
+# Local daemon control over Unix domain socket (Linux/macOS) or named pipe (Windows)
+pipe bt status --output json
+pipe bt pin acme/coder-7b
+pipe bt unpin acme/coder-7b
+pipe bt prune --delisted --yes
+pipe bt scrub acme/coder-7b     # re-hash on disk now (nodes also do it every 14 days)
+pipe bt stop
+
+# Optional Paid USDC Turbo WebSeed & free LovePIPE (5x RPM + 50% Turbo discount) leases
+# BitTorrent P2P is always free and uncapped; leases accelerate Pipe WebSeed hydration
+pipe bt lease pricing
+pipe bt lease boost                                            # uses Pipe login (or --wallet-key keypair.json)
+pipe bt lease create --size 50GB --max-spend 1.00 --yes        # Pipe USDC credit (0 ms) or x402 USDC
+pipe bt lease status
+pipe models pull acme/coder-7b --turbo --max-spend 1.00 --yes  # non-interactive CI / GPU cluster friendly
+pipe bt proxy --addr 127.0.0.1:8081 --lease "$PIPE_BT_LEASE"
+pipe bt lease clear
+```
+
+Paid and PIPE Boost lease tokens are stored with `0600` permissions in `<data_dir>/lease.json`,
+never embedded into `.torrent` files, and sent strictly to the matching Pipe API origin (never
+forwarded to third-party WebSeeds or cross-origin redirects). When running `pipe bt seed` connected
+to the Pipe network (i.e. without `--standalone`), the node also automatically launches Pipe's
+zero-config HTTP/2 (`h2c`) Edge CDN plane on port `6882` (carving up to 20% / 50 GiB max of the
+same storage budget and sharing the upload rate limiter) to serve witness-signed public Solana RPC
+reads, REST APIs, and 1-to-N gRPC fan-out streams alongside open-weight models and Solana snapshots
+(opt out with `--no-edge`, or override with `--edge-port` / `--edge-cache-budget`). Built-in static
+catalog failover mirrors are enabled automatically when targeting `api.pipedev.network` (opt out via
+`--no-default-mirrors`). Always-on container, service, curated HF index sync, and witness setup
+templates live under `deploy/` (`Dockerfile.bt-seeder`, `pipe-bt-seed.service`,
+`network.pipe.bt-seeder.plist`, `sync-curated-hf-models.sh`) and `scripts/setup-bt-swarm.py`.

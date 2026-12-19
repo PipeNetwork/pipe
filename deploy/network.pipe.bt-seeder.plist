@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>network.pipe.bt-seeder</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/pipe</string>
+    <string>bt</string>
+    <string>seed</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>Umask</key>
+  <integer>63</integer>
+  <!-- Replace /Users/REPLACE_WITH_USER with your home directory so logs stay user-private (never /tmp). -->
+  <key>StandardOutPath</key>
+  <string>/Users/REPLACE_WITH_USER/Library/Logs/pipe-bt-seeder.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/REPLACE_WITH_USER/Library/Logs/pipe-bt-seeder.err.log</string>
+</dict>
+</plist>

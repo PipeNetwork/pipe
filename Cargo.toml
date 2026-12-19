@@ -2,10 +2,15 @@
 name = "pipe"
 version = "3.0.0-rc.3"
 edition = "2021"
+publish = false
 
 [dependencies]
 pipe-api = { path = "crates/pipe-api" }
+pipe-bittorrent = { path = "crates/pipe-bittorrent" }
+pipe-edge = { path = "crates/pipe-edge" }
+pipe-pq = { path = "crates/pipe-pq" }
 pipe-transports = { path = "crates/pipe-transports" }
+pipe-wasm = { path = "crates/pipe-wasm" }
 aes-gcm = "0.10"
 anyhow = "1"
 argon2 = "0.5"
@@ -18,15 +23,15 @@ fs2 = "0.4"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 dirs = "5"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 indicatif = "0.17"
-keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native"] }
 percent-encoding = "2.3"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "stream"] }
 rpassword = "7"
 quick-xml = { version = "0.41", features = ["serialize", "overlapped-lists"] }
 serde = { version = "1", features = ["derive"] }
@@ -43,7 +48,8 @@ tempfile = "3"
 jsonschema = { version = "=0.48.5", default-features = false }
 
 [workspace]
-members = [".", "crates/pipe-api", "crates/pipe-transports"]
+members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-pq", "crates/pipe-transports", "crates/pipe-wasm"]
+exclude = ["fuzz"]
 resolver = "2"
 
 [dev-dependencies]

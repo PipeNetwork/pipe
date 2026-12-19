@@ -1,0 +1,32 @@
+# Curated Public Open-Weight Hugging Face Repositories for Pipe BitTorrent (`pipe-bt-v1`)
+#
+# Format: `org/repo` or `org/repo@revision` (defaults to `main`).
+# Blank lines and `#` comments are ignored.
+# Sync with:
+#   PIPE_CLI_TOKEN=<witness_submit_token> ./deploy/sync-curated-hf-models.sh --submit
+# Preview without network I/O:
+#   ./deploy/sync-curated-hf-models.sh --dry-run
+
+# --- Compact & Edge LLMs (Apache-2.0 / MIT) ---
+Qwen/Qwen2.5-0.5B-Instruct-GGUF
+Qwen/Qwen2.5-1.5B-Instruct-GGUF
+Qwen/Qwen2.5-3B-Instruct-GGUF
+Qwen/Qwen2.5-7B-Instruct-GGUF
+Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
+Qwen/Qwen2.5-Coder-14B-Instruct-GGUF
+Qwen/Qwen3-0.6B-FP8
+Qwen/Qwen3-4B-GGUF
+Qwen/Qwen3-8B-GGUF
+Qwen/Qwen3-32B-GGUF
+HuggingFaceTB/SmolLM2-1.7B-Instruct-GGUF
+
+# --- Reasoning & Coding Open-Weight Models ---
+deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+deepseek-ai/DeepSeek-R1-Distill-Qwen-14B
+deepseek-ai/DeepSeek-R1-Distill-Qwen-32B
+mistralai/Mistral-7B-Instruct-v0.3
+
+# --- Embeddings & Speech (Apache-2.0 / MIT) ---
+nomic-ai/nomic-embed-text-v1.5-GGUF
+BAAI/bge-m3
+openai/whisper-large-v3-turbo

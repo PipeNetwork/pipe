@@ -46,10 +46,12 @@ fn local_storage(c: &ControlClient) -> Result<Value> {
     }))
 }
 pub async fn run(c: &ControlClient, export: Option<&Path>, j: bool) -> Result<()> {
+    let bt_diag = crate::bt::doctor_summary().await;
     if export.is_none() {
         let local = local_storage(c)?;
         let mut remote = c.get("/v1/cli/capabilities").await?;
         remote["local_storage"] = local;
+        remote["local_bittorrent"] = bt_diag;
         return output::print(&remote, j);
     }
     let destination = export.unwrap();
@@ -58,10 +60,12 @@ pub async fn run(c: &ControlClient, export: Option<&Path>, j: bool) -> Result<()
         "diagnostic destination already exists"
     );
     let status = match c.get("/v1/cli/capabilities").await {
-        Ok(v) => json!({"capabilities":capabilities(&v),"local_storage":local_storage(c)?}),
+        Ok(v) => {
+            json!({"capabilities":capabilities(&v),"local_storage":local_storage(c)?,"local_bittorrent":bt_diag})
+        }
         Err(e) => {
             let (code, exit) = crate::error::classification(&e);
-            json!({"error_code":code,"exit_status":exit,"local_storage":local_storage(c)?})
+            json!({"error_code":code,"exit_status":exit,"local_storage":local_storage(c)?,"local_bittorrent":bt_diag})
         }
     };
     let mut journals = Vec::new();

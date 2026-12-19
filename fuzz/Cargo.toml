@@ -1,0 +1,220 @@
+[package]
+name = "pipe-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+description = "cargo-fuzz harnesses for Pipe's network-facing parsers (run with `cargo +nightly fuzz run <target>` from pipe/)"
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pipe-bittorrent = { path = "../crates/pipe-bittorrent", features = ["fuzzing"] }
+pipe-edge = { path = "../crates/pipe-edge" }
+pipe-wasm = { path = "../crates/pipe-wasm" }
+pipe-pq = { path = "../crates/pipe-pq" }
+bytes = "1"
+ed25519-dalek = "2"
+hex = "0.4"
+http = "1"
+percent-encoding = "2.3"
+# The shipped `pipe` binary enables `arbitrary_precision` workspace-wide; mirror it so JSON
+# number handling here matches production (the fuzz crate is its own workspace).
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util"] }
+url = "2"
+
+# Standalone workspace: never part of `cargo test --workspace` in pipe/.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "bencode"
+path = "fuzz_targets/bencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bencode_canonical"
+path = "fuzz_targets/bencode_canonical.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_handshake"
+path = "fuzz_targets/peer_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_message_stream"
+path = "fuzz_targets/peer_message_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_message_decode"
+path = "fuzz_targets/peer_message_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ext_handshake"
+path = "fuzz_targets/ext_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ut_metadata"
+path = "fuzz_targets/ut_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipe_id_proof"
+path = "fuzz_targets/pipe_id_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pex"
+path = "fuzz_targets/pex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht_krpc"
+path = "fuzz_targets/dht_krpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bep44_pointer"
+path = "fuzz_targets/bep44_pointer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utp_packet"
+path = "fuzz_targets/utp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "torrent"
+path = "fuzz_targets/torrent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet"
+path = "fuzz_targets/magnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalog_json"
+path = "fuzz_targets/catalog_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "model_manifest_json"
+path = "fuzz_targets/model_manifest_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nat_pmp"
+path = "fuzz_targets/nat_pmp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "upnp"
+path = "fuzz_targets/upnp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webseed_url"
+path = "fuzz_targets/webseed_url.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_jsonrpc"
+path = "fuzz_targets/edge_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_http_path"
+path = "fuzz_targets/edge_http_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_gateway_header"
+path = "fuzz_targets/edge_gateway_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_gateway_credential"
+path = "fuzz_targets/edge_gateway_credential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_envelope_headers"
+path = "fuzz_targets/edge_envelope_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edge_policy_json"
+path = "fuzz_targets/edge_policy_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wasm_assignment_bundle"
+path = "fuzz_targets/wasm_assignment_bundle.rs"
+test = false
+doc = false
+bench = false

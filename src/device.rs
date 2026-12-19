@@ -33,8 +33,7 @@ pub(crate) async fn login_for_account(
     expected: Option<&Session>,
 ) -> Result<Value> {
     // Verify storage is usable before issuing any remote session.
-    client.secrets.set("storage-probe", "ready")?;
-    client.secrets.delete("storage-probe")?;
+    client.secrets.probe_writable()?;
     let response = client
         .http
         .post(client.url("/v1/cli/auth/device"))

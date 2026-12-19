@@ -2,16 +2,20 @@
 use crate::{auth::ControlClient, error::ApiError, output};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
+use futures_util::{stream, StreamExt, TryStreamExt};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    collections::HashMap,
+    fs::{self, OpenOptions},
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -19,6 +23,9 @@ const PART_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = PART_BYTES * 10_000;
 const MAX_FILES: usize = 2048;
 const MAX_CARD_BYTES: usize = 128 * 1024;
+const DEFAULT_UPLOAD_PART_CONCURRENCY: usize = 6;
+const MAX_UPLOAD_PART_CONCURRENCY: usize = 16;
+const PART_UPLOAD_MAX_ATTEMPTS: usize = 3;
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -39,6 +46,8 @@ pub enum Commands {
     },
     /// Upload a model directory into the workspace. It appears under Your models immediately.
     Upload(Box<Upload>),
+    /// Pull a public open-weight model over Pipe BitTorrent P2P + WebSeed fallback (no login required).
+    Pull(Box<crate::bt::PullArgs>),
     /// Queue verification for a sealed revision.
     Verify { model: Uuid, revision: Uuid },
     /// Point a tag at a verified revision. `latest` becomes the workspace's published revision.
@@ -102,6 +111,16 @@ pub async fn run(client: &ControlClient, command: Commands, json_output: bool) -
         Commands::Upload(request) => {
             client.authorize_model_writes(false).await?;
             output::print(&upload(client, *request).await?, json_output)
+        }
+        Commands::Pull(args) => {
+            crate::bt::run_pull(
+                *args,
+                client.profile.control_api_url.clone(),
+                None,
+                None,
+                json_output,
+            )
+            .await
         }
         Commands::Verify { model, revision } => {
             client.authorize_model_writes(false).await?;
@@ -181,18 +200,29 @@ pub struct Upload {
     /// Publish the revision after verification. This waits for verification.
     #[arg(long)]
     publish: bool,
+    /// Mark a new model as public open-weight so every published tag automatically joins the Pipe BitTorrent swarm.
+    /// Immutable once created; cannot be applied to an existing private model.
+    #[arg(long)]
+    public: bool,
     #[arg(long, default_value = "latest")]
     tag: String,
     /// Seconds to wait when `--wait` or `--publish` is set.
     #[arg(long, default_value_t = 600)]
     timeout: u64,
+    /// Concurrent 32 MiB part uploads (1–16, default 6).
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u16).range(1..=16)
+    )]
+    upload_concurrency: Option<u16>,
 }
 
 async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
     validate_slug(&request.namespace, "namespace")?;
     validate_slug(&request.name, "name")?;
     ensure!(
-        !["pipe", "pipenetwork", "admin", "api", "models"].contains(&request.namespace.as_str()),
+        !["pipe", "pipenetwork", "admin", "api", "models", "swarm"]
+            .contains(&request.namespace.as_str()),
         "this namespace is reserved"
     );
     ensure!(
@@ -204,7 +234,12 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
     let hardware = hardware(&request)?;
     let card = match &request.card {
         Some(path) => {
-            let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            use std::io::Read;
+            let file = fs::File::open(path).with_context(|| format!("read {}", path.display()))?;
+            let mut bytes = Vec::new();
+            file.take((MAX_CARD_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("read {}", path.display()))?;
             ensure!(bytes.len() <= MAX_CARD_BYTES, "model card exceeds 128 KiB");
             String::from_utf8(bytes).context("model card must be UTF-8")?
         }
@@ -228,20 +263,49 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
         _ => bail!("an adapter base needs --base-model, --base-revision, and --base-manifest"),
     };
 
+    let is_single_file = request.path.is_file();
     let (paths, skipped_hidden) = collect(&request.path)?;
     let mlx = request.mlx || mlx_package(&paths);
-    let mut files = Vec::with_capacity(paths.len());
-    for (path, local, size) in &paths {
-        if client.progress {
-            eprintln!("Hashing {path}");
-        }
-        let sha256 = sha256_file(local)?;
-        files.push(ModelFile {
-            path: path.clone(),
-            size_bytes: *size,
-            sha256,
-        });
-    }
+    let upload_concurrency = request
+        .upload_concurrency
+        .map(usize::from)
+        .unwrap_or(DEFAULT_UPLOAD_PART_CONCURRENCY)
+        .clamp(1, MAX_UPLOAD_PART_CONCURRENCY);
+    let hash_concurrency = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let progress = client.progress;
+    let hashed_files: Vec<HashedFile> = stream::iter(paths.iter().cloned())
+        .map(|(path, local, _)| async move {
+            if progress {
+                eprintln!("Hashing {path}");
+            }
+            let lp = local.clone();
+            let (actual_size, sha256, dev_ino) =
+                tokio::task::spawn_blocking(move || hash_file_nofollow(&lp))
+                    .await
+                    .map_err(|e| anyhow!("hash task failed: {e}"))??;
+            if is_single_file {
+                ensure!(
+                    actual_size > 0 && actual_size <= MAX_FILE_BYTES,
+                    "GGUF file is empty or too large"
+                );
+            }
+            Ok::<_, anyhow::Error>((
+                ModelFile {
+                    path,
+                    size_bytes: actual_size,
+                    sha256,
+                },
+                local,
+                dev_ino,
+            ))
+        })
+        .buffered(hash_concurrency)
+        .try_collect()
+        .await?;
+    let files: Vec<ModelFile> = hashed_files.iter().map(|(f, _, _)| f.clone()).collect();
     check_package(&files, base.is_some(), mlx)?;
     let formats = formats_of(&files, mlx);
     let runtimes = match &request.runtime {
@@ -249,10 +313,17 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
         None if mlx => vec!["mlx".into()],
         None => Vec::new(),
     };
-    let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&files)?));
+    let visibility = if request.public { "public" } else { "private" };
+    let base_revision_fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&json!({
+        "files": files,
+        "card": card,
+        "hardware": hardware,
+        "base": base,
+    }))?));
     let create_fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&json!({
         "namespace": request.namespace,
         "name": request.name,
+        "visibility": visibility,
         "license": request.license,
         "wallet": request.wallet,
         "organization": request.organization,
@@ -316,11 +387,11 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
         } else {
             Uuid::new_v4()
         };
-        let revision_request_id = revision_id_for(&request, &journal, &fingerprint);
+        let revision_request_id = revision_id_for(&request, &journal, &base_revision_fingerprint);
         journal = Some(Journal {
             model_request_id: request_id,
             revision_request_id,
-            fingerprint: fingerprint.clone(),
+            fingerprint: base_revision_fingerprint.clone(),
             create_fingerprint: create_fingerprint.clone(),
         });
         save_journal(client, &journal_key, journal.as_ref().unwrap())?;
@@ -331,6 +402,7 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
                     "request_id": request_id,
                     "namespace": request.namespace,
                     "name": request.name,
+                    "visibility": visibility,
                     "wallet": wallet,
                     "organization_id": request.organization,
                     "description": request.description,
@@ -362,6 +434,35 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
     }
     let model_id =
         model_id.ok_or_else(|| anyhow!("the model id was missing from the registry response"))?;
+    let effective_visibility = if creating {
+        visibility.to_owned()
+    } else if let Some(v) = find_visibility_in(&first, model_id) {
+        v.to_owned()
+    } else {
+        // Fetch model directly when `--model-id` was supplied or the model lies beyond page 1.
+        // Propagate transient control-plane errors rather than defaulting to "private" and falsely
+        // rejecting `--public` uploads.
+        let model_info = client
+            .get(&format!("/v1/customer/models/{model_id}"))
+            .await?;
+        model_info["visibility"]
+            .as_str()
+            .ok_or_else(|| anyhow!("model visibility was missing from the registry response"))?
+            .to_owned()
+    };
+    if !creating && request.public {
+        ensure!(
+            effective_visibility == "public",
+            "cannot pass --public for an existing private model; visibility is set at creation time"
+        );
+    }
+    let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&json!({
+        "model_id": model_id,
+        "files": files,
+        "card": card,
+        "hardware": hardware,
+        "base": base,
+    }))?));
     let revision_request_id = revision_id_for(&request, &journal, &fingerprint);
     let stored = Journal {
         model_request_id: journal
@@ -390,10 +491,32 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
         .as_str()
         .and_then(|value| Uuid::parse_str(value).ok())
         .unwrap_or(revision_request_id);
-    let transfer = transfer_client()?;
-    for (file, local) in files.iter().zip(paths.iter().map(|(_, path, _)| path)) {
-        send_file(client, &transfer, model_id, revision, file, local).await?;
-    }
+    let allow_loopback = is_loopback_url(&client.profile.control_api_url);
+    let transfer = transfer_client(allow_loopback)?;
+    let part_sem = Arc::new(Semaphore::new(upload_concurrency));
+    stream::iter(hashed_files)
+        .map(|(file, local, expected_dev_ino)| {
+            let transfer = transfer.clone();
+            let part_sem = part_sem.clone();
+            async move {
+                send_file(
+                    client,
+                    &transfer,
+                    allow_loopback,
+                    model_id,
+                    revision,
+                    &file,
+                    &local,
+                    expected_dev_ino,
+                    part_sem,
+                    upload_concurrency,
+                )
+                .await
+            }
+        })
+        .buffer_unordered(upload_concurrency)
+        .try_collect::<Vec<()>>()
+        .await?;
     let verified = verify(client, model_id, revision).await?;
     let mut state = verified["state"].as_str().unwrap_or("verifying").to_owned();
     if request.wait || request.publish {
@@ -409,6 +532,7 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
         "id": model_id,
         "namespace": request.namespace,
         "name": request.name,
+        "visibility": effective_visibility,
         "revision_id": revision,
         "state": state,
         "files": files.len(),
@@ -420,7 +544,11 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
     if request.publish {
         let published = publish(client, model_id, revision, &request.tag).await?;
         result["state"] = published["state"].clone();
-        result["tag"] = json!(request.tag);
+        result["tag"] = published
+            .get("tag")
+            .filter(|v| v.is_string())
+            .cloned()
+            .unwrap_or_else(|| json!(request.tag.to_ascii_lowercase()));
         result["manifest_sha256"] = published["manifest_sha256"].clone();
     }
     Ok(result)
@@ -491,16 +619,49 @@ async fn wait_until_verified(
     }
 }
 
+fn is_retryable_control_error(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<ApiError>() {
+        Some(api) => matches!(api.status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
+        // Network/timeout errors from reqwest do not downcast to `ApiError`.
+        None => true,
+    }
+}
+
+async fn post_control_retryable(client: &ControlClient, path: &str, body: Value) -> Result<Value> {
+    let mut last_err = None;
+    for attempt in 0..PART_UPLOAD_MAX_ATTEMPTS {
+        match client.post(path, body.clone()).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let retryable = is_retryable_control_error(&e);
+                last_err = Some(e);
+                if retryable && attempt + 1 < PART_UPLOAD_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("control-plane request failed: {path}")))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn send_file(
     client: &ControlClient,
     transfer: &reqwest::Client,
+    allow_loopback: bool,
     model: Uuid,
     revision: Uuid,
     file: &ModelFile,
     local: &Path,
+    expected_dev_ino: Option<FileInode>,
+    part_sem: Arc<Semaphore>,
+    part_concurrency: usize,
 ) -> Result<()> {
     let root = format!("/v1/customer/models/{model}/revisions/{revision}");
     let mut opened = None;
+    let mut transient_failures = 0usize;
     for _ in 0..5 {
         match client
             .post(&format!("{root}/upload"), json!({"path": file.path}))
@@ -512,6 +673,13 @@ async fn send_file(
             }
             Err(error) if api_code(&error) == Some("upload_initializing") => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(error)
+                if is_retryable_control_error(&error)
+                    && transient_failures + 1 < PART_UPLOAD_MAX_ATTEMPTS =>
+            {
+                transient_failures += 1;
+                tokio::time::sleep(Duration::from_millis(250 * (1 << transient_failures))).await;
             }
             Err(error) => return Err(error),
         }
@@ -525,69 +693,216 @@ async fn send_file(
     if opened["complete"] == true {
         return Ok(());
     }
+    if file.size_bytes == 0 {
+        bail!(
+            "storage did not mark zero-byte file {} complete on upload init",
+            file.path
+        );
+    }
     let part_bytes = opened["part_bytes"].as_u64().unwrap_or(0);
     ensure!(
         part_bytes == PART_BYTES,
         "storage returned an unsupported model part size"
     );
-    let mut done = opened["parts"].as_array().cloned().unwrap_or_default();
+    let expected_parts = u32::try_from(file.size_bytes.div_ceil(PART_BYTES))
+        .map_err(|_| anyhow!("{} exceeds multipart part limit", file.path))?;
+    let mut done_by_num: HashMap<u32, String> = HashMap::new();
+    if let Some(parts) = opened["parts"].as_array() {
+        for part in parts {
+            let Some(num) = part["part_number"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                continue;
+            };
+            let Some(etag) = part["etag"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.len() <= 256)
+            else {
+                continue;
+            };
+            if (1..=expected_parts).contains(&num) {
+                done_by_num.insert(num, etag.to_owned());
+            }
+        }
+    }
+    let mut pending_parts: Vec<(u32, u64, u64)> = Vec::new();
     let mut number = 1u32;
     let mut offset = 0u64;
     while offset < file.size_bytes {
         let length = (file.size_bytes - offset).min(PART_BYTES);
-        if !done
-            .iter()
-            .any(|part| part["part_number"].as_u64() == Some(u64::from(number)))
-        {
-            if client.progress {
-                eprintln!("Uploading {} · {} / {}", file.path, offset, file.size_bytes);
-            }
-            let ticket = client
-                .post(
-                    &format!("{root}/part"),
-                    json!({"path": file.path, "part_number": number}),
-                )
-                .await?;
-            let ticket_length = ticket["length"].as_u64().unwrap_or(0);
-            ensure!(
-                ticket_length == length,
-                "upload authorization did not match {}",
-                file.path
-            );
-            let url = ticket["url"].as_str().context("part URL missing")?;
-            check_transfer_url(url)?;
-            let bytes = read_range(local, offset, length as usize)?;
-            let response = transfer
-                .put(url)
-                .body(bytes)
-                .send()
-                .await
-                .map_err(|error| error.without_url())
-                .with_context(|| format!("upload {}", file.path))?;
-            ensure!(
-                response.status().is_success(),
-                "storage rejected part {number} of {}",
-                file.path
-            );
-            let etag = response
-                .headers()
-                .get("etag")
-                .and_then(|value| value.to_str().ok())
-                .filter(|value| !value.is_empty() && value.len() <= 256)
-                .ok_or_else(|| anyhow!("storage did not confirm part {number} of {}", file.path))?
-                .to_owned();
-            done.push(json!({"part_number": number, "etag": etag}));
+        if !done_by_num.contains_key(&number) {
+            pending_parts.push((number, offset, length));
         }
         offset += length;
         number += 1;
     }
-    done.sort_by_key(|part| part["part_number"].as_u64().unwrap_or(0));
-    client
-        .post(
-            &format!("{root}/complete"),
-            json!({"path": file.path, "parts": done}),
-        )
-        .await?;
+
+    if !pending_parts.is_empty() {
+        // Open the verified local regular file ONCE with `O_NOFOLLOW` and verify its size/inode
+        // matches what was hashed before streaming concurrent parts via `pread`.
+        let local_owned = local.to_path_buf();
+        let expected_size = file.size_bytes;
+        let file_label = file.path.clone();
+        let shared_file = tokio::task::spawn_blocking(move || -> Result<Arc<fs::File>> {
+            let f = open_regular_nofollow(&local_owned)?;
+            let md = f.metadata()?;
+            ensure!(
+                md.len() == expected_size,
+                "{file_label} changed size during upload (expected {expected_size}, got {})",
+                md.len()
+            );
+            #[cfg(unix)]
+            if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    md.dev() == exp_dev && md.ino() == exp_ino,
+                    "{file_label} was replaced during upload"
+                );
+            }
+            #[cfg(not(unix))]
+            let _ = expected_dev_ino;
+            Ok(Arc::new(f))
+        })
+        .await
+        .map_err(|e| anyhow!("file open task failed: {e}"))??;
+
+        let uploaded_parts: Vec<(u32, String)> = stream::iter(pending_parts)
+            .map(|(number, offset, length)| {
+                let root = root.clone();
+                let file_path = file.path.clone();
+                let file_size = file.size_bytes;
+                let shared_file = shared_file.clone();
+                let transfer = transfer.clone();
+                let part_sem = part_sem.clone();
+                async move {
+                    let mut last_err: Option<anyhow::Error> = None;
+                    for attempt in 0..PART_UPLOAD_MAX_ATTEMPTS {
+                        let permit = part_sem
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| anyhow!("upload concurrency semaphore closed"))?;
+                        if attempt == 0 && client.progress {
+                            eprintln!(
+                                "Uploading {file_path} · {offset} / {file_size} (part {number})"
+                            );
+                        }
+                        let ticket = match client
+                            .post(
+                                &format!("{root}/part"),
+                                json!({"path": file_path, "part_number": number}),
+                            )
+                            .await
+                        {
+                            Ok(t) => t,
+                            Err(e) => {
+                                drop(permit);
+                                let retryable = is_retryable_control_error(&e);
+                                last_err = Some(e);
+                                if retryable && attempt + 1 < PART_UPLOAD_MAX_ATTEMPTS {
+                                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt)))
+                                        .await;
+                                    continue;
+                                }
+                                break;
+                            }
+                        };
+                        let ticket_length = ticket["length"].as_u64().unwrap_or(0);
+                        ensure!(
+                            ticket_length == length,
+                            "upload authorization did not match {file_path}"
+                        );
+                        let url = ticket["url"].as_str().context("part URL missing")?;
+                        check_transfer_url(url, allow_loopback)?;
+                        let f_ref = shared_file.clone();
+                        let bytes = tokio::task::spawn_blocking(move || {
+                            read_range_from_file(&f_ref, offset, length as usize)
+                        })
+                        .await
+                        .map_err(|e| anyhow!("part read task failed: {e}"))??;
+                        let put_res = transfer
+                            .put(url)
+                            .body(bytes)
+                            .send()
+                            .await
+                            .map_err(|error| error.without_url())
+                            .with_context(|| format!("upload {file_path}"));
+                        drop(permit);
+                        match put_res {
+                            Ok(response) if response.status().is_success() => {
+                                let etag = response
+                                    .headers()
+                                    .get("etag")
+                                    .and_then(|value| value.to_str().ok())
+                                    .filter(|value| !value.is_empty() && value.len() <= 256)
+                                    .ok_or_else(|| {
+                                        anyhow!(
+                                            "storage did not confirm part {number} of {file_path}"
+                                        )
+                                    })?
+                                    .to_owned();
+                                return Ok((number, etag));
+                            }
+                            Ok(response) => {
+                                let status = response.status();
+                                let retryable =
+                                    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+                                let err = anyhow!(
+                                    "storage rejected part {number} of {file_path} (HTTP {status})"
+                                );
+                                if retryable && attempt + 1 < PART_UPLOAD_MAX_ATTEMPTS {
+                                    last_err = Some(err);
+                                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt)))
+                                        .await;
+                                    continue;
+                                }
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                                if attempt + 1 < PART_UPLOAD_MAX_ATTEMPTS {
+                                    tokio::time::sleep(Duration::from_millis(250 * (1 << attempt)))
+                                        .await;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    Err(last_err.unwrap_or_else(|| {
+                        anyhow!("failed uploading part {number} of {file_path}")
+                    }))
+                }
+            })
+            .buffer_unordered(part_concurrency.max(1))
+            .try_collect()
+            .await?;
+
+        for (num, etag) in uploaded_parts {
+            done_by_num.insert(num, etag);
+        }
+    }
+
+    ensure!(
+        done_by_num.len() == expected_parts as usize,
+        "incomplete part set for {} ({}/{})",
+        file.path,
+        done_by_num.len(),
+        expected_parts
+    );
+    let mut done: Vec<Value> = Vec::with_capacity(expected_parts as usize);
+    for num in 1..=expected_parts {
+        let etag = done_by_num
+            .remove(&num)
+            .ok_or_else(|| anyhow!("missing part {num} of {}", file.path))?;
+        done.push(json!({"part_number": num, "etag": etag}));
+    }
+    post_control_retryable(
+        client,
+        &format!("{root}/complete"),
+        json!({"path": file.path, "parts": done}),
+    )
+    .await?;
     Ok(())
 }
 
@@ -673,7 +988,18 @@ fn find_in(page: &Value, namespace: &str, name: &str) -> Option<Uuid> {
     })
 }
 
+fn find_visibility_in(page: &Value, model_id: Uuid) -> Option<&str> {
+    let target = model_id.to_string();
+    page["items"].as_array()?.iter().find_map(|item| {
+        (item["id"].as_str() == Some(target.as_str()))
+            .then(|| item["visibility"].as_str())
+            .flatten()
+    })
+}
+
 type CollectedFile = (String, PathBuf, u64);
+type FileInode = (u64, u64);
+type HashedFile = (ModelFile, PathBuf, Option<FileInode>);
 
 fn collect(path: &Path) -> Result<(Vec<CollectedFile>, u64)> {
     if path.is_file() {
@@ -910,46 +1236,169 @@ fn valid_path(value: &str) -> bool {
         })
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "ios"
+))]
+const MODEL_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const MODEL_O_NOFOLLOW: i32 = 0o0100000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const MODEL_O_NOFOLLOW: i32 = 0o0400000;
+
+fn open_regular_nofollow(path: &Path) -> Result<fs::File> {
+    let lmd = fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    ensure!(
+        !lmd.file_type().is_symlink() && lmd.is_file(),
+        "refusing symlink or non-regular file {}",
+        path.display()
+    );
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "ios",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(MODEL_O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let fmd = file.metadata()?;
+    ensure!(
+        fmd.is_file(),
+        "refusing non-regular file {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            fmd.dev() == lmd.dev() && fmd.ino() == lmd.ino(),
+            "file changed during open (possible symlink race): {}",
+            path.display()
+        );
+    }
+    Ok(file)
+}
+
+fn hash_file_nofollow(path: &Path) -> Result<(u64, String, Option<FileInode>)> {
+    let mut file = open_regular_nofollow(path)?;
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        let md = file.metadata()?;
+        Some((md.dev(), md.ino()))
+    };
+    #[cfg(not(unix))]
+    let dev_ino = None;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
+    let mut total = 0u64;
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
             break;
         }
+        total = total
+            .checked_add(read as u64)
+            .ok_or_else(|| anyhow!("file size overflow: {}", path.display()))?;
+        ensure!(
+            total <= MAX_FILE_BYTES,
+            "{} exceeds the 10000-part upload limit",
+            path.display()
+        );
         hasher.update(&buffer[..read]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok((total, hex::encode(hasher.finalize()), dev_ino))
 }
 
-fn read_range(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(offset))?;
+fn read_range_from_file(file: &fs::File, offset: u64, length: usize) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; length];
-    file.read_exact(&mut buffer)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut buffer, offset)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut dst = buffer.as_mut_slice();
+        let mut pos = offset;
+        while !dst.is_empty() {
+            let n = file.seek_read(dst, pos)?;
+            if n == 0 {
+                bail!("unexpected EOF reading model part");
+            }
+            dst = &mut dst[n..];
+            pos += n as u64;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = file.try_clone()?;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read_exact(&mut buffer)?;
+    }
     Ok(buffer)
 }
 
-fn transfer_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
-        .build()?)
+fn is_loopback_url(value: &str) -> bool {
+    reqwest::Url::parse(value)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
 }
 
-fn check_transfer_url(value: &str) -> Result<()> {
+fn transfer_client(allow_loopback: bool) -> Result<reqwest::Client> {
+    pipe_pq::tls::install_default();
+    let mut builder = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60));
+    if allow_loopback {
+        builder = builder.dns_resolver(Arc::new(
+            pipe_bittorrent::webseed::LoopbackOrPublicDnsResolver,
+        ));
+    } else {
+        builder = builder.dns_resolver(Arc::new(pipe_bittorrent::webseed::PublicDnsResolver));
+    }
+    Ok(builder.build()?)
+}
+
+fn check_transfer_url(value: &str, allow_loopback: bool) -> Result<()> {
     let url = reqwest::Url::parse(value).context("invalid part URL")?;
     ensure!(url.username().is_empty() && url.password().is_none() && url.fragment().is_none());
-    let host = url.host_str().context("part URL has no host")?;
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
-    ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && loopback),
-        "model part uploads require HTTPS"
-    );
+    // Delegate scheme, internal-hostname, and IP-literal checks (including RFC1918, metadata,
+    // CGNAT, and IPv4-mapped IPv6) to `validate_webseed_url` because `hyper-util` skips custom
+    // `dns_resolver` hooks for IP literals.
+    pipe_bittorrent::webseed::validate_webseed_url(value, allow_loopback)
+        .map_err(|e| anyhow!("invalid model part transfer URL: {e}"))?;
     Ok(())
 }
 
@@ -1121,7 +1570,7 @@ mod tests {
                 let seen = listed.fetch_add(1, Ordering::SeqCst);
                 let mut body = json!({"available": true, "items": [], "next_cursor": null});
                 if seen > 0 {
-                    body["items"] = json!([{"id": model, "namespace": "acme", "name": "coder"}]);
+                    body["items"] = json!([{"id": model, "namespace": "acme", "name": "coder", "visibility": "private"}]);
                 }
                 ResponseTemplate::new(200).set_body_json(body)
             })
@@ -1228,11 +1677,14 @@ mod tests {
             base_manifest: None,
             wait: false,
             publish: false,
+            public: false,
             tag: "latest".into(),
             timeout: 5,
+            upload_concurrency: None,
         };
         let created = upload(&client, request(Some(revision))).await.unwrap();
         assert_eq!(created["id"], json!(model));
+        assert_eq!(created["visibility"], json!("private"));
         assert_eq!(created["state"], "verifying");
         assert_eq!(created["created"], true);
         assert_eq!(created["skipped_hidden"], 1);
@@ -1244,5 +1696,228 @@ mod tests {
         assert_eq!(again["created"], false);
         assert_eq!(again["revision_id"], json!(revision));
         assert!(hits.load(Ordering::SeqCst) >= 2);
+
+        // Attempting --public against an existing private model must fail loudly.
+        let mut promote = request(Some(revision));
+        promote.public = true;
+        let err = upload(&client, promote).await.unwrap_err();
+        assert!(err.to_string().contains("existing private model"));
+    }
+
+    #[tokio::test]
+    async fn upload_parallelizes_multiple_parts_and_orders_completion_deterministically() {
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let model_dir = tempfile::tempdir().unwrap();
+        // 3 * 32 MiB + 16 KiB = 4 multipart parts -> proves parallel part fanout & sorted sealing.
+        let total_size = PART_BYTES * 3 + 16 * 1024;
+        let gguf_path = model_dir.path().join("big.gguf");
+        {
+            let f = fs::File::create(&gguf_path).unwrap();
+            f.set_len(total_size).unwrap();
+        }
+        let client = ControlClient::for_test(Profile::new(server.uri()), root.path()).unwrap();
+        login(&client);
+        let model = Uuid::new_v4();
+        let revision = Uuid::new_v4();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/customer/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "available": true,
+                "items": [{"id": model, "namespace": "acme", "name": "fast-llm", "visibility": "private"}],
+                "next_cursor": null
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/customer/models/{model}/revisions")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"revision_id": revision})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/v1/customer/models/{model}/revisions/{revision}/upload"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "complete": false,
+                "part_bytes": PART_BYTES,
+                "size_bytes": total_size,
+                "parts": []
+            })))
+            .mount(&server)
+            .await;
+        // Use a real concurrent async TCP server for the presigned PUT target so we measure genuine
+        // concurrent in-flight HTTP PUTs (wiremock's `respond_with` closure runs synchronously).
+        let put_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let put_addr = put_listener.local_addr().unwrap();
+        let active_puts = Arc::new(AtomicUsize::new(0));
+        let max_concurrent_puts = Arc::new(AtomicUsize::new(0));
+        let active_bg = active_puts.clone();
+        let peak_bg = max_concurrent_puts.clone();
+        let put_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = put_listener.accept().await else {
+                    break;
+                };
+                let active_c = active_bg.clone();
+                let peak_c = peak_bg.clone();
+                tokio::spawn(async move {
+                    let mut hdr = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !hdr.ends_with(b"\r\n\r\n") && hdr.len() < 8192 {
+                        if sock.read_exact(&mut byte).await.is_err() {
+                            return;
+                        }
+                        hdr.push(byte[0]);
+                    }
+                    let hdr_str = String::from_utf8_lossy(&hdr);
+                    let first_line = hdr_str.lines().next().unwrap_or("");
+                    let part_num: u64 = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|p| p.rsplit('/').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let content_len: usize = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(cur, Ordering::SeqCst);
+                    let mut remaining = content_len;
+                    let mut sink = vec![0u8; 64 * 1024];
+                    while remaining > 0 {
+                        let to_read = remaining.min(sink.len());
+                        match sock.read(&mut sink[..to_read]).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => remaining -= n,
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let put_base = format!("http://{put_addr}");
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/v1/customer/models/{model}/revisions/{revision}/part"
+            )))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = req.body_json().unwrap();
+                let n = body["part_number"].as_u64().unwrap();
+                let len = if n <= 3 { PART_BYTES } else { 16 * 1024 };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "url": format!("{put_base}/put-part/{n}"),
+                    "length": len,
+                    "expires_at": 1
+                }))
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/v1/customer/models/{model}/revisions/{revision}/complete"
+            )))
+            .respond_with(|req: &wiremock::Request| {
+                let body: Value = req.body_json().unwrap();
+                let parts = body["parts"].as_array().unwrap();
+                assert_eq!(parts.len(), 4);
+                for (i, p) in parts.iter().enumerate() {
+                    let n = (i + 1) as u64;
+                    assert_eq!(p["part_number"].as_u64(), Some(n));
+                    assert_eq!(p["etag"].as_str(), Some(format!("\"etag-{n}\"").as_str()));
+                }
+                ResponseTemplate::new(200).set_body_json(json!({"state": "sealed"}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!(
+                "/v1/customer/models/{model}/revisions/{revision}/verify"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "verifying"})))
+            .mount(&server)
+            .await;
+
+        let res = upload(
+            &client,
+            Upload {
+                path: model_dir.path().to_owned(),
+                namespace: "acme".into(),
+                name: "fast-llm".into(),
+                license: "apache-2.0".into(),
+                wallet: None,
+                organization: None,
+                description: String::new(),
+                task: "text-generation".into(),
+                architecture: String::new(),
+                parameters_billions: None,
+                quantization: String::new(),
+                runtime: None,
+                memory_gib: None,
+                context_length: None,
+                concurrency: None,
+                mlx: false,
+                notes: String::new(),
+                card: None,
+                model_id: Some(model),
+                request_id: None,
+                revision_id: Some(revision),
+                base_model: None,
+                base_revision: None,
+                base_manifest: None,
+                wait: false,
+                publish: false,
+                public: false,
+                tag: "latest".into(),
+                timeout: 5,
+                upload_concurrency: Some(4),
+            },
+        )
+        .await
+        .unwrap();
+        put_srv.abort();
+        assert_eq!(res["bytes"], json!(total_size));
+        assert!(
+            max_concurrent_puts.load(Ordering::SeqCst) >= 3,
+            "expected >=3 concurrent part PUTs, saw peak {}",
+            max_concurrent_puts.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn check_transfer_url_gates_loopback_and_accepts_ipv6_loopback() {
+        assert!(check_transfer_url("https://storage.pipe.network/part", false).is_ok());
+        assert!(check_transfer_url("http://storage.pipe.network/part", false).is_err());
+        assert!(check_transfer_url("http://127.0.0.1:9000/part", false).is_err());
+        assert!(check_transfer_url("http://[::1]:9000/part", false).is_err());
+        assert!(check_transfer_url("https://169.254.169.254/latest/meta-data/", false).is_err());
+        assert!(check_transfer_url("https://10.0.0.1/part", false).is_err());
+        assert!(check_transfer_url("https://127.0.0.2/part", false).is_err());
+        assert!(check_transfer_url("https://[::ffff:127.0.0.1]/part", false).is_err());
+        assert!(check_transfer_url("https://169.254.169.254/latest/meta-data/", true).is_err());
+        assert!(check_transfer_url("https://10.0.0.1/part", true).is_err());
+        assert!(check_transfer_url("http://127.0.0.1:9000/part", true).is_ok());
+        assert!(check_transfer_url("http://[::1]:9000/part", true).is_ok());
+        assert!(is_loopback_url("http://[::1]:8080"));
+        assert!(!is_loopback_url("https://api.pipe.network"));
     }
 }

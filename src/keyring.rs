@@ -3,7 +3,7 @@ use fs2::FileExt;
 #[cfg(not(test))]
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 #[cfg(not(test))]
 use std::io::IsTerminal;
@@ -18,9 +18,24 @@ struct FallbackFile {
     secrets: BTreeMap<String, String>,
 }
 
+impl Drop for FallbackFile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        for value in self.secrets.values_mut() {
+            value.zeroize();
+        }
+    }
+}
+
 #[derive(Clone)]
 enum CachedSecret {
-    Value(Option<String>),
+    /// Value read from the backing store (`None` means confirmed absent from the OS keychain
+    /// while native access was healthy, or native keyring is disabled).
+    Value(Option<zeroize::Zeroizing<String>>),
+    /// Key was absent from the local fallback store after the OS keychain failed; reads return
+    /// `Ok(None)` so failover flows can proceed, while `delete()` still fails closed against the
+    /// unreachable OS keychain so an older copy cannot silently resurrect later.
+    NativeFallbackMiss,
     Error(String),
 }
 
@@ -32,6 +47,7 @@ pub struct SecretStore {
     directory: PathBuf,
     native: bool,
     cache: Mutex<BTreeMap<String, CachedSecret>>,
+    fallback_only: Mutex<BTreeSet<String>>,
     native_error: Mutex<Option<String>>,
     fallback_password: Mutex<Option<zeroize::Zeroizing<String>>>,
 }
@@ -58,6 +74,7 @@ impl SecretStore {
             directory: root.join("state").join(namespace),
             native,
             cache: Mutex::new(BTreeMap::new()),
+            fallback_only: Mutex::new(BTreeSet::new()),
             native_error: Mutex::new(None),
             fallback_password: Mutex::new(None),
         }
@@ -90,8 +107,19 @@ impl SecretStore {
         self.cache
             .lock()
             .map_err(|_| anyhow!("secret cache unavailable"))?
-            .insert(key.to_owned(), CachedSecret::Value(value));
+            .insert(
+                key.to_owned(),
+                CachedSecret::Value(value.map(zeroize::Zeroizing::new)),
+            );
         Ok(())
+    }
+
+    /// Evict a key from the in-memory cache so the next `get()` reloads fresh state from disk
+    /// or the OS keychain (e.g. after acquiring a cross-process `command_lock()`).
+    pub fn invalidate(&self, key: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(key);
+        }
     }
 
     fn cache_error(&self, key: &str, message: String) -> Result<()> {
@@ -122,10 +150,60 @@ impl SecretStore {
             .and_then(|failure| failure.clone())
     }
 
+    fn warn_native_fallback(message: &str) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("warning: {message}"));
+    }
+
+    fn cache_native_fallback_miss(&self, key: &str) -> Result<()> {
+        self.cache
+            .lock()
+            .map_err(|_| anyhow!("secret cache unavailable"))?
+            .insert(key.to_owned(), CachedSecret::NativeFallbackMiss);
+        Ok(())
+    }
+
+    /// Verify that credential storage (native OS keychain or the encrypted local fallback store)
+    /// is writable before issuing a remote session or automation credential, without leaving
+    /// probe artifacts behind or weakening fail-closed OS keychain deletion semantics.
+    pub fn probe_writable(&self) -> Result<()> {
+        if self.native && self.native_failure_message().is_none() {
+            if let Ok(entry) = self.entry("storage-probe") {
+                match entry.set_password("ready") {
+                    Ok(()) => {
+                        let _ = entry.delete_credential();
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        let _ = self.native_failure("saving", &error);
+                    }
+                }
+            }
+        }
+        let _password = self.password()?.ok_or_else(|| {
+            if let Some(message) = self.native_failure_message() {
+                anyhow!(message)
+            } else {
+                anyhow!(
+                    "could not initialize the private local credential store; set PIPE_CLI_SECRET_PASSWORD for noninteractive use"
+                )
+            }
+        })?;
+        let parent = self.fallback.parent().context("missing secret directory")?;
+        fs::create_dir_all(parent)?;
+        let lock = private_open(&parent.join("secrets.lock"))?;
+        lock.lock_exclusive()?;
+        let _ = self.load_fallback()?;
+        let probe = tempfile::NamedTempFile::new_in(parent)?;
+        probe.close()?;
+        Ok(())
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         if let Some(cached) = self.cached(key)? {
             return match cached {
-                CachedSecret::Value(value) => Ok(value),
+                CachedSecret::Value(value) => Ok(value.map(|v| v.as_str().to_owned())),
+                CachedSecret::NativeFallbackMiss => Ok(None),
                 CachedSecret::Error(message) => Err(anyhow!(message)),
             };
         }
@@ -136,6 +214,11 @@ impl SecretStore {
         }
         if self.native {
             if let Some(message) = self.native_failure_message() {
+                if self.password()?.is_some() {
+                    Self::warn_native_fallback(&message);
+                    self.cache_native_fallback_miss(key)?;
+                    return Ok(None);
+                }
                 self.cache_error(key, message.clone())?;
                 return Err(anyhow!(message));
             }
@@ -143,6 +226,11 @@ impl SecretStore {
                 Ok(entry) => entry,
                 Err(error) => {
                     let message = error.to_string();
+                    if self.password()?.is_some() {
+                        Self::warn_native_fallback(&message);
+                        self.cache_native_fallback_miss(key)?;
+                        return Ok(None);
+                    }
                     self.cache_error(key, message.clone())?;
                     return Err(anyhow!(message));
                 }
@@ -158,6 +246,11 @@ impl SecretStore {
                 }
                 Err(error) => {
                     let message = self.native_failure("reading", &error);
+                    if self.password()?.is_some() {
+                        Self::warn_native_fallback(&message);
+                        self.cache_native_fallback_miss(key)?;
+                        return Ok(None);
+                    }
                     self.cache_error(key, message.clone())?;
                     return Err(anyhow!(message));
                 }
@@ -168,15 +261,23 @@ impl SecretStore {
     }
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         let cached = self.cached(key)?;
+        let known_absent_from_native = matches!(cached.as_ref(), Some(CachedSecret::Value(None)))
+            || self
+                .fallback_only
+                .lock()
+                .ok()
+                .is_some_and(|set| set.contains(key));
         if let Some(cached_value) = cached.clone() {
             match cached_value {
-                CachedSecret::Value(Some(existing)) if existing == value => return Ok(()),
+                CachedSecret::Value(Some(existing)) if existing.as_str() == value => {
+                    return Ok(());
+                }
                 CachedSecret::Error(message) => {
-                    if self.password().is_none() {
+                    if self.password()?.is_none() {
                         return Err(anyhow!(message));
                     }
                 }
-                CachedSecret::Value(_) => {}
+                CachedSecret::Value(_) | CachedSecret::NativeFallbackMiss => {}
             }
         }
         if self.native && self.native_failure_message().is_none() {
@@ -187,16 +288,24 @@ impl SecretStore {
                     if !matches!(cached.as_ref(), Some(CachedSecret::Value(_))) {
                         self.cache_error(key, message.clone())?;
                     }
-                    return if self.password().is_none() {
+                    return if self.password()?.is_none() {
                         Err(anyhow!(message))
                     } else {
                         self.update_fallback(key, Some(value))?;
+                        if known_absent_from_native {
+                            if let Ok(mut set) = self.fallback_only.lock() {
+                                set.insert(key.to_owned());
+                            }
+                        }
                         self.cache_value(key, Some(value.to_owned()))
                     };
                 }
             };
             match entry.set_password(value) {
                 Ok(()) => {
+                    if let Ok(mut set) = self.fallback_only.lock() {
+                        set.remove(key);
+                    }
                     if self.fallback.exists() {
                         self.update_fallback(key, None)?;
                     }
@@ -208,81 +317,113 @@ impl SecretStore {
                     if !matches!(cached.as_ref(), Some(CachedSecret::Value(_))) {
                         self.cache_error(key, message.clone())?;
                     }
-                    if self.password().is_none() {
+                    if self.password()?.is_none() {
                         return Err(anyhow!(message));
                     }
                 }
             }
         }
-        if self.password().is_none() {
+        if self.password()?.is_none() {
             if let Some(message) = self.native_failure_message() {
                 return Err(anyhow!(message));
             }
             return Err(anyhow!("could not initialize the private local credential store; set PIPE_CLI_SECRET_PASSWORD for noninteractive use"));
         }
         self.update_fallback(key, Some(value))?;
+        if known_absent_from_native {
+            if let Ok(mut set) = self.fallback_only.lock() {
+                set.insert(key.to_owned());
+            }
+        }
         self.cache_value(key, Some(value.to_owned()))
     }
     pub fn delete(&self, key: &str) -> Result<()> {
         let already_missing = matches!(self.cached(key)?, Some(CachedSecret::Value(None)));
-        if self.native && !already_missing {
+        let was_fallback_only = self
+            .fallback_only
+            .lock()
+            .ok()
+            .is_some_and(|mut set| set.remove(key));
+        let mut native_err: Option<anyhow::Error> = None;
+        if self.native && !already_missing && !was_fallback_only {
             if let Some(message) = self.native_failure_message() {
-                if !self.fallback.exists() {
-                    return Err(anyhow!(message));
-                }
+                native_err = Some(anyhow!(message));
             } else {
-                let entry = self
-                    .entry(key)
-                    .map_err(|error| anyhow!(error.to_string()))?;
-                match entry.delete_credential() {
-                    Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(error) => {
-                        let message = self.native_failure("removing", &error);
-                        if !self.fallback.exists() {
-                            return Err(anyhow!(message));
+                match self.entry(key) {
+                    Ok(entry) => match entry.delete_credential() {
+                        Ok(()) | Err(keyring::Error::NoEntry) => {}
+                        Err(error) => {
+                            let message = self.native_failure("removing", &error);
+                            native_err = Some(anyhow!(message));
                         }
+                    },
+                    Err(error) => {
+                        native_err = Some(anyhow!(error.to_string()));
                     }
                 }
             }
         }
-        if self.fallback.exists() {
-            self.update_fallback(key, None)?;
+        let removed_from_fallback = if self.fallback.exists() {
+            self.update_fallback(key, None)?
+        } else {
+            false
+        };
+        // Always clear or invalidate the in-memory cache before returning any error so a deleted
+        // secret (such as a consumed single-use refresh token) is never replayed from RAM.
+        if native_err.is_none() || was_fallback_only {
+            self.cache_value(key, None)?;
+        } else if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(key);
         }
-        self.cache_value(key, None)?;
+        // Fail closed if the OS keychain could not be checked/cleared: even when a newer copy was
+        // removed from `secrets.json`, an older credential may still reside in the OS keychain and
+        // would resurrect once unlocked.
+        if let Some(err) = native_err {
+            if removed_from_fallback {
+                return Err(err.context(format!(
+                    "removed '{key}' from the local credential store, but failed to clear OS keychain"
+                )));
+            }
+            return Err(err);
+        }
         Ok(())
     }
-    fn password(&self) -> Option<zeroize::Zeroizing<String>> {
+    fn password(&self) -> Result<Option<zeroize::Zeroizing<String>>> {
+        if let Ok(password) = std::env::var("PIPE_CLI_SECRET_PASSWORD") {
+            let password = zeroize::Zeroizing::new(password);
+            if password.len() < 12 {
+                return Err(anyhow!(
+                    "PIPE_CLI_SECRET_PASSWORD must contain at least 12 characters"
+                ));
+            }
+            return Ok(Some(password));
+        }
         #[cfg(not(test))]
         if self.has_machine_store() {
             if let Some(password) = self.machine_password() {
-                return Some(password);
-            }
-        }
-        if let Ok(password) = std::env::var("PIPE_CLI_SECRET_PASSWORD") {
-            if password.len() >= 12 {
-                return Some(zeroize::Zeroizing::new(password));
+                return Ok(Some(password));
             }
         }
         if let Ok(password) = self.fallback_password.lock() {
             if let Some(password) = password.as_ref() {
-                return Some(zeroize::Zeroizing::new(password.as_str().to_owned()));
+                return Ok(Some(zeroize::Zeroizing::new(password.as_str().to_owned())));
             }
         }
         #[cfg(not(test))]
         if !crate::output::no_input() && self.uses_machine_key() {
             if let Some(password) = self.machine_password() {
-                return Some(password);
+                return Ok(Some(password));
             }
         }
         #[cfg(test)]
         {
-            Some(zeroize::Zeroizing::new(
+            Ok(Some(zeroize::Zeroizing::new(
                 "unit-test-only-fallback-password".to_owned(),
-            ))
+            )))
         }
         #[cfg(not(test))]
         {
-            self.prompt_password()
+            Ok(self.prompt_password())
         }
     }
 
@@ -306,38 +447,26 @@ impl SecretStore {
 
     #[cfg(not(test))]
     fn machine_password(&self) -> Option<zeroize::Zeroizing<String>> {
-        #[cfg(unix)]
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(bytes) = fs::read(&self.machine_key) {
-            let metadata = fs::symlink_metadata(&self.machine_key).ok()?;
-            if !metadata.is_file() {
-                return None;
-            }
-            #[cfg(unix)]
-            if metadata.permissions().mode() & 0o077 != 0 {
-                return None;
-            }
-            if bytes.len() == 32 {
-                return Some(zeroize::Zeroizing::new(hex::encode(bytes)));
-            }
+        if let Some(existing) = read_validated_machine_key(&self.machine_key) {
+            return Some(existing);
         }
-        let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        let encoded = hex::encode(bytes);
-        match create_private_new(&self.machine_key, &bytes) {
-            Ok(true) => Some(zeroize::Zeroizing::new(encoded)),
-            Ok(false) => {
-                let bytes = fs::read(&self.machine_key).ok()?;
-                let metadata = fs::symlink_metadata(&self.machine_key).ok()?;
-                if !metadata.is_file() {
-                    return None;
-                }
-                #[cfg(unix)]
-                if metadata.permissions().mode() & 0o077 != 0 {
-                    return None;
-                }
-                (bytes.len() == 32).then(|| zeroize::Zeroizing::new(hex::encode(bytes)))
-            }
+        let parent = self
+            .machine_key
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).ok()?;
+        let lock = private_open(&parent.join("secrets.key.lock")).ok()?;
+        lock.lock_exclusive().ok()?;
+        if let Some(existing) = read_validated_machine_key(&self.machine_key) {
+            return Some(existing);
+        }
+        let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *bytes);
+        let encoded = zeroize::Zeroizing::new(hex::encode(bytes.as_slice()));
+        match create_private_new(&self.machine_key, &*bytes) {
+            Ok(true) => Some(encoded),
+            Ok(false) => read_validated_machine_key(&self.machine_key),
             Err(_) => None,
         }
     }
@@ -398,12 +527,10 @@ impl SecretStore {
         }
         let bytes = zeroize::Zeroizing::new(fs::read(&self.fallback)?);
         let clear = if bytes.starts_with(b"PIPESEC3") {
-            crate::secretbox::open(
-                &bytes,
-                &self.password().ok_or_else(|| {
-                    anyhow!("could not unlock the encrypted local credential store; set PIPE_CLI_SECRET_PASSWORD or restore its local key")
-                })?,
-            )?
+            let password = self.password()?.ok_or_else(|| {
+                anyhow!("could not unlock the encrypted local credential store; set PIPE_CLI_SECRET_PASSWORD or restore its local key")
+            })?;
+            crate::secretbox::open(&bytes, &password)?
         } else {
             Self::warn();
             bytes.to_vec()
@@ -411,33 +538,61 @@ impl SecretStore {
         let clear = zeroize::Zeroizing::new(clear);
         serde_json::from_slice(&clear).context("invalid secret file")
     }
-    fn update_fallback(&self, key: &str, value: Option<&str>) -> Result<()> {
+    fn update_fallback(&self, key: &str, value: Option<&str>) -> Result<bool> {
         let parent = self.fallback.parent().context("missing secret directory")?;
         fs::create_dir_all(parent)?;
         let lock = private_open(&parent.join("secrets.lock"))?;
         lock.lock_exclusive()?;
         let mut file = self.load_fallback()?;
-        match value {
-            Some(value) => {
-                file.secrets.insert(self.name(key), value.to_owned());
-            }
-            None => {
-                file.secrets.remove(&self.name(key));
-            }
-        }
+        let existed = match value {
+            Some(value) => file
+                .secrets
+                .insert(self.name(key), value.to_owned())
+                .is_some(),
+            None => file.secrets.remove(&self.name(key)).is_some(),
+        };
         let data = zeroize::Zeroizing::new(serde_json::to_vec(&file)?);
         let password = self
-            .password()
+            .password()?
             .ok_or_else(|| anyhow!("could not initialize the private local credential store"))?;
         let sealed = crate::secretbox::seal(&data, &password)?;
-        if self.fallback.exists() && !fs::read(&self.fallback)?.starts_with(b"PIPESEC3") {
-            let backup = self
-                .fallback
-                .with_extension(format!("backup-{}", uuid::Uuid::new_v4()));
-            atomic_private_write(&backup, &fs::read(&self.fallback)?)?;
-        }
-        atomic_private_write(&self.fallback, &sealed)
+        atomic_private_write(&self.fallback, &sealed)?;
+        Ok(existed)
     }
+}
+
+#[cfg(not(test))]
+fn read_validated_machine_key(path: &Path) -> Option<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != 32 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let mut file = OpenOptions::new().read(true).open(path).ok()?;
+    let open_md = file.metadata().ok()?;
+    if !open_md.is_file() || open_md.len() != 32 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if open_md.permissions().mode() & 0o077 != 0
+            || open_md.dev() != metadata.dev()
+            || open_md.ino() != metadata.ino()
+        {
+            return None;
+        }
+    }
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    file.read_exact(&mut *bytes).ok()?;
+    Some(zeroize::Zeroizing::new(hex::encode(bytes.as_slice())))
 }
 
 fn private_open(path: &Path) -> Result<File> {
@@ -455,25 +610,16 @@ fn native_keyring_enabled() -> bool {
     if std::env::var_os("PIPE_DISABLE_KEYRING").is_some() {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        // Secret Service cannot start on a plain SSH/headless session. Skip
-        // the backend there and use the private local store directly instead
-        // of emitting a DBus/X11 autolaunch error before every login.
-        if std::env::var_os("SSH_CONNECTION").is_some()
-            || std::env::var_os("SSH_TTY").is_some()
-            || (std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
-                && std::env::var_os("DISPLAY").is_none()
-                && std::env::var_os("WAYLAND_DISPLAY").is_none())
-        {
-            return false;
-        }
-    }
-    true
+    // Use OS-native keychains on macOS and Windows only. On Linux and other Unix
+    // systems, avoid the legacy D-Bus Secret Service transport (which negotiates
+    // 1024-bit DH + AES-128-CBC) and use Pipe's local PIPESEC3 store
+    // (Argon2id + AES-256-GCM with a 0600 256-bit machine key) directly.
+    cfg!(any(target_os = "macos", target_os = "windows"))
 }
 
-/// Create a private file without replacing a key another process may already
-/// have generated for the same local credential store.
+/// Create a private file atomically without replacing a key another process may already
+/// have generated for the same local credential store (and without ever leaving a 0-byte
+/// truncated key file behind on crash).
 #[cfg(not(test))]
 fn create_private_new(path: &Path, data: &[u8]) -> Result<bool> {
     let parent = path
@@ -481,24 +627,27 @@ fn create_private_new(path: &Path, data: &[u8]) -> Result<bool> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt;
+        temporary
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    let created = match fs::hard_link(temporary.path(), path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(error) => return Err(error.into()),
     };
-    file.write_all(data)?;
-    file.sync_all()?;
-    // As in atomic_private_write, only Unix supports opening the directory this way.
-    #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
-    Ok(true)
+    let _ = temporary.close();
+    if created {
+        #[cfg(unix)]
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(created)
 }
 
 pub fn atomic_private_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -551,5 +700,57 @@ mod tests {
 
         store.delete("token").unwrap();
         assert!(store.get("token").unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_plaintext_migration_and_delete_leave_no_plaintext_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SecretStore::at(root.path().into(), "legacy".into(), false);
+        atomic_private_write(
+            &store.fallback,
+            br#"{"secrets":{"legacy:token":"secret-value"}}"#,
+        )
+        .unwrap();
+        assert_eq!(store.get("token").unwrap().as_deref(), Some("secret-value"));
+        store.set("other", "v2").unwrap();
+        store.delete("token").unwrap();
+        for entry in fs::read_dir(root.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("secrets.backup-"),
+                "legacy migration/delete must never leave plaintext backup file: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_failure_allows_fallback_reads_and_writes_while_delete_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SecretStore::at(root.path().into(), "failover".into(), true);
+        // Simulate a locked/unavailable OS keychain latch.
+        *store.native_error.lock().unwrap() = Some("simulated locked OS keychain".to_owned());
+
+        // `probe_writable()` must succeed via the local fallback store.
+        store.probe_writable().unwrap();
+
+        // Reading a missing key after native failure must return `Ok(None)` so login/session
+        // flows can proceed into the local encrypted fallback store.
+        assert_eq!(store.get("session").unwrap(), None);
+
+        // Saving a key via fallback succeeds and is readable...
+        store.set("session", "new-session").unwrap();
+        assert_eq!(
+            store.get("session").unwrap().as_deref(),
+            Some("new-session")
+        );
+
+        // ...but deleting it MUST still fail closed because the key was never confirmed absent
+        // from the locked OS keychain, while still removing it from the local fallback file.
+        let err = store.delete("session").unwrap_err();
+        assert!(
+            err.to_string().contains("failed to clear OS keychain"),
+            "unexpected delete error: {err}"
+        );
+        assert_eq!(store.get("session").unwrap(), None);
     }
 }

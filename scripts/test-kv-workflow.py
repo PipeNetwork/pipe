@@ -24,7 +24,7 @@ def main():
     binary_sha256=hashlib.sha256(BINARY.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix='pipe-cli-kv-') as directory:
         d=Path(directory)
-        subprocess.run(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-addext','basicConstraints=critical,CA:FALSE','-keyout',str(d/'key.pem'),'-out',str(d/'cert.pem')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        subprocess.run(['openssl','req','-x509','-newkey','ed25519','-nodes','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost','-addext','basicConstraints=critical,CA:FALSE','-keyout',str(d/'key.pem'),'-out',str(d/'cert.pem')],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         env={**os.environ,'PIPE_DISABLE_KEYRING':'1','PIPE_CLI_SECRET_PASSWORD':'disposable-kv-fixture-password','PIPE_CLI_STATE_DIR':str(d/'state')}
         for name in ['PIPE_CLI_TOKEN','PIPE_CONTROL_API_URL','PIPE_KV_CA_CERT','PIPE_KV_CREDENTIAL']:env.pop(name,None)
         def run(*args,status=0,jsonl=False):
@@ -76,7 +76,7 @@ def main():
                 # A real TLS peer consumes the mutation, then closes without a reply.
                 listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen();listener.settimeout(10)
                 losses=[];errors=[]
-                ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(d/'cert.pem',d/'key.pem')
+                ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.minimum_version=ssl.TLSVersion.TLSv1_3;ctx.load_cert_chain(d/'cert.pem',d/'key.pem')
                 def consume():
                     try:
                         sock,_=listener.accept()

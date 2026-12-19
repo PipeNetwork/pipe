@@ -1,0 +1,18 @@
+[Unit]
+Description=Pipe BitTorrent Open-Weight Model Seeder
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pipe bt seed
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=4096
+MemoryMax=2G
+
+[Install]
+WantedBy=default.target

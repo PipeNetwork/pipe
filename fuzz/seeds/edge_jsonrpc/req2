@@ -1,0 +1,1 @@
+{"jsonrpc": "2.0", "id": null, "method": "customRead", "params": {"b": 1, "a": [2.5, "x"]}}

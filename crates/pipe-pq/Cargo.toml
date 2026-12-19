@@ -1,0 +1,18 @@
+[package]
+name = "pipe-pq"
+version = "3.0.0-rc.3"
+edition = "2021"
+publish = false
+description = "Post-quantum hybrid TLS (X25519MLKEM768, 256-bit ciphers) and FIPS 204 ML-DSA-65/87 digital signatures for Pipe CLI & Pipe nodes"
+
+[features]
+# Exposes an in-memory Ed25519 X.509 test certificate generator for live PQ TLS handshake tests.
+test-certs = []
+
+[dependencies]
+aws-lc-rs = "1"
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"

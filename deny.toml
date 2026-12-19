@@ -1,0 +1,113 @@
+# cargo-deny configuration (https://embarkstudios.github.io/cargo-deny/).
+# Run from pipe/:  cargo deny check -W unmaintained
+# CI runs exactly that on every pull request (.github/workflows/ci.yml, job `deny`).
+
+[graph]
+# Check the graph for every target the node ships on (no `targets` filter) with default features.
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# RustSec advisory database. Vulnerability advisories are always errors in cargo-deny >= 0.18
+# (the old `vulnerability = "deny"` key no longer exists).
+#
+# Unmaintained advisories: cargo-deny >= 0.18 has no warn level in the config any more, only a
+# scope in which they are errors. Report them for the whole graph ("all") and downgrade them to
+# warnings on the command line with `-W unmaintained`, which is how CI invokes it. A plain
+# `cargo deny check` therefore treats unmaintained crates as errors.
+unmaintained = "all"
+# Unsound advisories (memory-safety bugs without a CVE) stay errors for crates the workspace
+# depends on directly (the cargo-deny default).
+unsound = "workspace"
+yanked = "warn"
+ignore = [
+    # { id = "RUSTSEC-0000-0000", reason = "why this does not affect Pipe" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.x AVX-512 backend bug: that backend is only compiled with a nightly toolchain, and release and CI builds use stable; the fix needs 5.x, which ed25519-dalek 2.x does not allow yet. Revisit when ed25519-dalek moves to curve25519-dalek 5." },
+]
+
+[licenses]
+# Exactly the licenses the current dependency tree needs. Licenses that only ever appear as an
+# alternative in an `OR` expression (e.g. LGPL-2.1-or-later in r-efi, BSD-1/2-Clause, BSL-1.0,
+# CC0-1.0, Unlicense) are deliberately not allowed: the other alternative is used instead.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception", # cranelift / wasmtime
+    "BSD-3-Clause",                   # curve25519-dalek, ed25519-dalek, subtle, instant, aws-lc-sys
+    "CDLA-Permissive-2.0",            # webpki-roots (Mozilla CA bundle data)
+    "ISC",                            # ring, rustls-webpki, untrusted, aws-lc-rs / aws-lc-sys
+    "MIT",
+    "MIT-0",                          # borrow-or-share, aws-lc-sys
+    "MPL-2.0",                        # option-ext (via dirs)
+    "Unicode-3.0",                    # ICU4X crates, unicode-ident
+    "Zlib",                           # foldhash
+]
+confidence-threshold = 0.93
+exceptions = []
+
+# The workspace crates under crates/ have no `license` field and no license file of their own,
+# so cargo-deny sees them as unlicensed. They live in this repository under its Apache-2.0
+# LICENSE (which cargo-deny detects for the root `pipe` crate). Prefer adding
+# `license = "Apache-2.0"` (or `publish = false`) to their Cargo.toml and deleting these entries.
+[[licenses.clarify]]
+crate = "pipe-api"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pipe-bittorrent"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pipe-edge"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pipe-pq"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pipe-transports"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pipe-wasm"
+expression = "Apache-2.0"
+license-files = []
+
+[licenses.private]
+ignore = false
+registries = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = [
+    { name = "ring", reason = "All TLS/PQ crypto must use aws-lc-rs via pipe-pq" },
+    { name = "cbc", reason = "Legacy AES-CBC transport is disallowed" },
+    { name = "secret-service", reason = "Legacy D-Bus Secret Service transport (DH-1024 + AES-128-CBC) is disallowed" },
+    { name = "dbus-secret-service", reason = "Legacy D-Bus Secret Service transport is disallowed" },
+    { name = "openssl", reason = "Use rustls + aws-lc-rs via pipe-pq" },
+    { name = "openssl-sys", reason = "Use rustls + aws-lc-rs via pipe-pq" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+# Cargo.lock currently resolves everything from crates.io; there are no git dependencies.
+# Adding a git or alternate-registry source must be an explicit decision recorded here.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
