@@ -5550,9 +5550,11 @@ mod tests {
             )
             .await
             .unwrap();
-        download
-            .add_peers([daemon.node().unwrap().tcp_addr()])
-            .await;
+        let peer_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            daemon.node().unwrap().tcp_addr().port(),
+        );
+        download.add_peers([peer_addr]).await;
         tokio::time::timeout(Duration::from_secs(10), download.wait_complete())
             .await
             .expect("download timed out");
