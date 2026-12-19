@@ -661,6 +661,7 @@ async fn send_file(
 ) -> Result<()> {
     let root = format!("/v1/customer/models/{model}/revisions/{revision}");
     let mut opened = None;
+    let mut first_transient_err = None;
     let mut transient_failures = 0usize;
     for _ in 0..5 {
         match client
@@ -678,18 +679,27 @@ async fn send_file(
                 if is_retryable_control_error(&error)
                     && transient_failures + 1 < PART_UPLOAD_MAX_ATTEMPTS =>
             {
+                if first_transient_err.is_none() {
+                    first_transient_err = Some(error);
+                }
                 transient_failures += 1;
                 tokio::time::sleep(Duration::from_millis(250 * (1 << transient_failures))).await;
             }
             Err(error) => return Err(error),
         }
     }
-    let opened = opened.ok_or_else(|| {
-        anyhow!(
-            "upload initialization is still in progress for {}",
-            file.path
-        )
-    })?;
+    let opened = match opened {
+        Some(value) => value,
+        None => {
+            if let Some(error) = first_transient_err {
+                return Err(error);
+            }
+            bail!(
+                "upload initialization is still in progress for {}",
+                file.path
+            );
+        }
+    };
     if opened["complete"] == true {
         return Ok(());
     }

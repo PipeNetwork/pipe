@@ -253,9 +253,12 @@ impl S3Client {
             || endpoint.password().is_some()
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
-            || endpoint.path() != "/"
+            || endpoint
+                .path()
+                .split('/')
+                .any(|segment| matches!(segment, "." | ".."))
         {
-            bail!("S3 endpoint must be an HTTP(S) origin without credentials, path, query, or fragment");
+            bail!("S3 endpoint must be an HTTP(S) URL without credentials, dot segments, query, or fragment");
         }
         pipe_pq::tls::install_default();
         Ok(Self {
@@ -373,12 +376,14 @@ impl S3Client {
             path.push_str(key);
         }
         let path = sigv4::encode_path(&path);
+        let base_prefix = self.endpoint.path().trim_end_matches('/');
+        let expected_path = format!("{base_prefix}{path}");
         let mut url = Url::parse(&format!(
             "{}{}",
             self.endpoint.as_str().trim_end_matches('/'),
             path
         ))?;
-        if url.path() != path {
+        if url.path() != expected_path {
             bail!("HTTP URL normalization would change the object key");
         }
         url.set_query(query);

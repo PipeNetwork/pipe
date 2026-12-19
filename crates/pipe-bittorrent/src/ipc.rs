@@ -304,8 +304,10 @@ mod win_sec {
     impl OwnerOnlyPipeSecurity {
         pub fn for_user_sid(user_sid: &str) -> Result<Self> {
             unsafe {
-                // Protected DACL granting GENERIC_ALL exclusively to the daemon's user SID and SYSTEM.
-                let sddl = format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)\0");
+                // Explicitly pin the pipe owner (`O:{user_sid}`) in addition to the protected DACL:
+                // on elevated Windows Administrator tokens, omitting `O:` causes Windows to assign
+                // `BUILTIN\Administrators` (`S-1-5-32-544`) as owner, which fails `verify_handle_owner_sid`.
+                let sddl = format!("O:{user_sid}D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)\0");
                 let sddl_w: Vec<u16> = sddl.encode_utf16().collect();
                 let mut sd: *mut c_void = ptr::null_mut();
                 if ConvertStringSecurityDescriptorToSecurityDescriptorW(

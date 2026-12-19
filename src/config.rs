@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PROFILE: &str = "default";
-pub const DEFAULT_S3_ENDPOINT: &str = "https://api.pipedev.network";
+pub const DEFAULT_S3_ENDPOINT: &str = "https://pipe.network/s3";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Profile {
@@ -37,9 +37,16 @@ impl Profile {
         ensure_https(&self.control_api_url, "control_api_url")?;
         if let Some(url) = &self.s3_endpoint {
             ensure_https(url, "s3_endpoint")?;
-            if reqwest::Url::parse(url)?.path() != "/" {
+            let parsed = reqwest::Url::parse(url)?;
+            if parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || parsed
+                    .path()
+                    .split('/')
+                    .any(|segment| matches!(segment, "." | ".."))
+            {
                 return Err(anyhow!(
-                    "s3_endpoint must be an origin without a path prefix"
+                    "s3_endpoint must not contain dot segments, query parameters, or fragments"
                 ));
             }
         }
