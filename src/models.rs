@@ -358,6 +358,38 @@ async fn upload(client: &ControlClient, request: Upload) -> Result<Value> {
         )
         .await?;
     }
+    if request.public {
+        if let Some(existing_id) = model_id {
+            let existing_vis = if let Some(v) = find_visibility_in(&first, existing_id) {
+                v.to_owned()
+            } else {
+                let model_info = client
+                    .get(&format!("/v1/customer/models/{existing_id}"))
+                    .await?;
+                model_info["visibility"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        anyhow!("model visibility was missing from the registry response")
+                    })?
+                    .to_owned()
+            };
+            ensure!(
+                existing_vis == "public",
+                "cannot pass --public for an existing private model; visibility is set at creation time"
+            );
+        }
+        return upload_public_p2p(
+            client,
+            &request,
+            &formats,
+            &runtimes,
+            &card,
+            &hardware,
+            skipped_hidden,
+        )
+        .await;
+    }
+
     let journal_key = journal_key(
         &request.namespace,
         &request.name,
@@ -564,6 +596,143 @@ fn revision_id_for(request: &Upload, journal: &Option<Journal>, fingerprint: &st
         }
     }
     Uuid::new_v4()
+}
+
+async fn upload_public_p2p(
+    client: &ControlClient,
+    request: &Upload,
+    formats: &[String],
+    runtimes: &[String],
+    card: &str,
+    hardware: &Hardware,
+    skipped_hidden: u64,
+) -> Result<Value> {
+    let source_path = request.path.clone();
+    let pack_opts = pipe_bittorrent::pack::PackOptions {
+        source: pipe_bittorrent::pack::ArchiveSource::Pipe,
+        namespace: request.namespace.clone(),
+        name: request.name.clone(),
+        tag: request.tag.clone(),
+        revision: None,
+        trackers: pipe_bittorrent::manifest::DEFAULT_PIPE_TRACKERS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        webseeds: Vec::new(),
+        dereference_symlinks: false,
+        override_piece_length: None,
+        private: false,
+    };
+    let packed = tokio::task::spawn_blocking(move || {
+        pipe_bittorrent::pack::pack_path(&source_path, &pack_opts)
+    })
+    .await
+    .map_err(|e| anyhow!("local P2P packing task failed: {e}"))??;
+
+    let mut payload = json!({
+        "namespace": request.namespace,
+        "name": request.name,
+        "tag": request.tag,
+        "license": request.license,
+        "description": request.description,
+        "task": request.task,
+        "architecture": request.architecture,
+        "parameters_billions": request.parameters_billions,
+        "formats": formats,
+        "quantization": request.quantization,
+        "runtimes": runtimes,
+        "card": card,
+        "hardware": hardware,
+        "torrent_hex": hex::encode(&packed.torrent_bytes),
+        "manifest": packed.manifest,
+    });
+    if let Some(id) = request.request_id {
+        payload["request_id"] = json!(id);
+    }
+    if let Some(rev) = request.revision_id {
+        payload["revision_id"] = json!(rev);
+    }
+    if let Some(wallet) = request.wallet.as_deref().filter(|w| !w.is_empty()) {
+        payload["wallet"] = json!(wallet);
+    }
+    if let Some(org) = request.organization.as_deref().filter(|o| !o.is_empty()) {
+        payload["organization_id"] = json!(org);
+    }
+
+    let mut published = client.post("/v1/customer/models/p2p", payload).await?;
+
+    // Attempt zero-copy handoff to a running local `pipe bt seed` daemon so this node
+    // starts seeding the newly published model over P2P + WebRTC immediately.
+    let raw_source_root = if request.path.is_file() {
+        request
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        request.path.clone()
+    };
+    let bt_data_dir = std::env::var_os("PIPE_BT_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(pipe_bittorrent::config::default_data_dir);
+    let handed_off = match fs::canonicalize(&raw_source_root) {
+        Ok(seed_root) => pipe_bittorrent::daemon::handoff_archive_to_daemon(
+            &bt_data_dir,
+            &packed.meta,
+            &seed_root,
+            Some(&request.namespace),
+            Some(&request.name),
+            Some(&request.tag),
+        )
+        .await
+        .unwrap_or(false),
+        Err(_) => false,
+    };
+
+    if let Some(obj) = published.as_object_mut() {
+        obj.insert("skipped_hidden".into(), json!(skipped_hidden));
+        obj.insert("handed_off_to_daemon".into(), json!(handed_off));
+        if !handed_off {
+            obj.insert(
+                "next_steps".into(),
+                json!([
+                    format!(
+                        "Start a local seeder (`pipe bt seed`) and run `pipe bt share --name {}/{} --tag {} \"{}\"` so peers can download immediately.",
+                        request.namespace,
+                        request.name,
+                        request.tag,
+                        request.path.display()
+                    ),
+                    format!(
+                        "pipe models pull {}/{}{}",
+                        request.namespace,
+                        request.name,
+                        if request.tag == "latest" {
+                            String::new()
+                        } else {
+                            format!("@{}", request.tag)
+                        }
+                    ),
+                ]),
+            );
+        } else {
+            obj.insert(
+                "next_steps".into(),
+                json!([format!(
+                    "pipe models pull {}/{}{}",
+                    request.namespace,
+                    request.name,
+                    if request.tag == "latest" {
+                        String::new()
+                    } else {
+                        format!("@{}", request.tag)
+                    }
+                )]),
+            );
+        }
+    }
+    Ok(published)
 }
 
 async fn verify(client: &ControlClient, model: Uuid, revision: Uuid) -> Result<Value> {
@@ -1929,5 +2098,102 @@ mod tests {
         assert!(check_transfer_url("http://[::1]:9000/part", true).is_ok());
         assert!(is_loopback_url("http://[::1]:8080"));
         assert!(!is_loopback_url("https://api.pipe.network"));
+    }
+
+    #[tokio::test]
+    async fn upload_public_p2p_publishes_without_s3_or_wallet() {
+        let server = MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let model_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            model_dir.path().join("model.gguf"),
+            b"GGUF\x03\x00\x00\x00public-p2p-zero-s3-test-bytes",
+        )
+        .unwrap();
+        let client = ControlClient::for_test(Profile::new(server.uri()), root.path()).unwrap();
+        login(&client);
+        let model = Uuid::new_v4();
+        let revision = Uuid::new_v4();
+
+        Mock::given(method("GET"))
+            .and(path("/v1/customer/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "available": true,
+                "items": [],
+                "next_cursor": null
+            })))
+            .mount(&server)
+            .await;
+
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_clone = seen.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/customer/models/p2p"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["namespace"], json!("acme"));
+                assert_eq!(body["name"], json!("p2p-only"));
+                assert_eq!(body["license"], json!("MIT"));
+                assert!(body["torrent_hex"].as_str().is_some_and(|s| s.len() > 20));
+                assert_eq!(body["manifest"]["files"][0]["path"], json!("model.gguf"));
+                seen_clone.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": model,
+                    "model_id": model,
+                    "revision_id": revision,
+                    "namespace": "acme",
+                    "name": "p2p-only",
+                    "tag": "latest",
+                    "visibility": "public",
+                    "state": "published",
+                    "p2p_only": true,
+                    "infohash_v2": body["manifest"]["infohash_v2"],
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let res = upload(
+            &client,
+            Upload {
+                path: model_dir.path().to_path_buf(),
+                mlx: false,
+                namespace: "acme".into(),
+                name: "p2p-only".into(),
+                license: "MIT".into(),
+                wallet: None,
+                organization: None,
+                description: "Zero-S3 P2P model".into(),
+                task: "text-generation".into(),
+                architecture: "llama".into(),
+                parameters_billions: None,
+                quantization: "Q4_K_M".into(),
+                runtime: None,
+                memory_gib: None,
+                context_length: None,
+                concurrency: None,
+                notes: String::new(),
+                card: None,
+                model_id: None,
+                request_id: None,
+                revision_id: None,
+                base_model: None,
+                base_revision: None,
+                base_manifest: None,
+                wait: false,
+                publish: true,
+                public: true,
+                tag: "latest".into(),
+                timeout: 5,
+                upload_concurrency: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(res["p2p_only"], json!(true));
+        assert_eq!(res["state"], json!("published"));
+        assert_eq!(res["visibility"], json!("public"));
     }
 }
