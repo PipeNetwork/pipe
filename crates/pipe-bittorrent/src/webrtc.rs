@@ -23,24 +23,39 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer};
-use str0m::channel::ChannelId;
+use str0m::channel::{ChannelConfig, ChannelId};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use tokio::net::UdpSocket;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Notify, Semaphore};
+use tokio::task::JoinSet;
 
 /// WebRTC DataChannel label spoken by both `pipe bt seed` and the WebUI browser downloader.
 pub const WEBRTC_CHANNEL_LABEL: &str = "pipe-bt-v1";
-/// Maximum payload bytes per single DataChannel chunk request (16 KiB matches RFC 8831
-/// cross-browser SCTP interop limit and BEP-52 Merkle leaf block size).
-pub const MAX_CHUNK_LEN: u32 = 16 * 1024;
-/// Maximum concurrent browser WebRTC sessions per Pipe node.
+/// Maximum payload bytes per single DataChannel chunk request (64 KiB matches `Swarm::read_file_chunk`
+/// and stays well within RFC 8831 / browser 256 KiB `max-message-size`; backwards-compatible with
+/// 16 KiB clients).
+pub const MAX_CHUNK_LEN: u32 = 64 * 1024;
+/// Maximum concurrent browser/CLI WebRTC sessions per Pipe node.
 pub const MAX_WEBRTC_SESSIONS: usize = 16;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_OUTBOUND_QUEUE_FRAMES: usize = 64;
+const MAX_OUTBOUND_QUEUE_FRAMES: usize = 256;
 const MAX_INBOUND_LAN_PEERS: usize = 16;
-const CLIENT_MAX_INFLIGHT_CHUNKS: usize = 16;
+const CLIENT_MAX_INFLIGHT_CHUNKS: usize = 64;
+const CLIENT_MAX_ACTIVE_PIECES: usize = 4;
+const CLIENT_MAX_CONCURRENT_WRITES: usize = 4;
+const CLIENT_MAX_PARALLEL_SESSIONS: usize = 4;
+const UDP_SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024;
+// Keep batch size strictly below `dimpl`'s `max_queue_rx` (30) so DTLS never drops burst packets
+// while letting SCTP coalesce ~16 incoming packets into a single cumulative SACK.
+const UDP_RECV_BATCH_MAX: usize = 16;
+const SCTP_MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+const SCTP_MAX_MESSAGE_BYTES: u32 = 2 * 1024 * 1024;
+// RFC 9000 IPv6-safe UDP payload MTU (`1280 - 40 - 8 = 1232`); aligns cleanly with `sctp-proto`'s
+// `INITIAL_MTU = 1228` with zero IPv4/IPv6 fragmentation risk.
+const WEBRTC_MTU_TARGET: usize = 1232;
+const WEBRTC_MTU_WARN: usize = 1280;
 const CLIENT_OFFER_POLL_ATTEMPTS: usize = 3;
 const CLIENT_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
 pub const NAT_POS_SIGNING_DOMAIN: &str = "pipe-bt-nat-pos-v1\n";
@@ -201,18 +216,64 @@ pub struct PreparedWebRtcSession {
     allow_loopback: bool,
 }
 
+/// Bind a UDP socket with large OS send/receive buffers (4 MiB best-effort) so DTLS/SCTP bursts
+/// don't trigger silent kernel drops and SCTP RTO backoff.
+fn bind_tuned_udp_socket(local_ip: IpAddr) -> Result<UdpSocket> {
+    let domain = if local_ip.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(BtError::Io)?;
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUF_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUF_BYTES);
+    sock.set_nonblocking(true).map_err(BtError::Io)?;
+    sock.bind(&SocketAddr::new(local_ip, 0).into())
+        .map_err(BtError::Io)?;
+    let std_sock: StdUdpSocket = sock.into();
+    UdpSocket::from_std(std_sock).map_err(BtError::Io)
+}
+
+/// Build a `str0m::Rtc` instance configured for high-throughput bulk DataChannel transfers
+/// (4 MiB SCTP send buffer, 2 MiB SCTP receive window `a_rwnd`, and IPv6-safe 1232B MTU).
+fn build_tuned_rtc() -> Rtc {
+    Rtc::builder()
+        .set_sctp_max_buffered_amount(SCTP_MAX_BUFFERED_BYTES)
+        .set_sctp_max_message_size(SCTP_MAX_MESSAGE_BYTES)
+        .set_mtu(WEBRTC_MTU_TARGET..=WEBRTC_MTU_WARN)
+        .build(Instant::now())
+}
+
+/// Fast-path non-blocking UDP transmit with async fallback and brief `ENOBUFS` retry so high-rate
+/// DTLS/SCTP bursts don't silently drop packets into SCTP's 1–3s RTO backoff.
+async fn send_udp_reliable(socket: &UdpSocket, contents: &[u8], dst: SocketAddr) {
+    for attempt in 0..4 {
+        match socket.try_send_to(contents, dst) {
+            Ok(_) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let _ = socket.send_to(contents, dst).await;
+                return;
+            }
+            // macOS/BSD ENOBUFS (55) or Linux ENOBUFS (105): yield briefly and retry.
+            Err(e) if matches!(e.raw_os_error(), Some(55) | Some(105)) && attempt < 3 => {
+                tokio::task::yield_now().await;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 pub async fn prepare_answer_session(
     offer_sdp: &str,
     stun_servers: &[SocketAddr],
     allow_loopback: bool,
 ) -> Result<(String, PreparedWebRtcSession)> {
     let local_ip = detect_local_udp_ip(allow_loopback);
-    let socket = UdpSocket::bind(SocketAddr::new(local_ip, 0))
-        .await
-        .map_err(BtError::Io)?;
+    let socket = bind_tuned_udp_socket(local_ip)?;
     let local_addr = socket.local_addr().map_err(BtError::Io)?;
 
-    let mut rtc = Rtc::new(Instant::now());
+    let mut rtc = build_tuned_rtc();
     if let Ok(cand) = Candidate::host(local_addr, "udp") {
         rtc.add_local_candidate(cand);
     }
@@ -317,7 +378,7 @@ pub async fn run_webrtc_session(
                         || !is_non_public_ip(tx.destination.ip())
                         || inbound_lan_peers.contains(&tx.destination);
                     if dst_ok {
-                        let _ = sess.socket.send_to(&tx.contents, tx.destination).await;
+                        send_udp_reliable(&sess.socket, &tx.contents, tx.destination).await;
                     }
                 }
                 Ok(Output::Event(ev)) => match ev {
@@ -363,38 +424,52 @@ pub async fn run_webrtc_session(
             break;
         }
 
-        // Fulfill chunk requests from verified local PieceStorage, obeying global upload limiter.
+        // Fulfill chunk requests in a single batched storage read, obeying global upload limiter.
         if !pending_requests.is_empty() {
+            let mut batch_meta: Vec<(ChannelId, ChunkRequest)> = Vec::new();
+            let mut batch_args: Vec<(usize, u64, u32)> = Vec::new();
             for (cid, req) in pending_requests {
-                if outbound_queue.len() >= MAX_OUTBOUND_QUEUE_FRAMES {
+                if outbound_queue.len() + batch_meta.len() >= MAX_OUTBOUND_QUEUE_FRAMES {
                     outbound_queue.push_back((
                         cid,
                         encode_chunk_err(req.file_index, req.offset, ERR_BUSY).to_vec(),
                     ));
                     continue;
                 }
-                match swarm
-                    .read_file_chunk(req.file_index as usize, req.offset, req.length)
-                    .await
-                {
-                    Ok(Some(bytes)) => {
-                        node.upload_limiter().acquire(bytes.len()).await;
-                        outbound_queue
-                            .push_back((cid, encode_chunk_ok(req.file_index, req.offset, &bytes)));
-                    }
-                    Ok(None) => {
-                        outbound_queue.push_back((
-                            cid,
-                            encode_chunk_err(req.file_index, req.offset, ERR_PIECE_UNAVAILABLE)
-                                .to_vec(),
-                        ));
-                    }
-                    Err(_) => {
-                        outbound_queue.push_back((
-                            cid,
-                            encode_chunk_err(req.file_index, req.offset, ERR_INVALID_RANGE)
-                                .to_vec(),
-                        ));
+                batch_args.push((req.file_index as usize, req.offset, req.length));
+                batch_meta.push((cid, req));
+            }
+            if !batch_args.is_empty() {
+                let results = swarm.read_file_chunks_batch(&batch_args).await;
+                let total_ok_bytes: usize = results
+                    .iter()
+                    .filter_map(|r| r.as_ref().ok().and_then(|o| o.as_ref()).map(Vec::len))
+                    .sum();
+                if total_ok_bytes > 0 {
+                    node.upload_limiter().acquire(total_ok_bytes).await;
+                }
+                for ((cid, req), res) in batch_meta.into_iter().zip(results) {
+                    match res {
+                        Ok(Some(bytes)) => {
+                            outbound_queue.push_back((
+                                cid,
+                                encode_chunk_ok(req.file_index, req.offset, &bytes),
+                            ));
+                        }
+                        Ok(None) => {
+                            outbound_queue.push_back((
+                                cid,
+                                encode_chunk_err(req.file_index, req.offset, ERR_PIECE_UNAVAILABLE)
+                                    .to_vec(),
+                            ));
+                        }
+                        Err(_) => {
+                            outbound_queue.push_back((
+                                cid,
+                                encode_chunk_err(req.file_index, req.offset, ERR_INVALID_RANGE)
+                                    .to_vec(),
+                            ));
+                        }
                     }
                 }
             }
@@ -404,9 +479,53 @@ pub async fn run_webrtc_session(
             continue;
         }
 
+        // Only batch incoming packets once DTLS/SCTP is established (strictly < dimpl's 30-slot
+        // `max_queue_rx`), and take a non-blocking `try_recv_from` fast path before `select!`.
+        let batch_limit = if connected { UDP_RECV_BATCH_MAX } else { 1 };
+        let mut feed_packet = |pkt: &[u8], source: SocketAddr, now_rx: Instant| {
+            let src_ok = if (sess.allow_loopback && source.ip().is_loopback())
+                || !is_non_public_ip(source.ip())
+            {
+                true
+            } else if is_same_rfc1918_lan(source.ip(), sess.local_addr.ip()) {
+                if inbound_lan_peers.contains(&source) {
+                    true
+                } else if inbound_lan_peers.len() < MAX_INBOUND_LAN_PEERS
+                    && is_stun_binding_request(pkt)
+                {
+                    inbound_lan_peers.insert(source);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if src_ok {
+                if let Ok(rx) = Receive::new(Protocol::Udp, source, sess.local_addr, pkt) {
+                    let _ = sess.rtc.handle_input(Input::Receive(now_rx, rx));
+                }
+            }
+        };
+
+        let mut drained_any = false;
+        let now_rx = Instant::now();
+        for _ in 0..batch_limit {
+            match sess.socket.try_recv_from(&mut recv_buf) {
+                Ok((n, source)) => {
+                    drained_any = true;
+                    feed_packet(&recv_buf[..n], source, now_rx);
+                }
+                Err(_) => break,
+            }
+        }
+        if drained_any {
+            continue;
+        }
+
         let sleep_dur = next_timeout
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(250));
+            .min(Duration::from_millis(50));
         tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => {
                 if sess.rtc.handle_input(Input::Timeout(Instant::now())).is_err() {
@@ -414,30 +533,17 @@ pub async fn run_webrtc_session(
                 }
             }
             res = sess.socket.recv_from(&mut recv_buf) => {
-                if let Ok((n, source)) = res {
-                    let src_ok = if (sess.allow_loopback && source.ip().is_loopback())
-                        || !is_non_public_ip(source.ip())
-                    {
-                        true
-                    } else if is_same_rfc1918_lan(source.ip(), sess.local_addr.ip()) {
-                        if inbound_lan_peers.contains(&source) {
-                            true
-                        } else if inbound_lan_peers.len() < MAX_INBOUND_LAN_PEERS
-                            && is_stun_binding_request(&recv_buf[..n])
-                        {
-                            inbound_lan_peers.insert(source);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
+                let mut first = res;
+                let now_rx = Instant::now();
+                for batch_idx in 0..batch_limit {
+                    let Ok((n, source)) = first else {
+                        break;
                     };
-                    if src_ok {
-                        if let Ok(rx) = Receive::new(Protocol::Udp, source, sess.local_addr, &recv_buf[..n]) {
-                            let _ = sess.rtc.handle_input(Input::Receive(Instant::now(), rx));
-                        }
+                    feed_packet(&recv_buf[..n], source, now_rx);
+                    if batch_idx + 1 >= batch_limit {
+                        break;
                     }
+                    first = sess.socket.try_recv_from(&mut recv_buf);
                 }
             }
             _ = shutdown.changed() => {
@@ -590,7 +696,7 @@ pub async fn run_webrtc_signaling_worker(
         let infohashes = node.active_public_infohash_v2_hexes().await;
         if infohashes.is_empty() {
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 _ = shutdown.changed() => break,
             }
         }
@@ -666,31 +772,33 @@ pub async fn run_webrtc_signaling_worker(
             continue;
         };
 
-        let Ok((answer_sdp, prepared)) =
-            prepare_answer_session(&offer.offer_sdp, &cached_stuns, allow_loopback).await
-        else {
-            drop(permit);
-            continue;
-        };
-
-        let ans_hdrs = sign_node_origin_headers(&node_key, "swarm-webrtc-answer", &offer.offer_id);
-        let ans_url = format!("{base}/v1/models/swarm/webrtc/answers/{}", offer.offer_id);
-        let ans_ok = http
-            .post(&ans_url)
-            .headers(ans_hdrs)
-            .json(&serde_json::json!({ "sdp": answer_sdp }))
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        if !ans_ok {
-            drop(permit);
-            continue;
-        }
-
+        // Spawn STUN gathering + SDP answer posting + session loop concurrently so a single
+        // seeder immediately polls and claims parallel sibling offers without blocking on RTTs.
+        let http_c = http.clone();
+        let base_c = base.clone();
+        let key_c = node_key.clone();
+        let stuns_c = cached_stuns.clone();
         let node_c = node.clone();
         let shut_c = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let Ok((answer_sdp, prepared)) =
+                prepare_answer_session(&offer.offer_sdp, &stuns_c, allow_loopback).await
+            else {
+                return;
+            };
+            let ans_hdrs = sign_node_origin_headers(&key_c, "swarm-webrtc-answer", &offer.offer_id);
+            let ans_url = format!("{base_c}/v1/models/swarm/webrtc/answers/{}", offer.offer_id);
+            let ans_ok = http_c
+                .post(&ans_url)
+                .headers(ans_hdrs)
+                .json(&serde_json::json!({ "sdp": answer_sdp }))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+            if !ans_ok {
+                return;
+            }
             run_webrtc_session(prepared, node_c, swarm, shut_c).await;
         });
     }
@@ -712,73 +820,37 @@ struct OfferStatusResponse {
     answer_sdp: Option<String>,
 }
 
+type PieceWork = (u32, usize, u64, u32);
+
 struct ActiveWebRtcPiece {
+    work: PieceWork,
     buf: Vec<u8>,
     received_bytes: u32,
-    total_bytes: u32,
 }
 
-/// Pure-Rust WebRTC DataChannel puller (`pipe-bt-v1`) enabling NAT-to-NAT downloads for both
-/// `pipe models pull` and `pipe bt seed` auto-rebalance when direct TCP/uTP peers are unreachable.
-///
-/// Zero model bytes ever traverse `lattice-api`: Lattice relays only the tiny SDP offer/answer
-/// (~2 KiB) and STUN server directory; all piece bytes travel peer-to-peer over DTLS/SCTP and are
-/// cryptographically verified via `Swarm::write_verified_external_piece` (BEP-52 SHA-256).
-///
-/// Returns `Ok(true)` if the swarm completed (or made verified progress and finished), `Ok(false)`
-/// if no peer answered or the peer disconnected before completion so the caller may retry.
-pub async fn pull_swarm_via_webrtc(
-    api_url: &str,
-    swarm: Arc<Swarm>,
+struct SharedPieceWork {
+    queue: VecDeque<PieceWork>,
+    in_flight: usize,
+}
+
+struct PreparedClientOffer {
+    rtc: Rtc,
+    pending_offer: str0m::change::SdpPendingOffer,
+    client_cid: ChannelId,
+    socket: UdpSocket,
+    local_addr: SocketAddr,
+    offer_sdp: String,
+}
+
+async fn prepare_client_offer(
+    stun_addrs: &[SocketAddr],
     allow_loopback: bool,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<bool> {
-    if swarm.meta().is_private {
-        return Ok(false);
-    }
-    let Some(ih2) = swarm.meta().infohash_v2 else {
-        return Ok(false);
-    };
-    let mut missing = swarm.missing_wanted_pieces().await;
-    if missing.is_empty() {
-        return Ok(true);
-    }
-
-    let base = api_url.trim_end_matches('/');
-    let http = Client::builder()
-        .user_agent(format!("pipe-bittorrent/{}", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| BtError::Protocol(format!("webrtc client http init failed: {e}")))?;
-
-    // 1. Discover reachable STUN servers from Lattice (best-effort; continues with host candidate if empty).
-    let mut stun_addrs = Vec::new();
-    if let Ok(resp) = http
-        .get(format!("{base}/v1/models/swarm/webrtc/ice"))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(parsed) = resp.json::<IceResponse>().await {
-                stun_addrs = resolve_stun_urls(
-                    parsed.ice_servers.into_iter().flat_map(|e| e.urls),
-                    allow_loopback,
-                )
-                .await;
-            }
-        }
-    }
-
-    // 2. Bind ephemeral UDP socket, gather host + STUN srflx candidates, and create SDP offer.
+) -> Result<PreparedClientOffer> {
     let local_ip = detect_local_udp_ip(allow_loopback);
-    let socket = UdpSocket::bind(SocketAddr::new(local_ip, 0))
-        .await
-        .map_err(BtError::Io)?;
+    let socket = bind_tuned_udp_socket(local_ip)?;
     let local_addr = socket.local_addr().map_err(BtError::Io)?;
 
-    let mut rtc = Rtc::new(Instant::now());
+    let mut rtc = build_tuned_rtc();
     if let Ok(cand) = Candidate::host(local_addr, "udp") {
         rtc.add_local_candidate(cand);
     }
@@ -796,96 +868,114 @@ pub async fn pull_swarm_via_webrtc(
     }
 
     let mut sdp_api = rtc.sdp_api();
-    let client_cid = sdp_api.add_channel(WEBRTC_CHANNEL_LABEL.to_owned());
+    // Unordered, reliable DataChannel avoids SCTP head-of-line blocking (every chunk frame carries
+    // its own `(file_index, offset)` header and is reassembled by offset).
+    let client_cid = sdp_api.add_channel_with_config(ChannelConfig {
+        label: WEBRTC_CHANNEL_LABEL.to_owned(),
+        ordered: false,
+        ..Default::default()
+    });
     let Some((offer, pending_offer)) = sdp_api.apply() else {
-        return Ok(false);
+        return Err(BtError::Protocol(
+            "str0m failed to generate WebRTC SDP offer".into(),
+        ));
     };
     let offer_sdp = offer.to_sdp_string();
+    Ok(PreparedClientOffer {
+        rtc,
+        pending_offer,
+        client_cid,
+        socket,
+        local_addr,
+        offer_sdp,
+    })
+}
 
-    // 3. Submit offer to Lattice signaling rendezvous and poll for a Pipe node's SDP answer.
-    let ih2_hex = hex::encode(ih2);
-    let offer_resp = tokio::select! {
-        r = http
-            .post(format!("{base}/v1/models/swarm/webrtc/offers"))
-            .json(&serde_json::json!({
-                "infohash_v2": ih2_hex,
-                "offers": [{ "sdp": offer_sdp }],
-            }))
-            .send() => r,
-        _ = shutdown.changed() => return Ok(false),
-    };
-    let Ok(resp) = offer_resp else {
-        return Ok(false);
-    };
-    if !resp.status().is_success() {
-        return Ok(false);
-    }
-    let Ok(created) = resp.json::<CreateOffersResponse>().await else {
-        return Ok(false);
-    };
-    let _ = &created.ice_servers;
-    let Some(offer_id) = created.offer_ids.into_iter().next() else {
-        return Ok(false);
-    };
+#[allow(clippy::too_many_arguments)]
+async fn run_webrtc_pull_worker(
+    http: Client,
+    base: String,
+    offer_id: String,
+    prepared: PreparedClientOffer,
+    swarm: Arc<Swarm>,
+    shared_work: Arc<std::sync::Mutex<SharedPieceWork>>,
+    work_notify: Arc<Notify>,
+    done_tx: Arc<watch::Sender<bool>>,
+    mut done_rx: watch::Receiver<bool>,
+    allow_loopback: bool,
+) -> Result<()> {
+    let PreparedClientOffer {
+        mut rtc,
+        pending_offer,
+        client_cid,
+        socket,
+        local_addr,
+        ..
+    } = prepared;
 
+    // 1. Poll Lattice signaling rendezvous for a Pipe node's SDP answer.
     let mut answer_sdp: Option<String> = None;
     for _ in 0..CLIENT_OFFER_POLL_ATTEMPTS {
-        if *shutdown.borrow() || !swarm.has_uncompleted_wanted().await {
-            return Ok(!swarm.has_uncompleted_wanted().await);
+        if *done_rx.borrow() || !swarm.has_uncompleted_wanted().await {
+            return Ok(());
         }
         let poll_res = tokio::select! {
             r = http
                 .get(format!("{base}/v1/models/swarm/webrtc/offers/{offer_id}?wait_ms=5000"))
                 .send() => r,
-            _ = shutdown.changed() => return Ok(false),
+            _ = done_rx.changed() => return Ok(()),
         };
         let Ok(resp) = poll_res else {
-            return Ok(false);
+            return Ok(());
         };
         if !resp.status().is_success() {
-            return Ok(false);
+            return Ok(());
         }
         let Ok(st) = resp.json::<OfferStatusResponse>().await else {
-            return Ok(false);
+            return Ok(());
         };
         if st.status == "answered" {
             answer_sdp = st.answer_sdp;
             break;
         }
         if st.status == "expired" {
-            return Ok(false);
+            return Ok(());
         }
     }
     let Some(raw_answer) = answer_sdp else {
-        return Ok(false);
+        return Ok(());
     };
+    if *done_rx.borrow() {
+        return Ok(());
+    }
 
     let filtered_answer =
         filter_answer_sdp_candidates(&raw_answer, local_addr.ip(), allow_loopback);
     let Ok(parsed_answer) = SdpAnswer::from_sdp_string(&filtered_answer) else {
-        return Ok(false);
+        return Ok(());
     };
     if rtc
         .sdp_api()
         .accept_answer(pending_offer, parsed_answer)
         .is_err()
     {
-        return Ok(false);
+        return Ok(());
     }
 
-    // 4. Drive ICE + DTLS + SCTP and pull missing wanted pieces over `pipe-bt-v1`, verifying every
-    //    piece cryptographically against BEP-52 SHA-256 via `Swarm::write_verified_external_piece`.
-    let mut piece_queue: VecDeque<(u32, usize, u64, u32)> = missing.drain(..).collect();
+    // 2. Drive ICE + DTLS + SCTP and pull pieces from the shared work-stealing queue over
+    //    `pipe-bt-v1`, verifying every piece via `Swarm::write_verified_external_piece`.
     let mut pending_chunks: VecDeque<(u32, usize, u64, u32, u32)> = VecDeque::new();
     // Key: `(file_index, offset_in_file)` -> `(piece_idx, offset_in_piece, expected_len)`
     let mut inflight: HashMap<(usize, u64), (u32, u32, u32)> = HashMap::new();
     let mut active_pieces: HashMap<u32, ActiveWebRtcPiece> = HashMap::new();
+    let mut write_tasks: JoinSet<(PieceWork, Result<bool>)> = JoinSet::new();
 
     let mut channel_open = false;
     let started = Instant::now();
     let mut last_activity = started;
     let mut recv_buf = vec![0u8; 65_536];
     let mut peer_ok = true;
+    let mut fatal_err: Option<BtError> = None;
 
     let addr_allowed = |ip: IpAddr| -> bool {
         (allow_loopback && ip.is_loopback())
@@ -893,29 +983,96 @@ pub async fn pull_swarm_via_webrtc(
             || is_same_rfc1918_lan(ip, local_addr.ip())
     };
 
-    while peer_ok && !*shutdown.borrow() && rtc.is_alive() {
+    let finish_write_result =
+        |res: std::result::Result<(PieceWork, Result<bool>), tokio::task::JoinError>,
+         shared_work: &Arc<std::sync::Mutex<SharedPieceWork>>,
+         work_notify: &Arc<Notify>,
+         done_tx: &Arc<watch::Sender<bool>>,
+         peer_ok: &mut bool,
+         fatal_err: &mut Option<BtError>| {
+            match res {
+                Ok((_work, Ok(_))) => {
+                    let mut g = shared_work.lock().unwrap_or_else(|e| e.into_inner());
+                    g.in_flight = g.in_flight.saturating_sub(1);
+                    if g.queue.is_empty() && g.in_flight == 0 {
+                        let _ = done_tx.send(true);
+                    }
+                }
+                Ok((work, Err(BtError::Integrity(_)))) => {
+                    let mut g = shared_work.lock().unwrap_or_else(|e| e.into_inner());
+                    g.queue.push_front(work);
+                    g.in_flight = g.in_flight.saturating_sub(1);
+                    drop(g);
+                    work_notify.notify_waiters();
+                    *peer_ok = false;
+                }
+                Ok((work, Err(e))) => {
+                    let mut g = shared_work.lock().unwrap_or_else(|e| e.into_inner());
+                    g.queue.push_front(work);
+                    g.in_flight = g.in_flight.saturating_sub(1);
+                    drop(g);
+                    work_notify.notify_waiters();
+                    *peer_ok = false;
+                    if fatal_err.is_none() {
+                        *fatal_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    *peer_ok = false;
+                }
+            }
+        };
+
+    while peer_ok && !*done_rx.borrow() && rtc.is_alive() {
+        while let Some(res) = write_tasks.try_join_next() {
+            finish_write_result(
+                res,
+                &shared_work,
+                &work_notify,
+                &done_tx,
+                &mut peer_ok,
+                &mut fatal_err,
+            );
+        }
+        if !peer_ok || *done_rx.borrow() {
+            break;
+        }
+
         let now = Instant::now();
         if !channel_open && now.duration_since(started) >= HANDSHAKE_TIMEOUT {
             break;
         }
-        if channel_open && now.duration_since(last_activity) >= CLIENT_CHUNK_TIMEOUT {
+        if channel_open
+            && !inflight.is_empty()
+            && now.duration_since(last_activity) >= CLIENT_CHUNK_TIMEOUT
+        {
             break;
         }
 
-        // Enqueue up to 2 pieces at a time into `pending_chunks` to bound memory to ~2 pieces.
+        // Claim pieces from the shared queue to keep our 4 MiB SCTP window saturated.
         if channel_open {
-            while active_pieces.len() < 2 && pending_chunks.len() < CLIENT_MAX_INFLIGHT_CHUNKS {
-                let Some((piece_idx, file_index, offset_in_file, payload_len)) =
-                    piece_queue.pop_front()
+            while active_pieces.len() < CLIENT_MAX_ACTIVE_PIECES
+                && pending_chunks.len() < CLIENT_MAX_INFLIGHT_CHUNKS
+            {
+                let next_work = {
+                    let mut g = shared_work.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(w) = g.queue.pop_front() {
+                        g.in_flight += 1;
+                        Some(w)
+                    } else {
+                        None
+                    }
+                };
+                let Some(work @ (piece_idx, file_index, offset_in_file, payload_len)) = next_work
                 else {
                     break;
                 };
                 active_pieces.insert(
                     piece_idx,
                     ActiveWebRtcPiece {
+                        work,
                         buf: vec![0u8; payload_len as usize],
                         received_bytes: 0,
-                        total_bytes: payload_len,
                     },
                 );
                 let mut off_in_piece = 0u32;
@@ -951,6 +1108,9 @@ pub async fn pull_swarm_via_webrtc(
                                 (file_index, file_off),
                                 (piece_idx, off_in_piece, chunk_len),
                             );
+                            if inflight.len() == 1 {
+                                last_activity = Instant::now();
+                            }
                         }
                         Ok(false) => break, // SCTP buffer full; flush Transmit packets first
                         Err(_) => {
@@ -966,8 +1126,9 @@ pub async fn pull_swarm_via_webrtc(
             }
         }
 
-        let mut next_timeout = Instant::now() + Duration::from_millis(250);
-        let mut completed_pieces: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut next_timeout = Instant::now() + Duration::from_millis(50);
+        let mut completed_pieces: Vec<(PieceWork, Vec<u8>)> = Vec::new();
+        let mut received_any_chunk = false;
         loop {
             match rtc.poll_output() {
                 Ok(Output::Timeout(t)) => {
@@ -976,16 +1137,18 @@ pub async fn pull_swarm_via_webrtc(
                 }
                 Ok(Output::Transmit(tx)) => {
                     if addr_allowed(tx.destination.ip()) {
-                        let _ = socket.send_to(&tx.contents, tx.destination).await;
+                        send_udp_reliable(&socket, &tx.contents, tx.destination).await;
                     }
                 }
                 Ok(Output::Event(ev)) => match ev {
                     Event::ChannelOpen(cid, _) if cid == client_cid => {
                         channel_open = true;
+                        received_any_chunk = true;
                         last_activity = Instant::now();
                     }
                     Event::ChannelData(data) if data.id == client_cid && data.binary => {
                         last_activity = Instant::now();
+                        received_any_chunk = true;
                         if data.data.len() >= 13 && data.data[0] == MSG_CHUNK_OK {
                             let fidx =
                                 u32::from_be_bytes(data.data[1..5].try_into().unwrap()) as usize;
@@ -1004,9 +1167,9 @@ pub async fn pull_swarm_via_webrtc(
                                     ap.buf[start..end].copy_from_slice(payload);
                                     ap.received_bytes =
                                         ap.received_bytes.saturating_add(expected_len);
-                                    if ap.received_bytes == ap.total_bytes {
+                                    if ap.received_bytes == ap.work.3 {
                                         if let Some(done) = active_pieces.remove(&piece_idx) {
-                                            completed_pieces.push((piece_idx, done.buf));
+                                            completed_pieces.push((done.work, done.buf));
                                         }
                                     }
                                 }
@@ -1033,32 +1196,74 @@ pub async fn pull_swarm_via_webrtc(
             }
         }
 
-        for (piece_idx, piece_buf) in completed_pieces {
-            match swarm
-                .write_verified_external_piece(piece_idx, piece_buf)
-                .await
-            {
-                Ok(_) => {}
-                Err(BtError::Integrity(_)) => {
-                    // Malicious or corrupt WebRTC peer: terminate session immediately.
-                    return Ok(false);
+        // Dispatch completed pieces to background SHA-256 verification + disk write tasks.
+        for (work, piece_buf) in completed_pieces {
+            while write_tasks.len() >= CLIENT_MAX_CONCURRENT_WRITES {
+                if let Some(res) = write_tasks.join_next().await {
+                    finish_write_result(
+                        res,
+                        &shared_work,
+                        &work_notify,
+                        &done_tx,
+                        &mut peer_ok,
+                        &mut fatal_err,
+                    );
                 }
-                Err(e) => return Err(e),
             }
+            if !peer_ok {
+                let mut g = shared_work.lock().unwrap_or_else(|e| e.into_inner());
+                g.queue.push_front(work);
+                g.in_flight = g.in_flight.saturating_sub(1);
+                drop(g);
+                work_notify.notify_waiters();
+                break;
+            }
+            let sw_c = swarm.clone();
+            write_tasks.spawn(async move {
+                let res = sw_c.write_verified_external_piece(work.0, piece_buf).await;
+                (work, res)
+            });
         }
 
-        if piece_queue.is_empty()
-            && pending_chunks.is_empty()
-            && inflight.is_empty()
-            && active_pieces.is_empty()
-        {
-            return Ok(!swarm.has_uncompleted_wanted().await);
-        }
-        if !swarm.has_uncompleted_wanted().await {
-            return Ok(true);
-        }
-        if !peer_ok {
+        if !peer_ok || *done_rx.borrow() {
             break;
+        }
+
+        let has_more_work = !pending_chunks.is_empty()
+            || !shared_work
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queue
+                .is_empty();
+        if channel_open
+            && received_any_chunk
+            && inflight.len() < CLIENT_MAX_INFLIGHT_CHUNKS
+            && has_more_work
+        {
+            continue;
+        }
+
+        // Non-blocking fast path before entering `tokio::select!`.
+        let batch_limit = if channel_open { UDP_RECV_BATCH_MAX } else { 1 };
+        let mut drained_any = false;
+        let now_rx = Instant::now();
+        for _ in 0..batch_limit {
+            match socket.try_recv_from(&mut recv_buf) {
+                Ok((n, source)) => {
+                    drained_any = true;
+                    if addr_allowed(source.ip()) {
+                        if let Ok(rx) =
+                            Receive::new(Protocol::Udp, source, local_addr, &recv_buf[..n])
+                        {
+                            let _ = rtc.handle_input(Input::Receive(now_rx, rx));
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if drained_any {
+            continue;
         }
 
         let sleep_dur = next_timeout
@@ -1071,18 +1276,224 @@ pub async fn pull_swarm_via_webrtc(
                 }
             }
             res = socket.recv_from(&mut recv_buf) => {
-                if let Ok((n, source)) = res {
+                let mut first = res;
+                let now_rx = Instant::now();
+                for batch_idx in 0..batch_limit {
+                    let Ok((n, source)) = first else {
+                        break;
+                    };
                     if addr_allowed(source.ip()) {
                         if let Ok(rx) = Receive::new(Protocol::Udp, source, local_addr, &recv_buf[..n]) {
-                            let _ = rtc.handle_input(Input::Receive(Instant::now(), rx));
+                            let _ = rtc.handle_input(Input::Receive(now_rx, rx));
                         }
                     }
+                    if batch_idx + 1 >= batch_limit {
+                        break;
+                    }
+                    first = socket.try_recv_from(&mut recv_buf);
                 }
             }
-            _ = shutdown.changed() => break,
+            Some(res) = write_tasks.join_next(), if !write_tasks.is_empty() => {
+                finish_write_result(
+                    res,
+                    &shared_work,
+                    &work_notify,
+                    &done_tx,
+                    &mut peer_ok,
+                    &mut fatal_err,
+                );
+            }
+            _ = work_notify.notified(), if channel_open && active_pieces.is_empty() => {}
+            _ = done_rx.changed() => break,
         }
     }
 
+    // Return any incomplete pieces back to the shared queue immediately so surviving sibling
+    // sessions can finish them without waiting on this worker.
+    if !active_pieces.is_empty() {
+        let mut g = shared_work.lock().unwrap_or_else(|e| e.into_inner());
+        let returned = active_pieces.len();
+        for (_, ap) in active_pieces.drain() {
+            g.queue.push_front(ap.work);
+        }
+        g.in_flight = g.in_flight.saturating_sub(returned);
+        drop(g);
+        work_notify.notify_waiters();
+    }
+
+    // Drain any already-spawned verification/write tasks so completed pieces are preserved and
+    // `shared_work.in_flight` accounting stays exact.
+    while let Some(res) = write_tasks.join_next().await {
+        finish_write_result(
+            res,
+            &shared_work,
+            &work_notify,
+            &done_tx,
+            &mut peer_ok,
+            &mut fatal_err,
+        );
+    }
+
+    if let Some(err) = fatal_err {
+        let _ = done_tx.send(true);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Pure-Rust WebRTC DataChannel puller (`pipe-bt-v1`) enabling NAT-to-NAT downloads for both
+/// `pipe models pull` and `pipe bt seed` auto-rebalance when direct TCP/uTP peers are unreachable.
+///
+/// Opens up to 4 parallel WebRTC sessions striping pieces from a shared work-stealing queue
+/// across multiple NATed Pipe seeders (and multiple CPU cores against a single seeder).
+/// Zero model bytes ever traverse `lattice-api`: Lattice relays only the tiny SDP offers/answers
+/// and STUN server directory; all piece bytes travel peer-to-peer over DTLS/SCTP and are
+/// cryptographically verified via `Swarm::write_verified_external_piece` (BEP-52 SHA-256).
+///
+/// Returns `Ok(true)` if the swarm completed (or made verified progress and finished), `Ok(false)`
+/// if no peer answered or peers disconnected before completion so the caller may retry.
+pub async fn pull_swarm_via_webrtc(
+    api_url: &str,
+    swarm: Arc<Swarm>,
+    allow_loopback: bool,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<bool> {
+    if swarm.meta().is_private {
+        return Ok(false);
+    }
+    let Some(ih2) = swarm.meta().infohash_v2 else {
+        return Ok(false);
+    };
+    let missing = swarm.missing_wanted_pieces().await;
+    if missing.is_empty() {
+        return Ok(true);
+    }
+
+    let base = api_url.trim_end_matches('/').to_owned();
+    let http = Client::builder()
+        .user_agent(format!("pipe-bittorrent/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| BtError::Protocol(format!("webrtc client http init failed: {e}")))?;
+
+    // 1. Discover reachable STUN servers from Lattice (best-effort; continues with host candidate if empty).
+    let mut stun_addrs = Vec::new();
+    if let Ok(resp) = http
+        .get(format!("{base}/v1/models/swarm/webrtc/ice"))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(parsed) = resp.json::<IceResponse>().await {
+                stun_addrs = resolve_stun_urls(
+                    parsed.ice_servers.into_iter().flat_map(|e| e.urls),
+                    allow_loopback,
+                )
+                .await;
+            }
+        }
+    }
+
+    // 2. Prepare up to `CLIENT_MAX_PARALLEL_SESSIONS` (4) tuned UDP sockets & SDP offers in parallel.
+    let num_sessions = missing.len().clamp(1, CLIENT_MAX_PARALLEL_SESSIONS);
+    let mut prep_set = JoinSet::new();
+    for idx in 0..num_sessions {
+        let stuns = stun_addrs.clone();
+        prep_set.spawn(async move {
+            let res = prepare_client_offer(&stuns, allow_loopback).await;
+            (idx, res)
+        });
+    }
+    let mut prepared_slots: Vec<Option<PreparedClientOffer>> =
+        (0..num_sessions).map(|_| None).collect();
+    while let Some(joined) = prep_set.join_next().await {
+        if let Ok((idx, Ok(prep))) = joined {
+            prepared_slots[idx] = Some(prep);
+        }
+    }
+    let prepared: Vec<PreparedClientOffer> = prepared_slots.into_iter().flatten().collect();
+    if prepared.is_empty() {
+        return Ok(false);
+    }
+
+    // 3. Submit all offers in a single Lattice signaling rendezvous request.
+    let offer_payloads: Vec<serde_json::Value> = prepared
+        .iter()
+        .map(|p| serde_json::json!({ "sdp": p.offer_sdp }))
+        .collect();
+    let ih2_hex = hex::encode(ih2);
+    let offer_resp = tokio::select! {
+        r = http
+            .post(format!("{base}/v1/models/swarm/webrtc/offers"))
+            .json(&serde_json::json!({
+                "infohash_v2": ih2_hex,
+                "offers": offer_payloads,
+            }))
+            .send() => r,
+        _ = shutdown.changed() => return Ok(false),
+    };
+    let Ok(resp) = offer_resp else {
+        return Ok(false);
+    };
+    if !resp.status().is_success() {
+        return Ok(false);
+    }
+    let Ok(created) = resp.json::<CreateOffersResponse>().await else {
+        return Ok(false);
+    };
+    let _ = &created.ice_servers;
+    if created.offer_ids.is_empty() {
+        return Ok(false);
+    }
+
+    // 4. Spawn parallel piece-striping workers sharing a single work-stealing piece queue.
+    let shared_work = Arc::new(std::sync::Mutex::new(SharedPieceWork {
+        queue: missing.into_iter().collect(),
+        in_flight: 0,
+    }));
+    let work_notify = Arc::new(Notify::new());
+    let (done_tx_raw, done_rx) = watch::channel(false);
+    let done_tx = Arc::new(done_tx_raw);
+
+    let shut_fwd = {
+        let done_tx_c = done_tx.clone();
+        tokio::spawn(async move {
+            if *shutdown.borrow() || shutdown.changed().await.is_ok() {
+                let _ = done_tx_c.send(true);
+            }
+        })
+    };
+
+    let mut workers: JoinSet<Result<()>> = JoinSet::new();
+    for (offer_id, prep) in created.offer_ids.into_iter().zip(prepared) {
+        workers.spawn(run_webrtc_pull_worker(
+            http.clone(),
+            base.clone(),
+            offer_id,
+            prep,
+            swarm.clone(),
+            shared_work.clone(),
+            work_notify.clone(),
+            done_tx.clone(),
+            done_rx.clone(),
+            allow_loopback,
+        ));
+    }
+
+    let mut first_err: Option<BtError> = None;
+    while let Some(res) = workers.join_next().await {
+        if let Ok(Err(e)) = res {
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    shut_fwd.abort();
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(!swarm.has_uncompleted_wanted().await)
 }
 
@@ -1655,12 +2066,12 @@ mod tests {
             .await
             .unwrap();
 
-        // Minimal in-memory Lattice WebRTC signaling server on loopback.
+        // Minimal in-memory Lattice WebRTC signaling server on loopback supporting multi-offer batches.
         #[derive(Default)]
         struct MockState {
-            offer: Option<(String, String, String)>, // (id, ih2, sdp)
-            claimed: bool,
-            answer: Option<String>,
+            pending: VecDeque<(String, String, String)>, // (id, ih2, sdp)
+            answers: HashMap<String, String>,
+            next_id: usize,
         }
         let state = Arc::new(tokio::sync::Mutex::new(MockState::default()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1670,7 +2081,7 @@ mod tests {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let st = state_srv.clone();
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 65_536];
+                    let mut buf = vec![0u8; 131_072];
                     let mut total = 0usize;
                     let header_end = loop {
                         let Ok(n) = stream.read(&mut buf[total..]).await else {
@@ -1717,43 +2128,55 @@ mod tests {
                     } else if method == "POST" && path == "/v1/models/swarm/webrtc/offers" {
                         let v: serde_json::Value = serde_json::from_slice(body).unwrap();
                         let ih2 = v["infohash_v2"].as_str().unwrap().to_owned();
-                        let sdp = v["offers"][0]["sdp"].as_str().unwrap().to_owned();
-                        let offer_id = "offer-1".to_owned();
+                        let offers = v["offers"].as_array().unwrap();
+                        let mut offer_ids = Vec::with_capacity(offers.len());
                         let mut g = st.lock().await;
-                        g.offer = Some((offer_id.clone(), ih2, sdp));
-                        g.claimed = false;
-                        g.answer = None;
-                        serde_json::json!({ "offer_ids": [offer_id], "ice_servers": [] })
+                        for o in offers {
+                            g.next_id += 1;
+                            let offer_id = format!("offer-{}", g.next_id);
+                            let sdp = o["sdp"].as_str().unwrap().to_owned();
+                            g.pending.push_back((offer_id.clone(), ih2.clone(), sdp));
+                            offer_ids.push(offer_id);
+                        }
+                        serde_json::json!({ "offer_ids": offer_ids, "ice_servers": [] })
                     } else if method == "POST" && path == "/v1/models/swarm/webrtc/poll" {
                         let mut g = st.lock().await;
-                        if let Some((id, ih2, sdp)) = g.offer.clone() {
-                            if !g.claimed {
-                                g.claimed = true;
-                                serde_json::json!({
-                                    "offer": {
-                                        "offer_id": id,
-                                        "infohash_v2": ih2,
-                                        "offer_sdp": sdp
-                                    }
-                                })
-                            } else {
-                                serde_json::json!({ "offer": null })
-                            }
+                        if let Some((id, ih2, sdp)) = g.pending.pop_front() {
+                            serde_json::json!({
+                                "offer": {
+                                    "offer_id": id,
+                                    "infohash_v2": ih2,
+                                    "offer_sdp": sdp
+                                }
+                            })
                         } else {
                             serde_json::json!({ "offer": null })
                         }
                     } else if method == "POST"
                         && path.starts_with("/v1/models/swarm/webrtc/answers/")
                     {
+                        let offer_id = path
+                            .trim_start_matches("/v1/models/swarm/webrtc/answers/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
                         let v: serde_json::Value = serde_json::from_slice(body).unwrap();
-                        let mut g = st.lock().await;
-                        g.answer = v["sdp"].as_str().map(ToOwned::to_owned);
+                        if let Some(sdp) = v["sdp"].as_str() {
+                            st.lock().await.answers.insert(offer_id, sdp.to_owned());
+                        }
                         serde_json::json!({ "ok": true })
                     } else if method == "GET" && path.starts_with("/v1/models/swarm/webrtc/offers/")
                     {
+                        let offer_id = path
+                            .trim_start_matches("/v1/models/swarm/webrtc/offers/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
                         let mut ans = None;
                         for _ in 0..40 {
-                            if let Some(a) = st.lock().await.answer.clone() {
+                            if let Some(a) = st.lock().await.answers.get(&offer_id).cloned() {
                                 ans = Some(a);
                                 break;
                             }

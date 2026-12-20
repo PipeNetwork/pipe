@@ -2716,6 +2716,102 @@ impl Swarm {
         Ok(Some(data))
     }
 
+    /// Batched variant of [`Self::read_file_chunk`] for high-throughput WebRTC chunk serving:
+    /// plans all chunk reads under a single `storage` lock acquisition and executes all disk reads
+    /// in a single `spawn_blocking` hop instead of one lock + thread hop per chunk.
+    pub async fn read_file_chunks_batch(
+        &self,
+        reqs: &[(usize, u64, u32)],
+    ) -> Vec<Result<Option<Vec<u8>>>> {
+        let piece_len = self.meta.piece_length;
+        enum Plan {
+            Jobs(usize, Vec<crate::storage::BlockReadJob>),
+            Missing,
+            Err(String),
+        }
+        let mut plans = Vec::with_capacity(reqs.len());
+        {
+            let st = self.storage.lock().await;
+            for &(file_index, offset, length) in reqs {
+                if length == 0 || length > 64 * 1024 || piece_len == 0 {
+                    plans.push(Plan::Err("chunk length must be 1..=65536".into()));
+                    continue;
+                }
+                let Some(file) = self.meta.files.get(file_index) else {
+                    plans.push(Plan::Err("invalid file_index".into()));
+                    continue;
+                };
+                let Some(end) = offset.checked_add(u64::from(length)) else {
+                    plans.push(Plan::Err("file chunk offset overflow".into()));
+                    continue;
+                };
+                if end > file.length {
+                    plans.push(Plan::Err("file chunk exceeds file length".into()));
+                    continue;
+                }
+                let mut jobs = Vec::with_capacity(4);
+                let mut cur_off = offset;
+                let mut rem = length;
+                let mut missing = false;
+                let mut err_msg: Option<String> = None;
+                while rem > 0 {
+                    let piece_in_file = (cur_off / piece_len) as u32;
+                    let global_piece = file.first_piece.saturating_add(piece_in_file);
+                    if !st.have_piece(global_piece) {
+                        missing = true;
+                        break;
+                    }
+                    let in_piece_off = (cur_off % piece_len) as u32;
+                    let avail_in_piece = (piece_len - u64::from(in_piece_off))
+                        .min(u64::from(rem))
+                        .min(32 * 1024) as u32;
+                    match st.prepare_read_block(global_piece, in_piece_off, avail_in_piece) {
+                        Ok(job) => jobs.push(job),
+                        Err(e) => {
+                            err_msg = Some(e.to_string());
+                            break;
+                        }
+                    }
+                    cur_off += u64::from(avail_in_piece);
+                    rem -= avail_in_piece;
+                }
+                if let Some(msg) = err_msg {
+                    plans.push(Plan::Err(msg));
+                } else if missing {
+                    plans.push(Plan::Missing);
+                } else {
+                    plans.push(Plan::Jobs(length as usize, jobs));
+                }
+            }
+        }
+
+        let io_guard = self.enter_io_job();
+        match tokio::task::spawn_blocking(move || {
+            let _io_guard = io_guard;
+            plans
+                .into_iter()
+                .map(|plan| match plan {
+                    Plan::Missing => Ok(None),
+                    Plan::Err(msg) => Err(BtError::Protocol(msg)),
+                    Plan::Jobs(total, jobs) => {
+                        let mut out = Vec::with_capacity(total);
+                        for job in jobs {
+                            out.extend_from_slice(&job.execute()?);
+                        }
+                        Ok(Some(out))
+                    }
+                })
+                .collect()
+        })
+        .await
+        {
+            Ok(results) => results,
+            Err(e) => (0..reqs.len())
+                .map(|_| Err(BtError::Protocol(format!("batch chunk read panicked: {e}"))))
+                .collect(),
+        }
+    }
+
     /// Return `(piece_index, file_index, offset_in_file, payload_length)` for every wanted,
     /// not-yet-verified piece whose bytes map cleanly onto a single file slice (BEP-47/BEP-52
     /// aligned archives). Used by the WebRTC P2P pull/rebalance client fallback.

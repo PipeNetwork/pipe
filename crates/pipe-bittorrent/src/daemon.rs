@@ -4653,9 +4653,14 @@ async fn pull_archive_inner(
             let api_w = opts.api_url.clone();
             let allow_lb = opts.allow_insecure_loopback_webseed;
             let shut_w = webrtc_shut_rx;
+            let has_direct_peers = !seed_peers.is_empty();
             Some(tokio::spawn(async move {
                 let mut prev_verified = sw_w.stats().await.bytes_verified;
-                let mut delay = Duration::from_millis(2500);
+                let mut delay = if has_direct_peers {
+                    Duration::from_millis(750)
+                } else {
+                    Duration::from_millis(300)
+                };
                 loop {
                     tokio::time::sleep(delay).await;
                     let st = sw_w.stats().await;
@@ -4674,7 +4679,7 @@ async fn pull_archive_inner(
                         .await;
                         prev_verified = sw_w.stats().await.bytes_verified;
                     }
-                    delay = Duration::from_secs(3);
+                    delay = Duration::from_secs(2);
                 }
             }))
         } else {
