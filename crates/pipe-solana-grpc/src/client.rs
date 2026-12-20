@@ -1063,16 +1063,13 @@ async fn handle_node_message(
                     st.bytes_delivered += wire_len as u64;
                     st.head_slot = st.head_slot.max(frame.slot);
                 }
-                if ev_tx
+                return Ok(ev_tx
                     .send(StreamEvent::Frame {
                         frame,
                         node_pubkey: node_pubkey.to_owned(),
                     })
                     .await
-                    .is_err()
-                {
-                    return Ok(false);
-                }
+                    .is_ok());
             }
             Ok(true)
         }
@@ -1080,16 +1077,14 @@ async fn handle_node_message(
             verify_slot_summary_origin_sig(&summary, trusted_origins)
                 .map_err(|e| format!("SlotSummary origin_sig failed: {e}"))?;
             node_state.head_slot = node_state.head_slot.max(summary.slot);
-            if emit_to_app
-                && ev_tx
+            if emit_to_app {
+                return Ok(ev_tx
                     .send(StreamEvent::SlotSummary {
                         summary,
                         node_pubkey: node_pubkey.to_owned(),
                     })
                     .await
-                    .is_err()
-            {
-                return Ok(false);
+                    .is_ok());
             }
             Ok(true)
         }
