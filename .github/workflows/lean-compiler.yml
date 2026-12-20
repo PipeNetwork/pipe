@@ -34,7 +34,7 @@ jobs:
           cp -aL "$RUNNER_TEMP/lean-4.20.0-linux/lib/"*.so* "$pkg/lib/"
           cp -aL "$RUNNER_TEMP/lean-4.20.0-linux/lib/lean" "$pkg/lib/"
           cp -aL .lake/build/lib/lean/. "$pkg/modules/"
-          find "$pkg/lib" "$pkg/modules" -type f ! -name '*.olean' ! -name '*.so*' -delete
+          find "$pkg/lib" "$pkg/modules" -type f ! -name '*.olean*' ! -name '*.ir' ! -name '*.ilean' ! -name '*.so*' -delete
           cp -r Examples "$pkg/"
           ldd "$pkg/bin/lean"
           ldd "$pkg/pipe-lean-sbpf"
