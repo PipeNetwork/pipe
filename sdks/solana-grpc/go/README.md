@@ -1,6 +1,6 @@
 # `pipegrpc` (Go SDK)
 
-Zero-sidecar direct-to-edge Solana gRPC streaming SDK in Go using `crypto/tls` (TLS 1.3 + `X25519MLKEM768` on Go 1.24+), `crypto/ed25519`, `golang.org/x/net/http2`, and bounded `zstd` framing.
+Zero-sidecar direct-to-edge Solana gRPC streaming SDK in Go using `crypto/tls` (TLS 1.3 + `X25519MLKEM768` on Go 1.25+), `crypto/ed25519`, `golang.org/x/net/http2`, and bounded `zstd` framing.
 
 ## Quick Start
 

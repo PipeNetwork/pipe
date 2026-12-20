@@ -109,3 +109,17 @@ jobs:
           tool: cargo-deny@0.22.3
       - name: cargo deny check
         run: cargo deny --locked check -W unmaintained
+
+  go-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Test Go Solana gRPC SDK
+        working-directory: sdks/solana-grpc/go
+        run: |
+          go mod tidy
+          go test -v ./...
