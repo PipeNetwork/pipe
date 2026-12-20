@@ -1,0 +1,73 @@
+name: Qualify Lean compiler
+on:
+  push:
+    branches: [gcp/lean-compiler]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Test and assemble Linux x86-64 compiler runtime
+        working-directory: lean/pipe-lean-sbpf
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.20.0
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/leanprover/lean4/releases/download/v4.20.0/lean-4.20.0-linux.tar.zst -o lean.tar.zst
+          echo 'f3b058430f87dd9569c7ebd269f0af1be7b010b754849b543ee6cf9ccc08d4f0  lean.tar.zst' | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          export PATH="$RUNNER_TEMP/lean-4.20.0-linux/bin:$PATH"
+          cd "$GITHUB_WORKSPACE/lean/pipe-lean-sbpf"
+          bash Scripts/test_canaries.sh
+          pkg="$RUNNER_TEMP/compiler"
+          mkdir -p "$pkg"/{bin,lib,modules}
+          install -m755 Scripts/bridge.py .lake/build/bin/pipe-lean-sbpf "$pkg/"
+          cp -L "$RUNNER_TEMP/lean-4.20.0-linux/bin/lean" "$pkg/bin/"
+          cp -aL "$RUNNER_TEMP/lean-4.20.0-linux/lib/lean" "$pkg/lib/"
+          cp -aL .lake/build/lib/lean/. "$pkg/modules/"
+          find "$pkg/lib" "$pkg/modules" -type f ! -name '*.olean' ! -name '*.so' -delete
+          cp -r Examples "$pkg/"
+          python3 - "$pkg" <<'PY'
+          import hashlib, json, pathlib, subprocess, sys, struct
+          pkg = pathlib.Path(sys.argv[1])
+          for sample in (pkg / 'Examples').glob('*.lean'):
+              src = sample.read_bytes()
+              data = subprocess.check_output([pkg/'bridge.py','worker'], input=struct.pack('!I',len(src))+src)
+              n, = struct.unpack('!I',data[:4])
+              att = json.loads(data[4:4+n])
+              assert att['verified'] and att['source_sha256']==hashlib.sha256(src).hexdigest()
+              assert att['elf_sha256']==hashlib.sha256(data[n+8:]).hexdigest()
+          PY
+          tar -C "$pkg" --hard-dereference -czf "$RUNNER_TEMP/compiler.tar.gz" .
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        id: upload
+        with:
+          name: lean-compiler-linux-x64
+          path: ${{ runner.temp }}/compiler.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+  attest:
+    needs: compile
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.compile.outputs.artifact }}
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: compiler.tar.gz
