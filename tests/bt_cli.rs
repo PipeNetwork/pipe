@@ -292,10 +292,30 @@ async fn bt_index_hf_cli_streams_repo_without_login() {
             out_dir.to_str().unwrap(),
         ],
     ));
-    assert_eq!(res["torrent_name"], "pipe-hf--org--demo@112233445566");
+    assert_eq!(res["torrent_name"], "Org--Demo@112233445566");
+    assert_eq!(res["canonical_spec"], "openface.packing.v1.1");
     assert_eq!(res["files"], 1);
     assert!(Path::new(res["torrent_path"].as_str().unwrap()).is_file());
     assert!(Path::new(res["manifest_path"].as_str().unwrap()).is_file());
+
+    // Legacy `pipe-bt-v1` packing profile remains explicitly selectable.
+    let legacy_out = root.path().join("out-legacy");
+    let legacy = ok_result(pipe_bt(
+        root.path(),
+        &[
+            "bt",
+            "index-hf",
+            "Org/Demo",
+            "--hf-base-url",
+            &server.uri(),
+            "--packing-profile",
+            "pipe-bt-v1",
+            "--out-dir",
+            legacy_out.to_str().unwrap(),
+        ],
+    ));
+    assert_eq!(legacy["torrent_name"], "pipe-hf--org--demo@112233445566");
+    assert_eq!(legacy["canonical_spec"], "pipe-bt-v1");
 
     // Verify `pipe bt cross-seed --standalone` matches an existing local file with zero-copy hardlinks
     let cache_dir = root.path().join("local-cache");
