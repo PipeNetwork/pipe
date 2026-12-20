@@ -3582,7 +3582,10 @@ impl EdgeServerHandle {
                         builder
                             .http2()
                             .timer(hyper_util::rt::TokioTimer::new())
-                            .max_send_buf_size(64 * 1024)
+                            .initial_stream_window_size(4 * 1024 * 1024)
+                            .initial_connection_window_size(16 * 1024 * 1024)
+                            .max_frame_size(64 * 1024)
+                            .max_send_buf_size(512 * 1024)
                             .max_concurrent_streams(if health_only {
                                 1
                             } else {

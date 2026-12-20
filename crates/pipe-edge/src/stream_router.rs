@@ -21,9 +21,9 @@ use crate::envelope::{
 };
 use crate::error::{EdgeError, Result};
 use crate::grpc_fanout::{
-    drain_grpc_frames_each_encoded, encode_grpc_frame, encode_grpc_frame_maybe_zstd,
+    drain_grpc_frames_each_with_decompressor, encode_grpc_frame, encode_grpc_frame_maybe_zstd,
     grpc_status_trailers, parse_stream_grpc_encoding, GrpcFanoutHub, GrpcFeedEvent,
-    GrpcStreamEncoding, SubscriberLimits,
+    GrpcStreamEncoding, GrpcSubscriberIpGuard, SubscriberLimits,
 };
 use crate::policy::{EdgeOriginRoute, EdgeRouteKind, SignedEdgePolicy};
 use base64::Engine as _;
@@ -38,11 +38,11 @@ use pipe_pq::mldsa::{PqDetachedSignature, ML_DSA_65_ALG};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 pub const STREAM_ROUTER_PATH: &str = "/pipe.edge.v1.StreamRouter/Subscribe";
 pub const HDR_STREAM_GRANT: &str = "x-pipe-stream-grant";
@@ -65,6 +65,11 @@ pub const UNRECEIPTED_GRACE_BYTES: u64 = 16 * 1024 * 1024;
 const RECEIPT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PENDING_RECEIPTS: usize = 4096;
 const RECEIPT_BATCH_SIZE: usize = 64;
+const SHARED_FEED_CHANNEL_CAPACITY: usize = 8192;
+const MAX_SHARED_SUBSCRIBERS_PER_FEED: usize = 512;
+const DOWNSTREAM_CHANNEL_CAPACITY: usize = 512;
+const DOWNSTREAM_COALESCE_MAX_BYTES: usize = 64 * 1024;
+const DOWNSTREAM_COALESCE_MAX_FRAMES: usize = 64;
 
 /// Witness-signed short-lived mTLS session grant minted by Lattice `POST /v1/solana/stream/session`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -979,8 +984,404 @@ pub fn decode_stream_server_message(data: &[u8]) -> Result<StreamServerMessage> 
 }
 
 // ---------------------------------------------------------------------------
-// Edge-Side Local Yellowstone Geyser Filter Demuxer
+// Edge-Side Local Yellowstone Geyser Filter Demuxer (Parse-Once, O(tx_keys))
 // ---------------------------------------------------------------------------
+
+/// Pre-parsed metadata extracted ONCE per upstream Geyser frame and shared across all local
+/// subscribers (`OnceLock` inside [`PreparedSignedFrame`]), eliminating per-subscriber Protobuf /
+/// JSON re-parsing and reducing transaction account/program matching from `O(tx_bytes * accounts)`
+/// to `O(tx_keys)`.
+#[derive(Clone, Debug)]
+pub enum ParsedGeyserMeta {
+    ProtoAccount {
+        pubkey: Option<[u8; 32]>,
+        owner: Option<[u8; 32]>,
+    },
+    ProtoSlot {
+        status: u8,
+    },
+    ProtoTransaction {
+        is_vote: bool,
+        has_err: bool,
+        keys_32: Vec<[u8; 32]>,
+    },
+    ProtoBlock,
+    JsonSlot {
+        commitment: u8,
+    },
+    JsonBlock {
+        commitment: u8,
+    },
+    JsonAccount {
+        commitment: u8,
+        account: Option<String>,
+        pubkey: Option<String>,
+        owner: Option<String>,
+    },
+    JsonTransaction {
+        commitment: u8,
+        is_vote: bool,
+        has_err: bool,
+        accounts: Vec<String>,
+        programs: Vec<String>,
+    },
+    JsonOther {
+        commitment: u8,
+    },
+    Invalid,
+}
+
+impl ParsedGeyserMeta {
+    pub fn parse(payload: &[u8]) -> Self {
+        if payload.is_empty() {
+            return Self::Invalid;
+        }
+        if payload.first() == Some(&b'{') {
+            return Self::parse_json(payload);
+        }
+        Self::parse_yellowstone_proto(payload)
+    }
+
+    fn parse_json(payload: &[u8]) -> Self {
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return Self::Invalid;
+        };
+        let Some(obj) = val.as_object() else {
+            return Self::Invalid;
+        };
+        let commitment = obj
+            .get("commitment")
+            .and_then(|v| v.as_str())
+            .map(|c| match c.to_ascii_lowercase().as_str() {
+                "finalized" | "max" | "root" => 2,
+                "confirmed" => 1,
+                _ => 0,
+            })
+            .unwrap_or(2);
+        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or_else(|| {
+            if obj.contains_key("account") || obj.contains_key("owner") {
+                "account"
+            } else if obj.contains_key("tx")
+                || obj.contains_key("signature")
+                || obj.contains_key("program")
+                || obj.contains_key("programs")
+            {
+                "transaction"
+            } else if obj.contains_key("blockhash") {
+                "block"
+            } else {
+                "slot"
+            }
+        });
+        match kind {
+            "slot" => Self::JsonSlot { commitment },
+            "block" => Self::JsonBlock { commitment },
+            "account" => Self::JsonAccount {
+                commitment,
+                account: obj
+                    .get("account")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                pubkey: obj
+                    .get("pubkey")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                owner: obj.get("owner").and_then(|v| v.as_str()).map(str::to_owned),
+            },
+            "transaction" => {
+                let is_vote = obj
+                    .get("is_vote")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let has_err = obj.get("err").is_some_and(|v| !v.is_null());
+                let mut accounts = Vec::new();
+                if let Some(arr) = obj.get("accounts").and_then(|v| v.as_array()) {
+                    accounts.extend(arr.iter().filter_map(|v| v.as_str()).map(str::to_owned));
+                }
+                if let Some(a) = obj.get("account").and_then(|v| v.as_str()) {
+                    accounts.push(a.to_owned());
+                }
+                let mut programs = Vec::new();
+                if let Some(p) = obj.get("program").and_then(|v| v.as_str()) {
+                    programs.push(p.to_owned());
+                }
+                if let Some(arr) = obj.get("programs").and_then(|v| v.as_array()) {
+                    programs.extend(arr.iter().filter_map(|v| v.as_str()).map(str::to_owned));
+                }
+                Self::JsonTransaction {
+                    commitment,
+                    is_vote,
+                    has_err,
+                    accounts,
+                    programs,
+                }
+            }
+            _ => Self::JsonOther { commitment },
+        }
+    }
+
+    fn parse_yellowstone_proto(data: &[u8]) -> Self {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let Ok(tag) = pb_read_varint(data, &mut pos) else {
+                return Self::Invalid;
+            };
+            let field = (tag >> 3) as u32;
+            let wt = (tag & 7) as u8;
+            match (field, wt) {
+                // SubscribeUpdate.account = 2
+                (2, 2) => {
+                    let Ok(sub) = pb_read_len_delim(data, &mut pos) else {
+                        return Self::Invalid;
+                    };
+                    return Self::parse_proto_account(sub);
+                }
+                // SubscribeUpdate.slot = 3
+                (3, 2) => {
+                    let Ok(sub) = pb_read_len_delim(data, &mut pos) else {
+                        return Self::Invalid;
+                    };
+                    return Self::parse_proto_slot(sub);
+                }
+                // SubscribeUpdate.transaction = 4
+                (4, 2) => {
+                    let Ok(sub) = pb_read_len_delim(data, &mut pos) else {
+                        return Self::Invalid;
+                    };
+                    return Self::parse_proto_tx(sub);
+                }
+                // SubscribeUpdate.block = 5
+                (5, 2) => {
+                    if pb_read_len_delim(data, &mut pos).is_err() {
+                        return Self::Invalid;
+                    }
+                    return Self::ProtoBlock;
+                }
+                _ => {
+                    if pb_skip_field(data, &mut pos, wt).is_err() {
+                        return Self::Invalid;
+                    }
+                }
+            }
+        }
+        Self::Invalid
+    }
+
+    fn parse_proto_account(update_account: &[u8]) -> Self {
+        let mut pos = 0usize;
+        let mut pubkey: Option<[u8; 32]> = None;
+        let mut owner: Option<[u8; 32]> = None;
+        while pos < update_account.len() {
+            let Ok(tag) = pb_read_varint(update_account, &mut pos) else {
+                return Self::Invalid;
+            };
+            let field = (tag >> 3) as u32;
+            let wt = (tag & 7) as u8;
+            if field == 1 && wt == 2 {
+                let Ok(info) = pb_read_len_delim(update_account, &mut pos) else {
+                    return Self::Invalid;
+                };
+                let mut ip = 0usize;
+                while ip < info.len() {
+                    let Ok(itag) = pb_read_varint(info, &mut ip) else {
+                        break;
+                    };
+                    let ifield = (itag >> 3) as u32;
+                    let iwt = (itag & 7) as u8;
+                    match (ifield, iwt) {
+                        (1, 2) => {
+                            if let Ok(b) = pb_read_len_delim(info, &mut ip) {
+                                pubkey = <[u8; 32]>::try_from(b).ok();
+                            }
+                        }
+                        (3, 2) => {
+                            if let Ok(b) = pb_read_len_delim(info, &mut ip) {
+                                owner = <[u8; 32]>::try_from(b).ok();
+                            }
+                        }
+                        _ => {
+                            if pb_skip_field(info, &mut ip, iwt).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Self::ProtoAccount { pubkey, owner };
+            } else if pb_skip_field(update_account, &mut pos, wt).is_err() {
+                return Self::Invalid;
+            }
+        }
+        Self::ProtoAccount { pubkey, owner }
+    }
+
+    fn parse_proto_slot(update_slot: &[u8]) -> Self {
+        let mut pos = 0usize;
+        let mut status = 0u8;
+        while pos < update_slot.len() {
+            let Ok(tag) = pb_read_varint(update_slot, &mut pos) else {
+                break;
+            };
+            let field = (tag >> 3) as u32;
+            let wt = (tag & 7) as u8;
+            if field == 3 && wt == 0 {
+                if let Ok(v) = pb_read_varint(update_slot, &mut pos) {
+                    status = v.min(2) as u8;
+                }
+            } else if pb_skip_field(update_slot, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        Self::ProtoSlot { status }
+    }
+
+    fn parse_proto_tx(update_tx: &[u8]) -> Self {
+        let mut pos = 0usize;
+        let mut info_slice: Option<&[u8]> = None;
+        while pos < update_tx.len() {
+            let Ok(tag) = pb_read_varint(update_tx, &mut pos) else {
+                break;
+            };
+            let field = (tag >> 3) as u32;
+            let wt = (tag & 7) as u8;
+            if field == 1 && wt == 2 {
+                info_slice = pb_read_len_delim(update_tx, &mut pos).ok();
+                break;
+            } else if pb_skip_field(update_tx, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        let Some(info) = info_slice else {
+            return Self::Invalid;
+        };
+
+        let mut ip = 0usize;
+        let mut is_vote = false;
+        let mut has_err = false;
+        let mut keys_32: Vec<[u8; 32]> = Vec::with_capacity(24);
+        let mut saw_message = false;
+        let mut tx_bytes: &[u8] = &[];
+
+        while ip < info.len() {
+            let Ok(itag) = pb_read_varint(info, &mut ip) else {
+                break;
+            };
+            let ifield = (itag >> 3) as u32;
+            let iwt = (itag & 7) as u8;
+            match (ifield, iwt) {
+                (2, 0) => {
+                    is_vote = pb_read_varint(info, &mut ip).unwrap_or(0) != 0;
+                }
+                (3, 2) => {
+                    tx_bytes = pb_read_len_delim(info, &mut ip).unwrap_or(&[]);
+                    // solana.storage.ConfirmedBlock.Transaction:
+                    //   field 2 = Message { field 2 = repeated bytes account_keys (32B) }
+                    let mut tp = 0usize;
+                    while tp < tx_bytes.len() {
+                        let Ok(ttag) = pb_read_varint(tx_bytes, &mut tp) else {
+                            break;
+                        };
+                        let tf = (ttag >> 3) as u32;
+                        let twt = (ttag & 7) as u8;
+                        if tf == 2 && twt == 2 {
+                            saw_message = true;
+                            if let Ok(msg_bytes) = pb_read_len_delim(tx_bytes, &mut tp) {
+                                let mut mp = 0usize;
+                                while mp < msg_bytes.len() {
+                                    let Ok(mtag) = pb_read_varint(msg_bytes, &mut mp) else {
+                                        break;
+                                    };
+                                    let mf = (mtag >> 3) as u32;
+                                    let mwt = (mtag & 7) as u8;
+                                    if mf == 2 && mwt == 2 {
+                                        if let Ok(kb) = pb_read_len_delim(msg_bytes, &mut mp) {
+                                            if let Ok(arr) = <[u8; 32]>::try_from(kb) {
+                                                keys_32.push(arr);
+                                            }
+                                        }
+                                    } else if pb_skip_field(msg_bytes, &mut mp, mwt).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else if pb_skip_field(tx_bytes, &mut tp, twt).is_err() {
+                            break;
+                        }
+                    }
+                }
+                (4, 2) => {
+                    let meta_bytes = pb_read_len_delim(info, &mut ip).unwrap_or(&[]);
+                    // TransactionStatusMeta:
+                    //   field 1  = err (TransactionError)
+                    //   field 12 = repeated bytes loaded_writable_addresses (32B)
+                    //   field 13 = repeated bytes loaded_readonly_addresses (32B)
+                    let mut mp = 0usize;
+                    while mp < meta_bytes.len() {
+                        let Ok(mtag) = pb_read_varint(meta_bytes, &mut mp) else {
+                            break;
+                        };
+                        let mf = (mtag >> 3) as u32;
+                        let mwt = (mtag & 7) as u8;
+                        match (mf, mwt) {
+                            (1, 2) => {
+                                if let Ok(err_b) = pb_read_len_delim(meta_bytes, &mut mp) {
+                                    if !err_b.is_empty() {
+                                        has_err = true;
+                                    }
+                                }
+                            }
+                            (12 | 13, 2) => {
+                                if let Ok(kb) = pb_read_len_delim(meta_bytes, &mut mp) {
+                                    if let Ok(arr) = <[u8; 32]>::try_from(kb) {
+                                        keys_32.push(arr);
+                                    }
+                                }
+                            }
+                            _ => {
+                                if pb_skip_field(meta_bytes, &mut mp, mwt).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if pb_skip_field(info, &mut ip, iwt).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Safe fallback if a synthetic/custom tx payload placed 32B keys directly inside field 3
+        // without wrapping in `Message` (still O(tx_bytes) once instead of O(tx_bytes * accounts)).
+        if !saw_message && !tx_bytes.is_empty() {
+            let mut tp = 0usize;
+            while tp < tx_bytes.len() && keys_32.len() < 128 {
+                let Ok(ttag) = pb_read_varint(tx_bytes, &mut tp) else {
+                    break;
+                };
+                let twt = (ttag & 7) as u8;
+                if twt == 2 {
+                    if let Ok(kb) = pb_read_len_delim(tx_bytes, &mut tp) {
+                        if let Ok(arr) = <[u8; 32]>::try_from(kb) {
+                            keys_32.push(arr);
+                        }
+                    } else {
+                        break;
+                    }
+                } else if pb_skip_field(tx_bytes, &mut tp, twt).is_err() {
+                    break;
+                }
+            }
+        }
+
+        Self::ProtoTransaction {
+            is_vote,
+            has_err,
+            keys_32,
+        }
+    }
+}
 
 /// Pre-compiled per-subscriber Yellowstone Geyser filter matching BOTH native Yellowstone
 /// Protobuf `SubscribeUpdate` binary payloads AND JSON-bridged Geyser payloads without touching
@@ -1093,342 +1494,489 @@ impl CompiledGeyserFilter {
     }
 
     pub fn matches_payload(&self, payload: &[u8]) -> bool {
-        if payload.is_empty() {
-            return false;
-        }
-        if payload.first() == Some(&b'{') {
-            return self.matches_json_payload(payload);
-        }
-        self.matches_yellowstone_proto(payload)
+        self.matches_parsed(&ParsedGeyserMeta::parse(payload))
     }
 
-    fn matches_json_payload(&self, payload: &[u8]) -> bool {
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) else {
-            return false;
-        };
-        let Some(obj) = val.as_object() else {
-            return false;
-        };
-        if let Some(c) = obj.get("commitment").and_then(|v| v.as_str()) {
-            let level = match c.to_ascii_lowercase().as_str() {
-                "finalized" | "max" | "root" => 2,
-                "confirmed" => 1,
-                _ => 0,
-            };
-            if level < self.min_commitment {
-                return false;
-            }
-        }
-        let kind = obj.get("kind").and_then(|v| v.as_str()).unwrap_or_else(|| {
-            if obj.contains_key("account") || obj.contains_key("owner") {
-                "account"
-            } else if obj.contains_key("tx")
-                || obj.contains_key("signature")
-                || obj.contains_key("program")
-                || obj.contains_key("programs")
-            {
-                "transaction"
-            } else if obj.contains_key("blockhash") {
-                "block"
-            } else {
-                "slot"
-            }
-        });
-
-        match kind {
-            "slot" => self.slots,
-            "block" => self.blocks,
-            "account" => {
+    pub fn matches_parsed(&self, meta: &ParsedGeyserMeta) -> bool {
+        match meta {
+            ParsedGeyserMeta::ProtoAccount { pubkey, owner } => {
                 if !self.account_updates {
                     return false;
-                }
-                let acct_ok = self.accounts_b58.is_empty()
-                    || obj
-                        .get("account")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|a| self.accounts_b58.contains(a))
-                    || obj
-                        .get("pubkey")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|a| self.accounts_b58.contains(a));
-                let owner_ok = self.owners_b58.is_empty()
-                    || obj
-                        .get("owner")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|o| self.owners_b58.contains(o));
-                acct_ok && owner_ok
-            }
-            "transaction" => {
-                if !self.transactions {
-                    return false;
-                }
-                if !self.include_votes
-                    && obj
-                        .get("is_vote")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                {
-                    return false;
-                }
-                if !self.include_failed && obj.get("err").is_some_and(|v| !v.is_null()) {
-                    return false;
-                }
-                let acct_ok = self.accounts_b58.is_empty()
-                    || obj
-                        .get("accounts")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str())
-                                .any(|a| self.accounts_b58.contains(a))
-                        })
-                    || obj
-                        .get("account")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|a| self.accounts_b58.contains(a));
-                let prog_ok = self.programs_b58.is_empty()
-                    || obj
-                        .get("program")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|p| self.programs_b58.contains(p))
-                    || obj
-                        .get("programs")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str())
-                                .any(|p| self.programs_b58.contains(p))
-                        });
-                acct_ok && prog_ok
-            }
-            _ => true,
-        }
-    }
-
-    /// Inspect native Yellowstone Geyser Protobuf `SubscribeUpdate` wire bytes without copying or
-    /// modifying the payload.
-    fn matches_yellowstone_proto(&self, data: &[u8]) -> bool {
-        let mut pos = 0usize;
-        while pos < data.len() {
-            let Ok(tag) = pb_read_varint(data, &mut pos) else {
-                return false;
-            };
-            let field = (tag >> 3) as u32;
-            let wt = (tag & 7) as u8;
-            match (field, wt) {
-                // SubscribeUpdate.account = 2
-                (2, 2) => {
-                    let Ok(sub) = pb_read_len_delim(data, &mut pos) else {
-                        return false;
-                    };
-                    if !self.account_updates {
-                        return false;
-                    }
-                    return self.matches_yellowstone_account(sub);
-                }
-                // SubscribeUpdate.slot = 3
-                (3, 2) => {
-                    let Ok(sub) = pb_read_len_delim(data, &mut pos) else {
-                        return false;
-                    };
-                    if !self.slots {
-                        return false;
-                    }
-                    return self.matches_yellowstone_slot(sub);
-                }
-                // SubscribeUpdate.transaction = 4
-                (4, 2) => {
-                    let Ok(sub) = pb_read_len_delim(data, &mut pos) else {
-                        return false;
-                    };
-                    if !self.transactions {
-                        return false;
-                    }
-                    return self.matches_yellowstone_tx(sub);
-                }
-                // SubscribeUpdate.block = 5
-                (5, 2) => {
-                    let _ = pb_read_len_delim(data, &mut pos);
-                    return self.blocks;
-                }
-                _ => {
-                    if pb_skip_field(data, &mut pos, wt).is_err() {
-                        return false;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    fn matches_yellowstone_account(&self, update_account: &[u8]) -> bool {
-        // SubscribeUpdateAccount: field 1 = SubscribeUpdateAccountInfo { field 1 = pubkey (32B), field 3 = owner (32B) }
-        let mut pos = 0usize;
-        while pos < update_account.len() {
-            let Ok(tag) = pb_read_varint(update_account, &mut pos) else {
-                return false;
-            };
-            let field = (tag >> 3) as u32;
-            let wt = (tag & 7) as u8;
-            if field == 1 && wt == 2 {
-                let Ok(info) = pb_read_len_delim(update_account, &mut pos) else {
-                    return false;
-                };
-                let mut ip = 0usize;
-                let mut pubkey: Option<[u8; 32]> = None;
-                let mut owner: Option<[u8; 32]> = None;
-                while ip < info.len() {
-                    let Ok(itag) = pb_read_varint(info, &mut ip) else {
-                        break;
-                    };
-                    let ifield = (itag >> 3) as u32;
-                    let iwt = (itag & 7) as u8;
-                    match (ifield, iwt) {
-                        (1, 2) => {
-                            if let Ok(b) = pb_read_len_delim(info, &mut ip) {
-                                pubkey = <[u8; 32]>::try_from(b).ok();
-                            }
-                        }
-                        (3, 2) => {
-                            if let Ok(b) = pb_read_len_delim(info, &mut ip) {
-                                owner = <[u8; 32]>::try_from(b).ok();
-                            }
-                        }
-                        _ => {
-                            if pb_skip_field(info, &mut ip, iwt).is_err() {
-                                break;
-                            }
-                        }
-                    }
                 }
                 let acct_ok = self.accounts_32.is_empty()
                     || pubkey.is_some_and(|pk| self.accounts_32.contains(&pk));
                 let owner_ok = self.owners_32.is_empty()
                     || owner.is_some_and(|ow| self.owners_32.contains(&ow));
-                return acct_ok && owner_ok;
-            } else if pb_skip_field(update_account, &mut pos, wt).is_err() {
-                return false;
+                acct_ok && owner_ok
             }
-        }
-        self.accounts_32.is_empty() && self.owners_32.is_empty()
-    }
-
-    fn matches_yellowstone_slot(&self, update_slot: &[u8]) -> bool {
-        // SubscribeUpdateSlot: field 3 = status (0=PROCESSED, 1=CONFIRMED, 2=FINALIZED)
-        let mut pos = 0usize;
-        let mut status = 0u8;
-        while pos < update_slot.len() {
-            let Ok(tag) = pb_read_varint(update_slot, &mut pos) else {
-                break;
-            };
-            let field = (tag >> 3) as u32;
-            let wt = (tag & 7) as u8;
-            if field == 3 && wt == 0 {
-                if let Ok(v) = pb_read_varint(update_slot, &mut pos) {
-                    status = v.min(2) as u8;
+            ParsedGeyserMeta::ProtoSlot { status } => self.slots && *status >= self.min_commitment,
+            ParsedGeyserMeta::ProtoTransaction {
+                is_vote,
+                has_err,
+                keys_32,
+            } => {
+                if !self.transactions {
+                    return false;
                 }
-            } else if pb_skip_field(update_slot, &mut pos, wt).is_err() {
-                break;
+                if *is_vote && !self.include_votes {
+                    return false;
+                }
+                if *has_err && !self.include_failed {
+                    return false;
+                }
+                let acct_ok = self.accounts_32.is_empty()
+                    || keys_32.iter().any(|k| self.accounts_32.contains(k));
+                let prog_ok = self.programs_32.is_empty()
+                    || keys_32.iter().any(|k| self.programs_32.contains(k));
+                acct_ok && prog_ok
             }
-        }
-        status >= self.min_commitment
-    }
-
-    fn matches_yellowstone_tx(&self, update_tx: &[u8]) -> bool {
-        // SubscribeUpdateTransaction: field 1 = SubscribeUpdateTransactionInfo {
-        //   field 2 = is_vote (bool), field 3 = transaction, field 4 = meta { field 1 = err }
-        // }
-        let mut pos = 0usize;
-        let mut info_slice: Option<&[u8]> = None;
-        while pos < update_tx.len() {
-            let Ok(tag) = pb_read_varint(update_tx, &mut pos) else {
-                break;
-            };
-            let field = (tag >> 3) as u32;
-            let wt = (tag & 7) as u8;
-            if field == 1 && wt == 2 {
-                info_slice = pb_read_len_delim(update_tx, &mut pos).ok();
-                break;
-            } else if pb_skip_field(update_tx, &mut pos, wt).is_err() {
-                break;
+            ParsedGeyserMeta::ProtoBlock => self.blocks,
+            ParsedGeyserMeta::JsonSlot { commitment } => {
+                *commitment >= self.min_commitment && self.slots
             }
-        }
-        let Some(info) = info_slice else {
-            return false;
-        };
-        let mut ip = 0usize;
-        let mut is_vote = false;
-        let mut has_err = false;
-        let mut tx_bytes: &[u8] = &[];
-        let mut meta_bytes: &[u8] = &[];
-        while ip < info.len() {
-            let Ok(itag) = pb_read_varint(info, &mut ip) else {
-                break;
-            };
-            let ifield = (itag >> 3) as u32;
-            let iwt = (itag & 7) as u8;
-            match (ifield, iwt) {
-                (2, 0) => {
-                    is_vote = pb_read_varint(info, &mut ip).unwrap_or(0) != 0;
-                }
-                (3, 2) => {
-                    tx_bytes = pb_read_len_delim(info, &mut ip).unwrap_or(&[]);
-                }
-                (4, 2) => {
-                    meta_bytes = pb_read_len_delim(info, &mut ip).unwrap_or(&[]);
-                    // TransactionStatusMeta field 1 = err (length-delimited TransactionError)
-                    let mut mp = 0usize;
-                    while mp < meta_bytes.len() {
-                        let Ok(mtag) = pb_read_varint(meta_bytes, &mut mp) else {
-                            break;
-                        };
-                        let mf = (mtag >> 3) as u32;
-                        let mwt = (mtag & 7) as u8;
-                        if mf == 1 && mwt == 2 {
-                            if let Ok(err_b) = pb_read_len_delim(meta_bytes, &mut mp) {
-                                if !err_b.is_empty() {
-                                    has_err = true;
-                                }
-                            }
-                            break;
-                        } else if pb_skip_field(meta_bytes, &mut mp, mwt).is_err() {
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    if pb_skip_field(info, &mut ip, iwt).is_err() {
-                        break;
-                    }
-                }
+            ParsedGeyserMeta::JsonBlock { commitment } => {
+                *commitment >= self.min_commitment && self.blocks
             }
+            ParsedGeyserMeta::JsonAccount {
+                commitment,
+                account,
+                pubkey,
+                owner,
+            } => {
+                if *commitment < self.min_commitment || !self.account_updates {
+                    return false;
+                }
+                let acct_ok = self.accounts_b58.is_empty()
+                    || account
+                        .as_deref()
+                        .is_some_and(|a| self.accounts_b58.contains(a))
+                    || pubkey
+                        .as_deref()
+                        .is_some_and(|a| self.accounts_b58.contains(a));
+                let owner_ok = self.owners_b58.is_empty()
+                    || owner
+                        .as_deref()
+                        .is_some_and(|o| self.owners_b58.contains(o));
+                acct_ok && owner_ok
+            }
+            ParsedGeyserMeta::JsonTransaction {
+                commitment,
+                is_vote,
+                has_err,
+                accounts,
+                programs,
+            } => {
+                if *commitment < self.min_commitment || !self.transactions {
+                    return false;
+                }
+                if *is_vote && !self.include_votes {
+                    return false;
+                }
+                if *has_err && !self.include_failed {
+                    return false;
+                }
+                let acct_ok = self.accounts_b58.is_empty()
+                    || accounts.iter().any(|a| self.accounts_b58.contains(a));
+                let prog_ok = self.programs_b58.is_empty()
+                    || programs.iter().any(|p| self.programs_b58.contains(p));
+                acct_ok && prog_ok
+            }
+            ParsedGeyserMeta::JsonOther { commitment } => *commitment >= self.min_commitment,
+            ParsedGeyserMeta::Invalid => false,
         }
-        if is_vote && !self.include_votes {
-            return false;
-        }
-        if has_err && !self.include_failed {
-            return false;
-        }
-        let acct_ok = self.accounts_32.is_empty()
-            || contains_any_32b_key(tx_bytes, &self.accounts_32)
-            || contains_any_32b_key(meta_bytes, &self.accounts_32);
-        let prog_ok = self.programs_32.is_empty()
-            || contains_any_32b_key(tx_bytes, &self.programs_32)
-            || contains_any_32b_key(meta_bytes, &self.programs_32);
-        acct_ok && prog_ok
     }
 }
 
-fn contains_any_32b_key(haystack: &[u8], needles: &HashSet<[u8; 32]>) -> bool {
-    if haystack.len() < 32 || needles.is_empty() {
-        return false;
+// ---------------------------------------------------------------------------
+// Parse-Once, Compress-Once SharedStreamFeedHub (Zero-Copy 1-to-512 Fan-Out)
+// ---------------------------------------------------------------------------
+
+struct PreparedSignedFrame {
+    /// Canonical uncompressed 5-byte gRPC frame (`[0, len:4, pb...]`) directly from upstream.
+    raw_grpc_frame: Bytes,
+    feed_id: String,
+    slot: u64,
+    origin_lag_ms: i64,
+    existing_flags: u32,
+    /// Byte offsets within `raw_grpc_frame` of outer field 1 (`SignedFrame`) and its payload.
+    field1_start: usize,
+    sub_start: usize,
+    sub_end: usize,
+    payload_start: usize,
+    payload_end: usize,
+    wire_zstd: OnceLock<std::result::Result<Bytes, String>>,
+    wire_filtered_identity: OnceLock<Bytes>,
+    wire_filtered_zstd: OnceLock<std::result::Result<Bytes, String>>,
+    geyser_meta: OnceLock<ParsedGeyserMeta>,
+}
+
+impl PreparedSignedFrame {
+    fn payload(&self) -> &[u8] {
+        &self.raw_grpc_frame[self.payload_start..self.payload_end]
     }
-    for needle in needles {
-        if haystack.windows(32).any(|w| w == needle) {
-            return true;
+
+    fn geyser_meta(&self) -> &ParsedGeyserMeta {
+        self.geyser_meta
+            .get_or_init(|| ParsedGeyserMeta::parse(self.payload()))
+    }
+
+    fn wire_filtered_identity(&self) -> &Bytes {
+        if self.existing_flags & FRAME_FLAG_FILTERED_SUBSET != 0 {
+            return &self.raw_grpc_frame;
+        }
+        self.wire_filtered_identity.get_or_init(|| {
+            patch_filtered_subset_flag(
+                &self.raw_grpc_frame,
+                self.field1_start,
+                self.sub_start,
+                self.sub_end,
+                self.existing_flags,
+            )
+        })
+    }
+
+    fn wire_frame(&self, filtered: bool, want_zstd: bool) -> std::result::Result<Bytes, String> {
+        if !filtered {
+            if !want_zstd {
+                return Ok(self.raw_grpc_frame.clone());
+            }
+            return self
+                .wire_zstd
+                .get_or_init(|| {
+                    encode_grpc_frame_maybe_zstd(&self.raw_grpc_frame[5..], true)
+                        .map_err(|e| e.to_string())
+                })
+                .clone();
+        }
+        if !want_zstd {
+            return Ok(self.wire_filtered_identity().clone());
+        }
+        if self.existing_flags & FRAME_FLAG_FILTERED_SUBSET != 0 {
+            return self
+                .wire_zstd
+                .get_or_init(|| {
+                    encode_grpc_frame_maybe_zstd(&self.raw_grpc_frame[5..], true)
+                        .map_err(|e| e.to_string())
+                })
+                .clone();
+        }
+        self.wire_filtered_zstd
+            .get_or_init(|| {
+                let fi = self.wire_filtered_identity();
+                encode_grpc_frame_maybe_zstd(&fi[5..], true).map_err(|e| e.to_string())
+            })
+            .clone()
+    }
+}
+
+// Always heap-allocated inside `Arc<PreparedStreamMessage>` and >99.9% of events are `Frame`,
+// so keeping `PreparedSignedFrame` inline avoids a second heap indirection per frame.
+#[allow(clippy::large_enum_variant)]
+enum PreparedStreamMessage {
+    Frame(PreparedSignedFrame),
+    SlotSummary {
+        raw_grpc_frame: Bytes,
+        slot: u64,
+        wire_zstd: OnceLock<std::result::Result<Bytes, String>>,
+    },
+    Passthrough {
+        raw_grpc_frame: Bytes,
+        wire_zstd: OnceLock<std::result::Result<Bytes, String>>,
+    },
+}
+
+impl PreparedStreamMessage {
+    fn passthrough_wire_frame(
+        raw_grpc_frame: &Bytes,
+        wire_zstd: &OnceLock<std::result::Result<Bytes, String>>,
+        want_zstd: bool,
+    ) -> std::result::Result<Bytes, String> {
+        if !want_zstd {
+            return Ok(raw_grpc_frame.clone());
+        }
+        wire_zstd
+            .get_or_init(|| {
+                encode_grpc_frame_maybe_zstd(&raw_grpc_frame[5..], true).map_err(|e| e.to_string())
+            })
+            .clone()
+    }
+}
+
+/// Patch ONLY `SignedFrame.flags |= FRAME_FLAG_FILTERED_SUBSET` onto an existing canonical 5-byte
+/// gRPC frame without decoding or modifying `payload` or `origin_sig` (Proto3 scalar last-one-wins).
+fn patch_filtered_subset_flag(
+    raw_grpc_frame: &Bytes,
+    field1_start: usize,
+    sub_start: usize,
+    sub_end: usize,
+    existing_flags: u32,
+) -> Bytes {
+    let new_flags = existing_flags | FRAME_FLAG_FILTERED_SUBSET;
+    let mut flag_trailer = Vec::with_capacity(6);
+    pb_push_u32(&mut flag_trailer, 9, new_flags);
+
+    let sub_len = sub_end - sub_start;
+    let new_sub_len = sub_len + flag_trailer.len();
+    let mut pb_len_prefix = Vec::with_capacity(11);
+    pb_push_tag(&mut pb_len_prefix, 1, 2);
+    pb_push_varint(&mut pb_len_prefix, new_sub_len as u64);
+
+    let prefix_pb = &raw_grpc_frame[5..field1_start];
+    let sub_bytes = &raw_grpc_frame[sub_start..sub_end];
+    let suffix_pb = &raw_grpc_frame[sub_end..];
+    let total_pb_len = prefix_pb.len()
+        + pb_len_prefix.len()
+        + sub_bytes.len()
+        + flag_trailer.len()
+        + suffix_pb.len();
+
+    let mut out = BytesMut::with_capacity(5 + total_pb_len);
+    out.extend_from_slice(&[0u8]);
+    out.extend_from_slice(&(total_pb_len as u32).to_be_bytes());
+    out.extend_from_slice(prefix_pb);
+    out.extend_from_slice(&pb_len_prefix);
+    out.extend_from_slice(sub_bytes);
+    out.extend_from_slice(&flag_trailer);
+    out.extend_from_slice(suffix_pb);
+    out.freeze()
+}
+
+/// Zero-copy single-pass scanner over a canonical uncompressed 5-byte gRPC frame containing a
+/// `StreamServerMessage`. Extracts routing metadata (`feed_id`, `slot`, `origin_lag_ms`,
+/// `existing_flags`, `payload` byte slice range) WITHOUT copying `payload` or `origin_sig`.
+fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamMessage> {
+    if raw_grpc_frame.len() < 5 {
+        return None;
+    }
+    let pb = &raw_grpc_frame[5..];
+    let mut pos = 0usize;
+
+    enum Kind {
+        Frame {
+            feed_id: String,
+            slot: u64,
+            origin_ts_ms: i64,
+            existing_flags: u32,
+            field1_start: usize,
+            sub_start: usize,
+            sub_end: usize,
+            payload_start: usize,
+            payload_end: usize,
+        },
+        SlotSummary {
+            slot: u64,
+        },
+        Passthrough,
+    }
+
+    let mut kind: Option<Kind> = None;
+    while pos < pb.len() {
+        let field_start = pos;
+        let tag = pb_read_varint(pb, &mut pos).ok()?;
+        let field = (tag >> 3) as u32;
+        let wt = (tag & 7) as u8;
+        match (field, wt) {
+            (1, 2) => {
+                let len = pb_read_varint(pb, &mut pos).ok()? as usize;
+                let sub_start_pb = pos;
+                let sub_end_pb = pos.checked_add(len).filter(|&e| e <= pb.len())?;
+                pos = sub_end_pb;
+                let sub = &pb[sub_start_pb..sub_end_pb];
+                let mut sp = 0usize;
+                let mut feed_id = String::new();
+                let mut slot = 0u64;
+                let mut origin_ts_ms = 0i64;
+                let mut existing_flags = 0u32;
+                let mut payload_start = 5 + sub_start_pb;
+                let mut payload_end = 5 + sub_start_pb;
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, &mut sp).ok()?;
+                    let sf = (stag >> 3) as u32;
+                    let swt = (stag & 7) as u8;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            let s =
+                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp).ok()?).ok()?;
+                            feed_id = s.to_owned();
+                        }
+                        (2, 0) => slot = pb_read_varint(sub, &mut sp).ok()?,
+                        (3, 0) => {
+                            let _ = pb_read_varint(sub, &mut sp).ok()?;
+                        }
+                        (4, 0) => origin_ts_ms = pb_read_varint(sub, &mut sp).ok()? as i64,
+                        (5, 0) => {
+                            let _ = pb_read_varint(sub, &mut sp).ok()?;
+                        }
+                        (6, 2) => {
+                            let plen = pb_read_varint(sub, &mut sp).ok()? as usize;
+                            let pstart = sp;
+                            let pend = sp.checked_add(plen).filter(|&e| e <= sub.len())?;
+                            sp = pend;
+                            payload_start = 5 + sub_start_pb + pstart;
+                            payload_end = 5 + sub_start_pb + pend;
+                        }
+                        (7, 2) => {
+                            let _ =
+                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp).ok()?).ok()?;
+                        }
+                        (8, 2) => {
+                            let _ = pb_read_len_delim(sub, &mut sp).ok()?;
+                        }
+                        (9, 0) => existing_flags = pb_read_varint(sub, &mut sp).ok()? as u32,
+                        _ => pb_skip_field(sub, &mut sp, swt).ok()?,
+                    }
+                }
+                kind = Some(Kind::Frame {
+                    feed_id,
+                    slot,
+                    origin_ts_ms,
+                    existing_flags,
+                    field1_start: 5 + field_start,
+                    sub_start: 5 + sub_start_pb,
+                    sub_end: 5 + sub_end_pb,
+                    payload_start,
+                    payload_end,
+                });
+            }
+            (2, 2) => {
+                let sub = pb_read_len_delim(pb, &mut pos).ok()?;
+                let mut sp = 0usize;
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, &mut sp).ok()?;
+                    let swt = (stag & 7) as u8;
+                    pb_skip_field(sub, &mut sp, swt).ok()?;
+                }
+                kind = Some(Kind::Passthrough);
+            }
+            (3, 2) => {
+                let sub = pb_read_len_delim(pb, &mut pos).ok()?;
+                let mut sp = 0usize;
+                let mut slot = 0u64;
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, &mut sp).ok()?;
+                    let sf = (stag >> 3) as u32;
+                    let swt = (stag & 7) as u8;
+                    match (sf, swt) {
+                        (1 | 6, 2) => {
+                            let _ =
+                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp).ok()?).ok()?;
+                        }
+                        (2, 0) => slot = pb_read_varint(sub, &mut sp).ok()?,
+                        _ => pb_skip_field(sub, &mut sp, swt).ok()?,
+                    }
+                }
+                kind = Some(Kind::SlotSummary { slot });
+            }
+            (4, 2) => {
+                let sub = pb_read_len_delim(pb, &mut pos).ok()?;
+                let mut sp = 0usize;
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, &mut sp).ok()?;
+                    let sf = (stag >> 3) as u32;
+                    let swt = (stag & 7) as u8;
+                    match (sf, swt) {
+                        (2, 2) => {
+                            let _ =
+                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp).ok()?).ok()?;
+                        }
+                        _ => pb_skip_field(sub, &mut sp, swt).ok()?,
+                    }
+                }
+                kind = Some(Kind::Passthrough);
+            }
+            _ => pb_skip_field(pb, &mut pos, wt).ok()?,
         }
     }
-    false
+
+    match kind? {
+        Kind::Frame {
+            feed_id,
+            slot,
+            origin_ts_ms,
+            existing_flags,
+            field1_start,
+            sub_start,
+            sub_end,
+            payload_start,
+            payload_end,
+        } => {
+            let origin_lag_ms = if origin_ts_ms > 0 {
+                chrono::Utc::now()
+                    .timestamp_millis()
+                    .saturating_sub(origin_ts_ms)
+                    .max(0)
+            } else {
+                0
+            };
+            Some(PreparedStreamMessage::Frame(PreparedSignedFrame {
+                raw_grpc_frame,
+                feed_id,
+                slot,
+                origin_lag_ms,
+                existing_flags,
+                field1_start,
+                sub_start,
+                sub_end,
+                payload_start,
+                payload_end,
+                wire_zstd: OnceLock::new(),
+                wire_filtered_identity: OnceLock::new(),
+                wire_filtered_zstd: OnceLock::new(),
+                geyser_meta: OnceLock::new(),
+            }))
+        }
+        Kind::SlotSummary { slot } => Some(PreparedStreamMessage::SlotSummary {
+            raw_grpc_frame,
+            slot,
+            wire_zstd: OnceLock::new(),
+        }),
+        Kind::Passthrough => Some(PreparedStreamMessage::Passthrough {
+            raw_grpc_frame,
+            wire_zstd: OnceLock::new(),
+        }),
+    }
+}
+
+#[derive(Clone)]
+enum SharedStreamEvent {
+    Message(Arc<PreparedStreamMessage>),
+    Closed { grpc_status: u8, message: String },
+}
+
+struct SharedFeedEntry {
+    id: u64,
+    tx: broadcast::Sender<SharedStreamEvent>,
+    subscribers: Arc<AtomicUsize>,
+    stop_tx: watch::Sender<bool>,
+}
+
+struct SharedFeedSubscription {
+    rx: broadcast::Receiver<SharedStreamEvent>,
+    state: Arc<StreamRouterState>,
+    feed_key: String,
+    entry_id: u64,
+    subscribers: Arc<AtomicUsize>,
+    stop_tx: watch::Sender<bool>,
+    _ip_guard: GrpcSubscriberIpGuard,
+}
+
+impl Drop for SharedFeedSubscription {
+    fn drop(&mut self) {
+        let mut map = self
+            .state
+            .shared_feeds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = self.subscribers.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let _ = self.stop_tx.send(true);
+            if let Some(cur) = map.get(&self.feed_key) {
+                if cur.id == self.entry_id && self.subscribers.load(Ordering::Acquire) == 0 {
+                    map.remove(&self.feed_key);
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1450,12 +1998,14 @@ pub struct VerifiedReceiptDto {
 #[derive(Default)]
 struct SessionUsage {
     active_streams: u32,
-    bytes_sent: u64,
+    bytes_sent: Arc<AtomicU64>,
     expires_at_ms: i64,
 }
 
 pub struct StreamRouterState {
     sessions: Mutex<HashMap<String, SessionUsage>>,
+    shared_feeds: Mutex<HashMap<String, Arc<SharedFeedEntry>>>,
+    next_shared_feed_id: AtomicU64,
     pending_receipts: Mutex<HashMap<(String, String), VerifiedReceiptDto>>,
     receipts_verified: AtomicU64,
     receipts_flushed: AtomicU64,
@@ -1489,6 +2039,8 @@ impl StreamRouterState {
         let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         let state = Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
+            shared_feeds: Mutex::new(HashMap::new()),
+            next_shared_feed_id: AtomicU64::new(1),
             pending_receipts: Mutex::new(HashMap::new()),
             receipts_verified: AtomicU64::new(0),
             receipts_flushed: AtomicU64::new(0),
@@ -1545,11 +2097,13 @@ impl StreamRouterState {
         if map.len() >= 4096 {
             map.retain(|_, v| v.active_streams > 0 || v.expires_at_ms + 60_000 > now_ms);
         }
-        let entry = map.entry(session_id.to_owned()).or_insert(SessionUsage {
-            active_streams: 0,
-            bytes_sent: 0,
-            expires_at_ms,
-        });
+        let entry = map
+            .entry(session_id.to_owned())
+            .or_insert_with(|| SessionUsage {
+                active_streams: 0,
+                bytes_sent: Arc::new(AtomicU64::new(0)),
+                expires_at_ms,
+            });
         entry.expires_at_ms = entry.expires_at_ms.max(expires_at_ms);
         if entry.active_streams >= max_streams {
             return Err(EdgeError::Rejected(format!(
@@ -1557,24 +2111,148 @@ impl StreamRouterState {
             )));
         }
         entry.active_streams += 1;
+        let bytes_sent = Arc::clone(&entry.bytes_sent);
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         Ok(SessionStreamGuard {
             state: Arc::clone(self),
             session_id: session_id.to_owned(),
+            bytes_sent,
         })
     }
 
-    fn record_session_bytes(&self, session_id: &str, add_bytes: u64, max_bytes: u64) -> bool {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(session_id) else {
-            return false;
-        };
-        let next = entry.bytes_sent.saturating_add(add_bytes);
-        if max_bytes > 0 && next > max_bytes {
-            return false;
+    #[allow(clippy::too_many_arguments)]
+    fn subscribe_shared_feed(
+        self: &Arc<Self>,
+        grpc_hub: &Arc<GrpcFanoutHub>,
+        feed_key: String,
+        route: EdgeOriginRoute,
+        upstream_path: String,
+        upstream_sub_frame: Bytes,
+        peer_ip: IpAddr,
+        sub_limits: SubscriberLimits,
+    ) -> Result<SharedFeedSubscription> {
+        let ip_guard = grpc_hub.reserve_ip_guard(peer_ip, &feed_key, sub_limits)?;
+        let mut map = self.shared_feeds.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&feed_key).cloned() {
+            if !*existing.stop_tx.borrow() {
+                if existing.subscribers.load(Ordering::Acquire) >= MAX_SHARED_SUBSCRIBERS_PER_FEED {
+                    return Err(EdgeError::Rejected(
+                        "maximum subscribers reached for StreamRouter feed".into(),
+                    ));
+                }
+                existing.subscribers.fetch_add(1, Ordering::AcqRel);
+                return Ok(SharedFeedSubscription {
+                    rx: existing.tx.subscribe(),
+                    state: Arc::clone(self),
+                    feed_key,
+                    entry_id: existing.id,
+                    subscribers: Arc::clone(&existing.subscribers),
+                    stop_tx: existing.stop_tx.clone(),
+                    _ip_guard: ip_guard,
+                });
+            }
+            map.remove(&feed_key);
         }
-        entry.bytes_sent = next;
-        true
+
+        // Open ONE canonical upstream subscription in GrpcFanoutHub per distinct feed_key.
+        // Client IP quota is already enforced above by `ip_guard`; pass loopback internally so
+        // the shared parser task does not double-count against any individual client IP.
+        let mut upstream_sub = grpc_hub.subscribe_with_limits(
+            feed_key.clone(),
+            route,
+            upstream_path,
+            upstream_sub_frame,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            sub_limits,
+        )?;
+        let (tx, rx) = broadcast::channel::<SharedStreamEvent>(SHARED_FEED_CHANNEL_CAPACITY);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let entry_id = self.next_shared_feed_id.fetch_add(1, Ordering::Relaxed);
+        let subscribers = Arc::new(AtomicUsize::new(1));
+        let entry = Arc::new(SharedFeedEntry {
+            id: entry_id,
+            tx: tx.clone(),
+            subscribers: Arc::clone(&subscribers),
+            stop_tx: stop_tx.clone(),
+        });
+        map.insert(feed_key.clone(), entry);
+        drop(map);
+
+        let state_bg = Arc::clone(self);
+        let hub_bg = Arc::clone(grpc_hub);
+        let key_bg = feed_key.clone();
+        let stop_tx_bg = stop_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ev = upstream_sub.rx.recv() => {
+                        match ev {
+                            Ok(GrpcFeedEvent::Frame(raw_grpc_frame)) => {
+                                if raw_grpc_frame.len() < 5 {
+                                    continue;
+                                }
+                                let Some(prepared) = scan_prepared_stream_message(raw_grpc_frame) else {
+                                    let _ = tx.send(SharedStreamEvent::Closed {
+                                        grpc_status: 13,
+                                        message: "upstream emitted malformed StreamServerMessage".into(),
+                                    });
+                                    break;
+                                };
+                                let subs = tx.receiver_count() as u64;
+                                if subs > 1 {
+                                    hub_bg.record_fanned_out(subs - 1);
+                                }
+                                let _ = tx.send(SharedStreamEvent::Message(Arc::new(prepared)));
+                            }
+                            Ok(GrpcFeedEvent::Closed { grpc_status, message }) => {
+                                let _ = tx.send(SharedStreamEvent::Closed { grpc_status, message });
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                let _ = tx.send(SharedStreamEvent::Closed {
+                                    grpc_status: 8,
+                                    message: format!("upstream feed parser lagged by {skipped} frames"),
+                                });
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                let _ = tx.send(SharedStreamEvent::Closed {
+                                    grpc_status: 14,
+                                    message: "upstream feed closed".into(),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = stop_tx_bg.send(true);
+            let mut map = state_bg
+                .shared_feeds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = map.get(&key_bg) {
+                if cur.id == entry_id {
+                    map.remove(&key_bg);
+                }
+            }
+        });
+
+        Ok(SharedFeedSubscription {
+            rx,
+            state: Arc::clone(self),
+            feed_key,
+            entry_id,
+            subscribers,
+            stop_tx,
+            _ip_guard: ip_guard,
+        })
     }
 
     pub fn record_verified_receipt(&self, dto: VerifiedReceiptDto) {
@@ -1681,6 +2359,34 @@ impl StreamRouterState {
 struct SessionStreamGuard {
     state: Arc<StreamRouterState>,
     session_id: String,
+    bytes_sent: Arc<AtomicU64>,
+}
+
+impl SessionStreamGuard {
+    /// Lock-free atomic session byte quota accounting (strictly prevents concurrent streams in
+    /// the same session from exceeding `max_bytes`).
+    fn try_add_bytes(&self, add_bytes: u64, max_bytes: u64) -> bool {
+        if max_bytes == 0 {
+            self.bytes_sent.fetch_add(add_bytes, Ordering::Relaxed);
+            return true;
+        }
+        let mut cur = self.bytes_sent.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(add_bytes);
+            if next > max_bytes {
+                return false;
+            }
+            match self.bytes_sent.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 impl Drop for SessionStreamGuard {
@@ -1850,10 +2556,12 @@ pub async fn handle_stream_router_subscribe(
     // 4. Read the first client frame (`SubscribeRequest`) without waiting for bidi EOF.
     let (_, mut incoming) = req.into_parts();
     let mut client_buf = BytesMut::new();
+    let mut client_zstd_dec: Option<zstd::bulk::Decompressor<'static>> = None;
     let first_msg = match read_next_client_message(
         &mut incoming,
         &mut client_buf,
         req_encoding,
+        &mut client_zstd_dec,
         Duration::from_secs(10),
     )
     .await
@@ -1895,7 +2603,7 @@ pub async fn handle_stream_router_subscribe(
     };
     let route = route.clone();
 
-    // 5. Subscribe to 1-to-512 shared upstream feed in `GrpcFanoutHub`.
+    // 5. Subscribe to 1-to-512 parse-once / compress-once shared upstream feed.
     // For `geyser_filtered`, ALL filtered subscribers on this Pipe node share ONE canonical
     // firehose upstream subscription (`b"\0\0\0\0\0"`) and filter locally per subscriber!
     let is_filtered_geyser = feed_kind == "geyser_filtered";
@@ -1910,7 +2618,8 @@ pub async fn handle_stream_router_subscribe(
         max_feeds: 16,
         is_gateway: false,
     };
-    let mut upstream_sub = match grpc_hub.subscribe_with_limits(
+    let mut shared_sub = match stream_router.subscribe_shared_feed(
+        &grpc_hub,
         feed_key,
         route.clone(),
         upstream_path.clone(),
@@ -1921,7 +2630,6 @@ pub async fn handle_stream_router_subscribe(
         Ok(s) => s,
         Err(e) => return grpc_trailers_only_error(8, &e.to_string()),
     };
-    let _ip_guard = upstream_sub.take_ip_guard();
 
     let want_zstd = sub_req.want_zstd || header_accepts_zstd;
     let initial_filter = if is_filtered_geyser {
@@ -1932,14 +2640,15 @@ pub async fn handle_stream_router_subscribe(
         None
     };
 
-    // 6. Launch full-duplex bidi pump: upstream fanout + local Geyser demux + <0.1ms Ping/Pong
-    //    + live FilterUpdate + fraud-proof DeliveryReceipt enforcement.
-    let (down_tx, down_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(64);
+    // 6. Launch full-duplex bidi pump: zero-copy parse-once/compress-once fanout + O(tx_keys)
+    //    local Geyser demux + zero-delay burst coalescing + <0.1ms Ping/Pong + live FilterUpdate
+    //    + fraud-proof DeliveryReceipt enforcement.
+    let (down_tx, down_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(
+        DOWNSTREAM_CHANNEL_CAPACITY,
+    );
     let node_pubkey_task = node_pubkey_hex.clone();
     tokio::spawn(async move {
-        let _session_guard = session_guard;
-        let _ip_guard = _ip_guard;
-        let mut upstream_sub = upstream_sub;
+        let session_guard = session_guard;
         let mut compiled_filter = initial_filter;
         let mut head_slot: u64 = 0;
         let mut origin_lag_ms: i64 = 0;
@@ -1952,7 +2661,12 @@ pub async fn handle_stream_router_subscribe(
 
         // Helper to flush any queued decoded client frames already sitting in `client_buf`.
         let mut pending_client_msgs = Vec::new();
-        let _ = drain_client_messages(&mut client_buf, req_encoding, &mut pending_client_msgs);
+        let _ = drain_client_messages(
+            &mut client_buf,
+            req_encoding,
+            &mut client_zstd_dec,
+            &mut pending_client_msgs,
+        );
 
         let (final_grpc_status, final_grpc_msg): (u8, String) = loop {
             // Process any already-buffered client control frames first (sub-0.1ms Pong!).
@@ -2009,7 +2723,12 @@ pub async fn handle_stream_router_subscribe(
                                     break (8, "client control buffer exceeded cap".into());
                                 }
                                 client_buf.extend_from_slice(data);
-                                if let Err(e) = drain_client_messages(&mut client_buf, req_encoding, &mut pending_client_msgs) {
+                                if let Err(e) = drain_client_messages(
+                                    &mut client_buf,
+                                    req_encoding,
+                                    &mut client_zstd_dec,
+                                    &mut pending_client_msgs,
+                                ) {
                                     break (3, e.to_string());
                                 }
                             }
@@ -2025,92 +2744,173 @@ pub async fn handle_stream_router_subscribe(
                         break (16, "StreamSessionGrant expired".into());
                     }
                 }
-                ev = upstream_sub.rx.recv() => {
-                    match ev {
-                        Ok(GrpcFeedEvent::Frame(raw_grpc_frame)) => {
-                            if raw_grpc_frame.len() < 5 {
-                                continue;
-                            }
-                            let Ok(server_msg) = decode_stream_server_message(&raw_grpc_frame[5..]) else {
-                                break (13, "upstream emitted malformed StreamServerMessage".into());
-                            };
-                            let out_msg = match server_msg {
-                                StreamServerMessage::Frame(mut sf) => {
-                                    if !sf.feed_id.is_empty() {
-                                        active_feed_id = sf.feed_id.clone();
-                                    }
-                                    if sf.slot > head_slot {
-                                        head_slot = sf.slot;
-                                    }
-                                    let now = chrono::Utc::now().timestamp_millis();
-                                    if sf.origin_ts_ms > 0 {
-                                        origin_lag_ms = now.saturating_sub(sf.origin_ts_ms).max(0);
-                                    }
-                                    if let Some(ref flt) = compiled_filter {
-                                        if !flt.matches_payload(&sf.payload) {
-                                            continue;
-                                        }
-                                        // Mark subset flag without touching payload or origin_sig!
-                                        sf.flags |= FRAME_FLAG_FILTERED_SUBSET;
-                                    }
-                                    StreamServerMessage::Frame(sf)
-                                }
-                                StreamServerMessage::SlotSummary(ss) => {
-                                    if ss.slot > head_slot {
-                                        head_slot = ss.slot;
-                                    }
-                                    StreamServerMessage::SlotSummary(ss)
-                                }
-                                other => other,
-                            };
+                ev = shared_sub.rx.recv() => {
+                    // Process this event and opportunistically coalesce any immediately queued
+                    // burst frames into one <=64 KiB HTTP/2 DATA frame (0 delay when sparse!).
+                    let mut first_chunk: Option<Bytes> = None;
+                    let mut coalesced: Option<BytesMut> = None;
+                    let mut batch_bytes: usize = 0;
+                    let mut batch_frames: usize = 0;
+                    let mut deferred_close: Option<(u8, String)> = None;
+                    let mut deferred_fatal: Option<(u32, String, u8, String)> = None;
+                    let mut current_ev = ev;
 
-                            let encoded_pb = encode_stream_server_message(&out_msg);
-                            let Ok(wire_frame) = encode_grpc_frame_maybe_zstd(&encoded_pb, want_zstd) else {
-                                break (13, "failed encoding downstream gRPC frame".into());
-                            };
-                            let frame_bytes = wire_frame.len() as u64;
-                            if !stream_router.record_session_bytes(
-                                &grant.session_id,
-                                frame_bytes,
-                                grant.max_bytes,
-                            ) {
-                                let _ = send_stream_error(&down_tx, 8, "StreamSessionGrant max_bytes quota exhausted", true, want_zstd).await;
-                                break (8, "session byte quota exhausted".into());
+                    loop {
+                        match current_ev {
+                            Ok(SharedStreamEvent::Message(prepared)) => {
+                                let wire_res = match prepared.as_ref() {
+                                    PreparedStreamMessage::Frame(sf) => {
+                                        if !sf.feed_id.is_empty() && active_feed_id != sf.feed_id {
+                                            active_feed_id = sf.feed_id.clone();
+                                        }
+                                        if sf.slot > head_slot {
+                                            head_slot = sf.slot;
+                                        }
+                                        origin_lag_ms = sf.origin_lag_ms;
+                                        if let Some(ref flt) = compiled_filter {
+                                            if !flt.matches_parsed(sf.geyser_meta()) {
+                                                None
+                                            } else {
+                                                Some(sf.wire_frame(true, want_zstd))
+                                            }
+                                        } else {
+                                            Some(sf.wire_frame(false, want_zstd))
+                                        }
+                                    }
+                                    PreparedStreamMessage::SlotSummary {
+                                        raw_grpc_frame,
+                                        slot,
+                                        wire_zstd,
+                                    } => {
+                                        if *slot > head_slot {
+                                            head_slot = *slot;
+                                        }
+                                        Some(PreparedStreamMessage::passthrough_wire_frame(
+                                            raw_grpc_frame,
+                                            wire_zstd,
+                                            want_zstd,
+                                        ))
+                                    }
+                                    PreparedStreamMessage::Passthrough {
+                                        raw_grpc_frame,
+                                        wire_zstd,
+                                    } => Some(PreparedStreamMessage::passthrough_wire_frame(
+                                        raw_grpc_frame,
+                                        wire_zstd,
+                                        want_zstd,
+                                    )),
+                                };
+
+                                if let Some(res) = wire_res {
+                                    let wire_frame = match res {
+                                        Ok(w) => w,
+                                        Err(_) => {
+                                            deferred_close =
+                                                Some((13, "failed encoding downstream gRPC frame".into()));
+                                            break;
+                                        }
+                                    };
+                                    let frame_bytes = wire_frame.len() as u64;
+                                    if !session_guard.try_add_bytes(frame_bytes, grant.max_bytes) {
+                                        deferred_fatal = Some((
+                                            8,
+                                            "StreamSessionGrant max_bytes quota exhausted".into(),
+                                            8,
+                                            "session byte quota exhausted".into(),
+                                        ));
+                                        break;
+                                    }
+                                    let next_sent = sent_bytes.saturating_add(frame_bytes);
+                                    if next_sent.saturating_sub(receipted_bytes)
+                                        > UNRECEIPTED_GRACE_BYTES
+                                    {
+                                        deferred_fatal = Some((
+                                            7,
+                                            "missing client-countersigned DeliveryReceipt".into(),
+                                            7,
+                                            "missing DeliveryReceipt".into(),
+                                        ));
+                                        break;
+                                    }
+                                    sent_bytes = next_sent;
+                                    batch_bytes = batch_bytes.saturating_add(wire_frame.len());
+                                    batch_frames += 1;
+
+                                    if let Some(ref mut buf) = coalesced {
+                                        buf.extend_from_slice(&wire_frame);
+                                    } else if let Some(first) = first_chunk.take() {
+                                        let mut buf = BytesMut::with_capacity(
+                                            (first.len() + wire_frame.len()).max(4096),
+                                        );
+                                        buf.extend_from_slice(&first);
+                                        buf.extend_from_slice(&wire_frame);
+                                        coalesced = Some(buf);
+                                    } else {
+                                        first_chunk = Some(wire_frame);
+                                    }
+                                }
                             }
-                            sent_bytes = sent_bytes.saturating_add(frame_bytes);
-                            if sent_bytes.saturating_sub(receipted_bytes) > UNRECEIPTED_GRACE_BYTES {
-                                let _ = send_stream_error(
-                                    &down_tx,
-                                    7,
-                                    "missing client-countersigned DeliveryReceipt",
-                                    true,
-                                    want_zstd,
-                                )
-                                .await;
-                                break (7, "missing DeliveryReceipt".into());
+                            Ok(SharedStreamEvent::Closed {
+                                grpc_status,
+                                message,
+                            }) => {
+                                deferred_close = Some((grpc_status, message));
+                                break;
                             }
-                            upload_limiter.acquire(frame_bytes as usize).await;
-                            if down_tx.send(Ok(Frame::data(wire_frame))).await.is_err() {
-                                return;
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                                deferred_fatal = Some((
+                                    8,
+                                    format!(
+                                        "slow consumer lagged by {skipped} frames on {active_feed_id}"
+                                    ),
+                                    8,
+                                    format!("slow consumer lagged by {skipped} frames"),
+                                ));
+                                break;
+                            }
+                            Err(broadcast::error::RecvError::Closed) => {
+                                deferred_close = Some((14, "upstream feed closed".into()));
+                                break;
                             }
                         }
-                        Ok(GrpcFeedEvent::Closed { grpc_status, message }) => {
-                            break (grpc_status, message);
+
+                        if batch_bytes >= DOWNSTREAM_COALESCE_MAX_BYTES
+                            || batch_frames >= DOWNSTREAM_COALESCE_MAX_FRAMES
+                            || sent_bytes.saturating_sub(receipted_bytes)
+                                > UNRECEIPTED_GRACE_BYTES / 2
+                        {
+                            break;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                            let _ = send_stream_error(
-                                &down_tx,
-                                8,
-                                &format!("slow consumer lagged by {skipped} frames on {active_feed_id}"),
-                                true,
-                                want_zstd,
-                            )
-                            .await;
-                            break (8, format!("slow consumer lagged by {skipped} frames"));
+                        match shared_sub.rx.try_recv() {
+                            Ok(next) => current_ev = Ok(next),
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                current_ev = Err(broadcast::error::RecvError::Lagged(skipped));
+                            }
+                            Err(broadcast::error::TryRecvError::Closed) => {
+                                current_ev = Err(broadcast::error::RecvError::Closed);
+                            }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            break (14, "upstream feed closed".into());
+                    }
+
+                    if let Some(out_bytes) = coalesced
+                        .map(BytesMut::freeze)
+                        .or(first_chunk)
+                    {
+                        if !upload_limiter.try_acquire_now(batch_bytes) {
+                            upload_limiter.acquire(batch_bytes).await;
                         }
+                        if down_tx.send(Ok(Frame::data(out_bytes))).await.is_err() {
+                            return;
+                        }
+                    }
+
+                    if let Some((err_code, err_msg, grpc_code, trailer_msg)) = deferred_fatal {
+                        let _ = send_stream_error(&down_tx, err_code, &err_msg, true, want_zstd).await;
+                        break (grpc_code, trailer_msg);
+                    }
+                    if let Some((grpc_code, trailer_msg)) = deferred_close {
+                        break (grpc_code, trailer_msg);
                     }
                 }
             }
@@ -2197,10 +2997,11 @@ fn verify_and_record_receipt(
 fn drain_client_messages(
     buf: &mut BytesMut,
     encoding: GrpcStreamEncoding,
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
     out: &mut Vec<StreamClientMessage>,
 ) -> Result<()> {
     let mut frames = Vec::new();
-    drain_grpc_frames_each_encoded(buf, encoding, |f| frames.push(f))?;
+    drain_grpc_frames_each_with_decompressor(buf, encoding, decompressor, |f| frames.push(f))?;
     for f in frames {
         if f.len() < 5 {
             continue;
@@ -2214,12 +3015,13 @@ async fn read_next_client_message(
     incoming: &mut Incoming,
     buf: &mut BytesMut,
     encoding: GrpcStreamEncoding,
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
     timeout: Duration,
 ) -> Result<Option<StreamClientMessage>> {
     let deadline = Instant::now() + timeout;
     let mut decoded = Vec::new();
     loop {
-        drain_client_messages(buf, encoding, &mut decoded)?;
+        drain_client_messages(buf, encoding, decompressor, &mut decoded)?;
         if !decoded.is_empty() {
             return Ok(Some(decoded.remove(0)));
         }
@@ -2494,5 +3296,104 @@ mod tests {
             decode_stream_server_message(&encode_stream_server_message(&frame)).unwrap(),
             frame
         );
+    }
+
+    #[test]
+    fn prepared_signed_frame_patches_filtered_flag_without_mutating_payload_or_sig() {
+        for &init_flags in &[
+            0u32,
+            FRAME_FLAG_LEADER_SIGNED_SHRED,
+            FRAME_FLAG_FILTERED_SUBSET,
+        ] {
+            // Test both a small payload (crosses 127->129 varint boundary) and a 1228B shred payload.
+            for &payload_len in &[12usize, 1228usize] {
+                let mut orig = SignedFrameMsg {
+                    feed_id: "solana-geyser:/geyser.Geyser/Subscribe".into(),
+                    slot: 410_123_456,
+                    seq_no: 77,
+                    origin_ts_ms: 1_760_000_000_000,
+                    payload_kind: PAYLOAD_KIND_GEYSER_UPDATE,
+                    payload: vec![0x5au8; payload_len],
+                    origin_pubkey: "cd".repeat(32),
+                    origin_sig: vec![0xef; 64],
+                    flags: init_flags,
+                };
+                let raw_grpc = encode_grpc_frame(&encode_stream_server_message(
+                    &StreamServerMessage::Frame(orig.clone()),
+                ));
+                let prepared = match scan_prepared_stream_message(raw_grpc.clone()).unwrap() {
+                    PreparedStreamMessage::Frame(f) => f,
+                    _ => panic!("expected PreparedStreamMessage::Frame"),
+                };
+                assert_eq!(prepared.payload(), orig.payload.as_slice());
+
+                // Unfiltered identity must be byte-for-byte identical to upstream canonical frame.
+                assert_eq!(prepared.wire_frame(false, false).unwrap(), raw_grpc);
+
+                // Filtered identity must set FRAME_FLAG_FILTERED_SUBSET while keeping payload + sig identical.
+                let filtered_id = prepared.wire_frame(true, false).unwrap();
+                let decoded_id = decode_stream_server_message(&filtered_id[5..]).unwrap();
+                orig.flags |= FRAME_FLAG_FILTERED_SUBSET;
+                assert_eq!(decoded_id, StreamServerMessage::Frame(orig.clone()));
+
+                // Filtered zstd must decompress back to the exact same SignedFrame.
+                let filtered_zstd = prepared.wire_frame(true, true).unwrap();
+                let mut buf = BytesMut::from(filtered_zstd.as_ref());
+                let mut dec = None;
+                let mut out_frames = Vec::new();
+                drain_grpc_frames_each_with_decompressor(
+                    &mut buf,
+                    GrpcStreamEncoding::Zstd,
+                    &mut dec,
+                    |f| out_frames.push(f),
+                )
+                .unwrap();
+                assert_eq!(out_frames.len(), 1);
+                assert_eq!(
+                    decode_stream_server_message(&out_frames[0][5..]).unwrap(),
+                    StreamServerMessage::Frame(orig)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parsed_geyser_meta_matches_yellowstone_tx_account_keys_and_alt_loaded_addresses() {
+        let acct_a = [0x11u8; 32];
+        let alt_writable = [0x22u8; 32];
+        let alt_readonly = [0x33u8; 32];
+        let other = [0x44u8; 32];
+
+        // Build Yellowstone SubscribeUpdate.transaction with Message.account_keys + ALT loaded addresses.
+        let mut msg = Vec::new();
+        pb_push_bytes(&mut msg, 2, &acct_a);
+        let mut tx = Vec::new();
+        pb_push_submsg(&mut tx, 2, &msg);
+        let mut meta = Vec::new();
+        pb_push_bytes(&mut meta, 12, &alt_writable);
+        pb_push_bytes(&mut meta, 13, &alt_readonly);
+        let mut info = Vec::new();
+        pb_push_submsg(&mut info, 3, &tx);
+        pb_push_submsg(&mut info, 4, &meta);
+        let mut upd_tx = Vec::new();
+        pb_push_submsg(&mut upd_tx, 1, &info);
+        let mut upd = Vec::new();
+        pb_push_submsg(&mut upd, 4, &upd_tx);
+
+        let parsed = ParsedGeyserMeta::parse(&upd);
+        for key in [acct_a, alt_writable, alt_readonly] {
+            let flt = CompiledGeyserFilter::compile(&GeyserFilter {
+                accounts: vec![bs58::encode(key).into_string()],
+                transactions: true,
+                ..Default::default()
+            });
+            assert!(flt.matches_parsed(&parsed));
+        }
+        let miss = CompiledGeyserFilter::compile(&GeyserFilter {
+            accounts: vec![bs58::encode(other).into_string()],
+            transactions: true,
+            ..Default::default()
+        });
+        assert!(!miss.matches_parsed(&parsed));
     }
 }

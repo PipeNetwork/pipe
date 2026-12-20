@@ -10,7 +10,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
@@ -142,18 +142,18 @@ pub fn stream_receipt_signing_message(
     )
 }
 
-pub fn stream_frame_signing_bytes(
+pub fn stream_frame_signing_bytes_into(
     feed_id: &str,
     slot: u64,
     seq_no: u64,
     origin_ts_ms: i64,
     payload_kind: u32,
     payload: &[u8],
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let payload_hash = Sha256::digest(payload);
-    let mut out = Vec::with_capacity(
-        STREAM_FRAME_SIGNING_DOMAIN.len() + feed_id.len() + 1 + 8 + 8 + 8 + 4 + 32,
-    );
+    out.clear();
+    out.reserve(STREAM_FRAME_SIGNING_DOMAIN.len() + feed_id.len() + 1 + 8 + 8 + 8 + 4 + 32);
     out.extend_from_slice(STREAM_FRAME_SIGNING_DOMAIN.as_bytes());
     out.extend_from_slice(feed_id.as_bytes());
     out.push(b'\n');
@@ -162,7 +162,48 @@ pub fn stream_frame_signing_bytes(
     out.extend_from_slice(&origin_ts_ms.to_be_bytes());
     out.extend_from_slice(&payload_kind.to_be_bytes());
     out.extend_from_slice(&payload_hash);
+}
+
+pub fn stream_frame_signing_bytes(
+    feed_id: &str,
+    slot: u64,
+    seq_no: u64,
+    origin_ts_ms: i64,
+    payload_kind: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        STREAM_FRAME_SIGNING_DOMAIN.len() + feed_id.len() + 1 + 8 + 8 + 8 + 4 + 32,
+    );
+    stream_frame_signing_bytes_into(
+        feed_id,
+        slot,
+        seq_no,
+        origin_ts_ms,
+        payload_kind,
+        payload,
+        &mut out,
+    );
     out
+}
+
+pub fn stream_slot_summary_signing_bytes_into(
+    feed_id: &str,
+    slot: u64,
+    last_seq_no: u64,
+    total_items: u32,
+    items_root: &[u8; 32],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(STREAM_SLOT_SUMMARY_SIGNING_DOMAIN.len() + feed_id.len() + 1 + 8 + 8 + 4 + 32);
+    out.extend_from_slice(STREAM_SLOT_SUMMARY_SIGNING_DOMAIN.as_bytes());
+    out.extend_from_slice(feed_id.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(&slot.to_be_bytes());
+    out.extend_from_slice(&last_seq_no.to_be_bytes());
+    out.extend_from_slice(&total_items.to_be_bytes());
+    out.extend_from_slice(items_root);
 }
 
 pub fn stream_slot_summary_signing_bytes(
@@ -175,14 +216,120 @@ pub fn stream_slot_summary_signing_bytes(
     let mut out = Vec::with_capacity(
         STREAM_SLOT_SUMMARY_SIGNING_DOMAIN.len() + feed_id.len() + 1 + 8 + 8 + 4 + 32,
     );
-    out.extend_from_slice(STREAM_SLOT_SUMMARY_SIGNING_DOMAIN.as_bytes());
-    out.extend_from_slice(feed_id.as_bytes());
-    out.push(b'\n');
-    out.extend_from_slice(&slot.to_be_bytes());
-    out.extend_from_slice(&last_seq_no.to_be_bytes());
-    out.extend_from_slice(&total_items.to_be_bytes());
-    out.extend_from_slice(items_root);
+    stream_slot_summary_signing_bytes_into(
+        feed_id,
+        slot,
+        last_seq_no,
+        total_items,
+        items_root,
+        &mut out,
+    );
     out
+}
+
+/// Pre-validated cache of non-weak Ed25519 [`VerifyingKey`]s for trusted Pipe origins.
+/// Eliminates per-frame hex decoding, Edwards point decompression, `is_weak()` checks, and
+/// signing-buffer heap allocations on the SDK hot path.
+pub struct OriginKeyCache {
+    enforce_trusted: bool,
+    keys: HashMap<String, VerifyingKey>,
+}
+
+impl OriginKeyCache {
+    pub fn from_trusted(trusted_origin_pubkeys: &HashSet<String>) -> Self {
+        let enforce_trusted = !trusted_origin_pubkeys.is_empty();
+        let mut keys = HashMap::with_capacity(trusted_origin_pubkeys.len().max(4));
+        for raw in trusted_origin_pubkeys {
+            let norm = raw.trim().to_ascii_lowercase();
+            if let Ok(pk) = parse_hex32(&norm) {
+                if let Ok(vk) = VerifyingKey::from_bytes(&pk) {
+                    if !vk.is_weak() {
+                        keys.insert(norm, vk);
+                    }
+                }
+            }
+        }
+        Self {
+            enforce_trusted,
+            keys,
+        }
+    }
+
+    fn resolve_key(&mut self, raw_pubkey: &str) -> Result<VerifyingKey> {
+        // Fast zero-alloc hit for canonical lowercase hex pubkeys (99.99%+ of frames).
+        if let Some(&vk) = self.keys.get(raw_pubkey) {
+            return Ok(vk);
+        }
+        let norm = raw_pubkey.trim().to_ascii_lowercase();
+        if let Some(&vk) = self.keys.get(&norm) {
+            return Ok(vk);
+        }
+        if self.enforce_trusted {
+            return Err(StreamError::Integrity(format!(
+                "untrusted origin_pubkey '{norm}'"
+            )));
+        }
+        let pk = parse_hex32(&norm)?;
+        let vk = VerifyingKey::from_bytes(&pk)
+            .map_err(|_| StreamError::Integrity("invalid Ed25519 public key".into()))?;
+        if vk.is_weak() {
+            return Err(StreamError::Integrity(
+                "rejected weak small-order Ed25519 key".into(),
+            ));
+        }
+        if self.keys.len() < 64 {
+            self.keys.insert(norm, vk);
+        }
+        Ok(vk)
+    }
+
+    pub fn verify_signed_frame(
+        &mut self,
+        frame: &SignedFrame,
+        sign_buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let vk = self.resolve_key(&frame.origin_pubkey)?;
+        let sig_bytes: [u8; 64] = frame.origin_sig.as_slice().try_into().map_err(|_| {
+            StreamError::Integrity("SignedFrame origin_sig must be 64 bytes".into())
+        })?;
+        stream_frame_signing_bytes_into(
+            &frame.feed_id,
+            frame.slot,
+            frame.seq_no,
+            frame.origin_ts_ms,
+            frame.payload_kind,
+            &frame.payload,
+            sign_buf,
+        );
+        let signature = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(sign_buf, &signature)
+            .map_err(|_| StreamError::Integrity("Ed25519 signature verification failed".into()))
+    }
+
+    pub fn verify_slot_summary(
+        &mut self,
+        summary: &SlotSummary,
+        sign_buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let vk = self.resolve_key(&summary.origin_pubkey)?;
+        let sig_bytes: [u8; 64] = summary.origin_sig.as_slice().try_into().map_err(|_| {
+            StreamError::Integrity("SlotSummary origin_sig must be 64 bytes".into())
+        })?;
+        let root: [u8; 32] = summary.items_root.as_slice().try_into().map_err(|_| {
+            StreamError::Integrity("SlotSummary items_root must be 32 bytes".into())
+        })?;
+        stream_slot_summary_signing_bytes_into(
+            &summary.feed_id,
+            summary.slot,
+            summary.last_seq_no,
+            summary.total_items,
+            &root,
+            sign_buf,
+        );
+        let signature = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(sign_buf, &signature)
+            .map_err(|_| StreamError::Integrity("Ed25519 signature verification failed".into()))
+    }
 }
 
 pub fn verify_signed_frame_origin_sig(

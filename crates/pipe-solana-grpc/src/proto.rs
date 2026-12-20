@@ -170,8 +170,24 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Bytes {
 
 pub fn encode_grpc_frame_maybe_zstd(payload: &[u8], want_zstd: bool) -> Result<Bytes> {
     if want_zstd && payload.len() >= 64 {
-        let compressed = zstd::bulk::compress(payload, 1)
-            .map_err(|e| StreamError::Protocol(format!("zstd compress failed: {e}")))?;
+        thread_local! {
+            static TLS_ZSTD_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let compressed = TLS_ZSTD_COMP.with(|cell| -> Result<Vec<u8>> {
+            let mut slot = cell.borrow_mut();
+            let comp = match slot.as_mut() {
+                Some(c) => c,
+                None => {
+                    let c = zstd::bulk::Compressor::new(1).map_err(|e| {
+                        StreamError::Protocol(format!("init zstd compressor failed: {e}"))
+                    })?;
+                    slot.insert(c)
+                }
+            };
+            comp.compress(payload)
+                .map_err(|e| StreamError::Protocol(format!("zstd compress failed: {e}")))
+        })?;
         if compressed.len() < payload.len() {
             let mut out = BytesMut::with_capacity(5 + compressed.len());
             out.extend_from_slice(&[1u8]);
@@ -183,9 +199,13 @@ pub fn encode_grpc_frame_maybe_zstd(payload: &[u8], want_zstd: bool) -> Result<B
     Ok(encode_grpc_frame(payload))
 }
 
-pub fn drain_grpc_server_messages(
+/// Drain complete 5-byte length-prefixed gRPC frames from `buf`, reusing a caller-owned
+/// [`zstd::bulk::Decompressor`] across frames to avoid per-frame ~256 KiB `ZSTD_DCtx` allocs
+/// while strictly enforcing the [`MAX_GRPC_FRAME_BYTES`] (16 MiB) zip-bomb cap.
+pub fn drain_grpc_server_messages_with_decompressor(
     buf: &mut BytesMut,
     zstd_enabled: bool,
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
     out: &mut Vec<(StreamServerMessage, usize)>,
 ) -> Result<()> {
     loop {
@@ -209,7 +229,17 @@ pub fn drain_grpc_server_messages(
             break;
         }
         let msg = if compressed == 1 {
-            let decompressed = zstd::bulk::decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
+            let dec = match decompressor.as_mut() {
+                Some(d) => d,
+                None => {
+                    let created = zstd::bulk::Decompressor::new().map_err(|e| {
+                        StreamError::Protocol(format!("init zstd decompressor failed: {e}"))
+                    })?;
+                    decompressor.insert(created)
+                }
+            };
+            let decompressed = dec
+                .decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
                 .map_err(|e| StreamError::Protocol(format!("zstd decompress failed: {e}")))?;
             if decompressed.len() > MAX_GRPC_FRAME_BYTES {
                 return Err(StreamError::Protocol(
@@ -224,6 +254,15 @@ pub fn drain_grpc_server_messages(
         out.push((msg, total));
     }
     Ok(())
+}
+
+pub fn drain_grpc_server_messages(
+    buf: &mut BytesMut,
+    zstd_enabled: bool,
+    out: &mut Vec<(StreamServerMessage, usize)>,
+) -> Result<()> {
+    let mut dec = None;
+    drain_grpc_server_messages_with_decompressor(buf, zstd_enabled, &mut dec, out)
 }
 
 fn pb_push_varint(buf: &mut Vec<u8>, mut v: u64) {

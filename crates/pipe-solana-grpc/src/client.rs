@@ -7,14 +7,12 @@
 //! - Live `update_filter(GeyserFilter)` without reconnecting
 //! - Automatic client-countersigned `DeliveryReceipt` reporting
 
-use crate::crypto::{
-    verify_signed_frame_origin_sig, verify_slot_summary_origin_sig, EphemeralClientIdentity,
-};
+use crate::crypto::{EphemeralClientIdentity, OriginKeyCache};
 use crate::error::{Result, StreamError};
 use crate::proto::{
-    drain_grpc_server_messages, encode_grpc_frame, encode_stream_client_message, GeyserFilter,
-    PingMsg, SignedFrame, SlotSummary, StreamClientMessage, StreamServerMessage, SubscribeRequest,
-    HDR_STREAM_GRANT, STREAM_ROUTER_PATH,
+    drain_grpc_server_messages_with_decompressor, encode_grpc_frame, encode_stream_client_message,
+    GeyserFilter, PingMsg, SignedFrame, SlotSummary, StreamClientMessage, StreamServerMessage,
+    SubscribeRequest, HDR_STREAM_GRANT, STREAM_ROUTER_PATH,
 };
 use crate::session::{
     enroll_stream_session, EdgeNodeCandidate, SessionEnrollmentResponse, StreamSessionGrant,
@@ -25,6 +23,7 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -32,6 +31,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_rustls::TlsConnector;
 
 const DEDUP_WINDOW_CAP: usize = 16_384;
+const INTERNAL_STREAM_CHANNEL_CAP: usize = 2048;
 const DEFAULT_RECEIPT_INTERVAL_BYTES: u64 = 1024 * 1024;
 const DEFAULT_RECEIPT_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -118,6 +118,46 @@ pub struct StreamStats {
     pub head_slot: u64,
 }
 
+/// Lock-free hot-path backing store for [`StreamStats`] (zero async RwLock acquisition per frame).
+struct StreamStatsInner {
+    nodes: std::sync::RwLock<(String, Option<String>)>,
+    dual_stream_active: AtomicBool,
+    frames_delivered: AtomicU64,
+    bytes_delivered: AtomicU64,
+    failovers: AtomicU64,
+    receipts_sent: AtomicU64,
+    head_slot: AtomicU64,
+}
+
+impl StreamStatsInner {
+    fn new(primary: String, standby: Option<String>, dual_stream_active: bool) -> Self {
+        Self {
+            nodes: std::sync::RwLock::new((primary, standby)),
+            dual_stream_active: AtomicBool::new(dual_stream_active),
+            frames_delivered: AtomicU64::new(0),
+            bytes_delivered: AtomicU64::new(0),
+            failovers: AtomicU64::new(0),
+            receipts_sent: AtomicU64::new(0),
+            head_slot: AtomicU64::new(0),
+        }
+    }
+
+    fn snapshot(&self) -> StreamStats {
+        let (active_primary_node, standby_or_secondary_node) =
+            self.nodes.read().unwrap_or_else(|e| e.into_inner()).clone();
+        StreamStats {
+            active_primary_node,
+            standby_or_secondary_node,
+            dual_stream_active: self.dual_stream_active.load(Ordering::Relaxed),
+            frames_delivered: self.frames_delivered.load(Ordering::Relaxed),
+            bytes_delivered: self.bytes_delivered.load(Ordering::Relaxed),
+            failovers: self.failovers.load(Ordering::Relaxed),
+            receipts_sent: self.receipts_sent.load(Ordering::Relaxed),
+            head_slot: self.head_slot.load(Ordering::Relaxed),
+        }
+    }
+}
+
 struct LiveNodeLink {
     node: EdgeNodeCandidate,
     tip_score_ms: u64,
@@ -150,7 +190,7 @@ enum ControlCmd {
 pub struct PipeStreamHandle {
     rx: mpsc::Receiver<StreamEvent>,
     ctrl_tx: mpsc::Sender<ControlCmd>,
-    stats: Arc<RwLock<StreamStats>>,
+    stats: Arc<StreamStatsInner>,
     _runner: tokio::task::JoinHandle<()>,
 }
 
@@ -178,7 +218,7 @@ impl PipeStreamHandle {
 
     /// Snapshot live connection, failover, receipt, and head-slot stats.
     pub async fn stats(&self) -> StreamStats {
-        self.stats.read().await.clone()
+        self.stats.snapshot()
     }
 
     /// Cleanly close the subscription and tear down edge connections.
@@ -330,14 +370,13 @@ impl PipeSolanaStreamClient {
 
         let dual_stream_active =
             self.cfg.dual_stream && snapshot.grant.dual_stream && standby.is_some();
-        let stats = Arc::new(RwLock::new(StreamStats {
-            active_primary_node: primary.node.node_pubkey.clone(),
-            standby_or_secondary_node: standby.as_ref().map(|s| s.node.node_pubkey.clone()),
+        let stats = Arc::new(StreamStatsInner::new(
+            primary.node.node_pubkey.clone(),
+            standby.as_ref().map(|s| s.node.node_pubkey.clone()),
             dual_stream_active,
-            ..Default::default()
-        }));
+        ));
 
-        let (ev_tx, ev_rx) = mpsc::channel(256);
+        let (ev_tx, ev_rx) = mpsc::channel(INTERNAL_STREAM_CHANNEL_CAP);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
 
         let runner_cfg = self.cfg.clone();
@@ -402,9 +441,14 @@ async fn dial_and_probe_node(
         .map_err(|_| StreamError::Tls(format!("PQ TLS 1.3 handshake timeout with {addr}")))?
         .map_err(|e| StreamError::Tls(format!("PQ TLS 1.3 handshake with {addr} failed: {e}")))?;
 
+    let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    h2_builder
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .max_frame_size(64 * 1024);
     let (mut sender, conn) = tokio::time::timeout(
         connect_timeout,
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls_stream)),
+        h2_builder.handshake(TokioIo::new(tls_stream)),
     )
     .await
     .map_err(|_| StreamError::Network(format!("HTTP/2 handshake timeout with {addr}")))?
@@ -486,17 +530,23 @@ async fn dial_and_probe_node(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("zstd"));
 
-    let (msg_tx, mut msg_rx) = mpsc::channel::<NodeIncoming>(256);
+    let (msg_tx, mut msg_rx) = mpsc::channel::<NodeIncoming>(INTERNAL_STREAM_CHANNEL_CAP);
     let pump_task = tokio::spawn(async move {
         let mut resp_body = resp.into_body();
-        let mut buf = BytesMut::new();
-        let mut decoded = Vec::new();
+        let mut buf = BytesMut::with_capacity(64 * 1024);
+        let mut decoded = Vec::with_capacity(64);
+        let mut zstd_dec: Option<zstd::bulk::Decompressor<'static>> = None;
         while let Some(frame_res) = resp_body.frame().await {
             match frame_res {
                 Ok(frame) => {
                     if let Some(data) = frame.data_ref() {
                         buf.extend_from_slice(data);
-                        match drain_grpc_server_messages(&mut buf, resp_zstd, &mut decoded) {
+                        match drain_grpc_server_messages_with_decompressor(
+                            &mut buf,
+                            resp_zstd,
+                            &mut zstd_dec,
+                            &mut decoded,
+                        ) {
                             Ok(()) => {
                                 for (m, wire_len) in decoded.drain(..) {
                                     if msg_tx.send(NodeIncoming::Msg(m, wire_len)).await.is_err() {
@@ -588,7 +638,7 @@ async fn dial_and_probe_node(
     let final_rx = if buffered_early.is_empty() {
         msg_rx
     } else {
-        let (re_tx, re_rx) = mpsc::channel(256);
+        let (re_tx, re_rx) = mpsc::channel(INTERNAL_STREAM_CHANNEL_CAP);
         tokio::spawn(async move {
             for item in buffered_early {
                 if re_tx.send(item).await.is_err() {
@@ -682,9 +732,12 @@ async fn run_stream_supervisor(
     dual_stream_active: bool,
     ev_tx: mpsc::Sender<StreamEvent>,
     mut ctrl_rx: mpsc::Receiver<ControlCmd>,
-    stats: Arc<RwLock<StreamStats>>,
+    stats: Arc<StreamStatsInner>,
 ) {
     let canonical_monotonic = sub_req.is_canonical_monotonic();
+    let mut cached_session_id = session_lock.read().await.grant.session_id.clone();
+    let mut key_cache = OriginKeyCache::from_trusted(&trusted_origins);
+    let mut sign_buf = Vec::with_capacity(256);
     let mut primary_state = NodeReceiptTracker::default();
     let mut standby_state = NodeReceiptTracker::default();
     let mut dedup = BoundedDedup::new();
@@ -695,38 +748,42 @@ async fn run_stream_supervisor(
     let mut receipt_tick = tokio::time::interval(cfg.receipt_interval.max(Duration::from_secs(1)));
     receipt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let send_receipt =
-        |link: &LiveNodeLink, st: &mut NodeReceiptTracker, session_id: &str, force: bool| -> bool {
-            if st.feed_id.is_empty() || st.bytes_received == st.last_receipted_bytes {
-                return false;
-            }
-            if !force
-                && st.bytes_received.saturating_sub(st.last_receipted_bytes)
-                    < cfg.receipt_interval_bytes
-                && st.last_receipt_at.elapsed() < cfg.receipt_interval
-            {
-                return false;
-            }
-            let ts_ms = chrono::Utc::now().timestamp_millis();
-            let rec = identity.sign_delivery_receipt(
-                session_id,
-                &link.node.node_pubkey,
-                &st.feed_id,
-                st.seq_high_water,
-                st.frames_received,
-                st.bytes_received,
-                ts_ms,
-            );
-            let wire = encode_grpc_frame(&encode_stream_client_message(
-                &StreamClientMessage::Receipt(rec),
-            ));
-            if link.tx_client.try_send(Ok(Frame::data(wire))).is_ok() {
-                st.last_receipted_bytes = st.bytes_received;
-                st.last_receipt_at = Instant::now();
-                return true;
-            }
-            false
-        };
+    let send_receipt = |link: &LiveNodeLink,
+                        st: &mut NodeReceiptTracker,
+                        session_id: &str,
+                        force: bool,
+                        check_time: bool|
+     -> bool {
+        if st.feed_id.is_empty() || st.bytes_received == st.last_receipted_bytes {
+            return false;
+        }
+        if !force
+            && st.bytes_received.saturating_sub(st.last_receipted_bytes)
+                < cfg.receipt_interval_bytes
+            && (!check_time || st.last_receipt_at.elapsed() < cfg.receipt_interval)
+        {
+            return false;
+        }
+        let ts_ms = chrono::Utc::now().timestamp_millis();
+        let rec = identity.sign_delivery_receipt(
+            session_id,
+            &link.node.node_pubkey,
+            &st.feed_id,
+            st.seq_high_water,
+            st.frames_received,
+            st.bytes_received,
+            ts_ms,
+        );
+        let wire = encode_grpc_frame(&encode_stream_client_message(
+            &StreamClientMessage::Receipt(rec),
+        ));
+        if link.tx_client.try_send(Ok(Frame::data(wire))).is_ok() {
+            st.last_receipted_bytes = st.bytes_received;
+            st.last_receipt_at = Instant::now();
+            return true;
+        }
+        false
+    };
 
     loop {
         let mut failover_reason: Option<String> = None;
@@ -746,25 +803,23 @@ async fn run_stream_supervisor(
                         }
                     }
                     Some(ControlCmd::FlushReceipts) => {
-                        let sid = session_lock.read().await.grant.session_id.clone();
                         let mut sent = 0u64;
-                        if send_receipt(&primary, &mut primary_state, &sid, true) {
+                        if send_receipt(&primary, &mut primary_state, &cached_session_id, true, false) {
                             sent += 1;
                         }
                         if let Some(ref sb) = standby {
-                            if send_receipt(sb, &mut standby_state, &sid, true) {
+                            if send_receipt(sb, &mut standby_state, &cached_session_id, true, false) {
                                 sent += 1;
                             }
                         }
                         if sent > 0 {
-                            stats.write().await.receipts_sent += sent;
+                            stats.receipts_sent.fetch_add(sent, Ordering::Relaxed);
                         }
                     }
                     Some(ControlCmd::Close) | None => {
-                        let sid = session_lock.read().await.grant.session_id.clone();
-                        let _ = send_receipt(&primary, &mut primary_state, &sid, true);
+                        let _ = send_receipt(&primary, &mut primary_state, &cached_session_id, true, false);
                         if let Some(ref sb) = standby {
-                            let _ = send_receipt(sb, &mut standby_state, &sid, true);
+                            let _ = send_receipt(sb, &mut standby_state, &cached_session_id, true, false);
                         }
                         primary.abort();
                         if let Some(sb) = standby.take() {
@@ -797,35 +852,35 @@ async fn run_stream_supervisor(
                         cfg.region.as_deref(),
                         cfg.dual_stream,
                     ).await {
+                        cached_session_id = fresh.grant.session_id.clone();
                         *session_lock.write().await = fresh;
                     }
                 }
             }
             _ = receipt_tick.tick() => {
-                let sid = session_lock.read().await.grant.session_id.clone();
                 let mut sent = 0u64;
-                if send_receipt(&primary, &mut primary_state, &sid, false) {
+                if send_receipt(&primary, &mut primary_state, &cached_session_id, false, true) {
                     sent += 1;
                 }
                 if let Some(ref sb) = standby {
-                    if send_receipt(sb, &mut standby_state, &sid, false) {
+                    if send_receipt(sb, &mut standby_state, &cached_session_id, false, true) {
                         sent += 1;
                     }
                 }
                 if sent > 0 {
-                    stats.write().await.receipts_sent += sent;
+                    stats.receipts_sent.fetch_add(sent, Ordering::Relaxed);
                 }
             }
             item = primary.rx_server.recv() => {
                 match item {
                     Some(NodeIncoming::Msg(msg, wire_len)) => {
-                        let sid = session_lock.read().await.grant.session_id.clone();
                         match handle_node_message(
                             msg,
                             wire_len,
                             &primary.node.node_pubkey,
                             &mut primary_state,
-                            &trusted_origins,
+                            &mut key_cache,
+                            &mut sign_buf,
                             canonical_monotonic,
                             true,
                             &mut dedup,
@@ -833,8 +888,8 @@ async fn run_stream_supervisor(
                             &stats,
                         ).await {
                             Ok(true) => {
-                                if send_receipt(&primary, &mut primary_state, &sid, false) {
-                                    stats.write().await.receipts_sent += 1;
+                                if send_receipt(&primary, &mut primary_state, &cached_session_id, false, false) {
+                                    stats.receipts_sent.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             Ok(false) => {
@@ -862,13 +917,13 @@ async fn run_stream_supervisor(
                 if let Some(ref sb) = standby {
                     match sb_item {
                         Some(NodeIncoming::Msg(msg, wire_len)) => {
-                            let sid = session_lock.read().await.grant.session_id.clone();
                             match handle_node_message(
                                 msg,
                                 wire_len,
                                 &sb.node.node_pubkey,
                                 &mut standby_state,
-                                &trusted_origins,
+                                &mut key_cache,
+                                &mut sign_buf,
                                 canonical_monotonic,
                                 dual_stream_active,
                                 &mut dedup,
@@ -876,8 +931,8 @@ async fn run_stream_supervisor(
                                 &stats,
                             ).await {
                                 Ok(true) => {
-                                    if send_receipt(sb, &mut standby_state, &sid, false) {
-                                        stats.write().await.receipts_sent += 1;
+                                    if send_receipt(sb, &mut standby_state, &cached_session_id, false, false) {
+                                        stats.receipts_sent.fetch_add(1, Ordering::Relaxed);
                                     }
                                     // Anti-censorship / tip-freshness check: if standby's verified
                                     // head_slot pulls significantly ahead of primary, promote standby!
@@ -931,11 +986,11 @@ async fn run_stream_supervisor(
                 standby_state = NodeReceiptTracker::default();
 
                 {
-                    let mut st = stats.write().await;
-                    st.active_primary_node = promoted_pk.clone();
-                    st.standby_or_secondary_node = None;
-                    st.failovers += 1;
+                    let mut nodes = stats.nodes.write().unwrap_or_else(|e| e.into_inner());
+                    nodes.0 = promoted_pk.clone();
+                    nodes.1 = None;
                 }
+                stats.failovers.fetch_add(1, Ordering::Relaxed);
                 let _ = ev_tx
                     .send(StreamEvent::Failover {
                         from_node: failed_pk.clone(),
@@ -946,6 +1001,7 @@ async fn run_stream_supervisor(
 
                 // Dial a replacement standby from remaining non-penalized candidates if available.
                 let snapshot = session_lock.read().await.clone();
+                cached_session_id = snapshot.grant.session_id.clone();
                 if let Some(next_cand) = snapshot.nodes.into_iter().find(|n| {
                     n.node_pubkey != promoted_pk
                         && !penalized
@@ -964,7 +1020,7 @@ async fn run_stream_supervisor(
                     )
                     .await
                     {
-                        stats.write().await.standby_or_secondary_node =
+                        stats.nodes.write().unwrap_or_else(|e| e.into_inner()).1 =
                             Some(new_sb.node.node_pubkey.clone());
                         standby = Some(new_sb);
                     }
@@ -972,6 +1028,7 @@ async fn run_stream_supervisor(
             } else {
                 // No warm standby ready: try dialing any other candidate node from session.
                 let snapshot = session_lock.read().await.clone();
+                cached_session_id = snapshot.grant.session_id.clone();
                 let mut recovered = None;
                 for cand in snapshot.nodes {
                     if cand.node_pubkey == failed_pk {
@@ -996,10 +1053,10 @@ async fn run_stream_supervisor(
                     primary = link;
                     primary_state = NodeReceiptTracker::default();
                     {
-                        let mut st = stats.write().await;
-                        st.active_primary_node = new_pk.clone();
-                        st.failovers += 1;
+                        let mut nodes = stats.nodes.write().unwrap_or_else(|e| e.into_inner());
+                        nodes.0 = new_pk.clone();
                     }
+                    stats.failovers.fetch_add(1, Ordering::Relaxed);
                     let _ = ev_tx
                         .send(StreamEvent::Failover {
                             from_node: failed_pk,
@@ -1021,17 +1078,19 @@ async fn handle_node_message(
     wire_len: usize,
     node_pubkey: &str,
     node_state: &mut NodeReceiptTracker,
-    trusted_origins: &HashSet<String>,
+    key_cache: &mut OriginKeyCache,
+    sign_buf: &mut Vec<u8>,
     canonical_monotonic: bool,
     emit_to_app: bool,
     dedup: &mut BoundedDedup,
     ev_tx: &mpsc::Sender<StreamEvent>,
-    stats: &Arc<RwLock<StreamStats>>,
+    stats: &Arc<StreamStatsInner>,
 ) -> std::result::Result<bool, String> {
     match msg {
         StreamServerMessage::Frame(frame) => {
             // 1. Cryptographic origin Ed25519 signature verification (blocks rogue node tampering!).
-            verify_signed_frame_origin_sig(&frame, trusted_origins)
+            key_cache
+                .verify_signed_frame(&frame, sign_buf)
                 .map_err(|e| format!("origin_sig verification failed: {e}"))?;
 
             // 2. Strict monotonic `seq_no` censorship detection on shared canonical feeds!
@@ -1048,7 +1107,7 @@ async fn handle_node_message(
                 node_state.last_canonical_seq = Some(frame.seq_no);
             }
 
-            if !frame.feed_id.is_empty() {
+            if !frame.feed_id.is_empty() && node_state.feed_id != frame.feed_id {
                 node_state.feed_id = frame.feed_id.clone();
             }
             node_state.seq_high_water = node_state.seq_high_water.max(frame.seq_no);
@@ -1057,12 +1116,11 @@ async fn handle_node_message(
             node_state.head_slot = node_state.head_slot.max(frame.slot);
 
             if emit_to_app && dedup.insert_if_new((frame.slot, frame.seq_no)) {
-                {
-                    let mut st = stats.write().await;
-                    st.frames_delivered += 1;
-                    st.bytes_delivered += wire_len as u64;
-                    st.head_slot = st.head_slot.max(frame.slot);
-                }
+                stats.frames_delivered.fetch_add(1, Ordering::Relaxed);
+                stats
+                    .bytes_delivered
+                    .fetch_add(wire_len as u64, Ordering::Relaxed);
+                stats.head_slot.fetch_max(frame.slot, Ordering::Relaxed);
                 return Ok(ev_tx
                     .send(StreamEvent::Frame {
                         frame,
@@ -1074,7 +1132,8 @@ async fn handle_node_message(
             Ok(true)
         }
         StreamServerMessage::SlotSummary(summary) => {
-            verify_slot_summary_origin_sig(&summary, trusted_origins)
+            key_cache
+                .verify_slot_summary(&summary, sign_buf)
                 .map_err(|e| format!("SlotSummary origin_sig failed: {e}"))?;
             node_state.head_slot = node_state.head_slot.max(summary.slot);
             if emit_to_app {

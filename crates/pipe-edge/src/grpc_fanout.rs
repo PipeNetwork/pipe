@@ -64,7 +64,7 @@ impl Default for SubscriberLimits {
         }
     }
 }
-const FEED_CHANNEL_CAPACITY: usize = 32;
+const FEED_CHANNEL_CAPACITY: usize = 8192;
 const DETACH_SLAB_MIN_CAPACITY: usize = 256 * 1024;
 const STREAM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_CONSECUTIVE_EMPTY_UPSTREAM_FAILS: u32 = 5;
@@ -132,11 +132,13 @@ pub fn parse_stream_grpc_encoding(headers: &HeaderMap) -> Result<GrpcStreamEncod
 
 /// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
 /// from `buf`, decompressing bounded `zstd` frames (capped at [`MAX_GRPC_FRAME_BYTES`] against
-/// zip-bomb DoS) into canonical uncompressed 5-byte gRPC frames (`compressed == 0`), and invoking
-/// `on_frame` for each complete frame.
-pub fn drain_grpc_frames_each_encoded<F>(
+/// zip-bomb DoS) using a caller-owned reusable [`zstd::bulk::Decompressor`] (avoiding per-frame
+/// ~256 KiB `ZSTD_DCtx` allocation/free), into canonical uncompressed 5-byte gRPC frames
+/// (`compressed == 0`), and invoking `on_frame` for each complete frame.
+pub fn drain_grpc_frames_each_with_decompressor<F>(
     buf: &mut BytesMut,
     encoding: GrpcStreamEncoding,
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
     mut on_frame: F,
 ) -> Result<()>
 where
@@ -170,7 +172,17 @@ where
             break;
         }
         let frame = if compressed == 1 {
-            let decompressed = zstd::bulk::decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
+            let dec = match decompressor.as_mut() {
+                Some(d) => d,
+                None => {
+                    let created = zstd::bulk::Decompressor::new().map_err(|e| {
+                        EdgeError::Upstream(format!("init zstd decompressor failed: {e}"))
+                    })?;
+                    decompressor.insert(created)
+                }
+            };
+            let decompressed = dec
+                .decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
                 .map_err(|e| {
                     EdgeError::Upstream(format!("zstd gRPC frame decompress failed: {e}"))
                 })?;
@@ -202,6 +214,22 @@ where
         *buf = fresh;
     }
     Ok(())
+}
+
+/// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
+/// from `buf`, decompressing bounded `zstd` frames (capped at [`MAX_GRPC_FRAME_BYTES`] against
+/// zip-bomb DoS) into canonical uncompressed 5-byte gRPC frames (`compressed == 0`), and invoking
+/// `on_frame` for each complete frame.
+pub fn drain_grpc_frames_each_encoded<F>(
+    buf: &mut BytesMut,
+    encoding: GrpcStreamEncoding,
+    on_frame: F,
+) -> Result<()>
+where
+    F: FnMut(Bytes),
+{
+    let mut dec = None;
+    drain_grpc_frames_each_with_decompressor(buf, encoding, &mut dec, on_frame)
 }
 
 /// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
@@ -275,7 +303,10 @@ async fn connect_validated_h2c_tcp(
         };
         let attempt_timeout = rem.min(Duration::from_secs(4));
         match tokio::time::timeout(attempt_timeout, TcpStream::connect(sock_addr)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Ok(Err(e)) => {
                 last_err = Some(EdgeError::Upstream(format!(
                     "upstream h2c connect failed: {e}"
@@ -299,11 +330,28 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Bytes {
 }
 
 /// Encode a raw protobuf payload into a zstd-compressed (or uncompressed when `want_zstd == false`
-/// or payload is tiny) 5-byte length-prefixed gRPC frame.
+/// or payload is tiny) 5-byte length-prefixed gRPC frame using a thread-local reusable
+/// [`zstd::bulk::Compressor`] (avoiding per-frame `ZSTD_CCtx` allocation/free).
 pub fn encode_grpc_frame_maybe_zstd(payload: &[u8], want_zstd: bool) -> Result<Bytes> {
     if want_zstd && payload.len() >= 64 {
-        let compressed = zstd::bulk::compress(payload, 1)
-            .map_err(|e| EdgeError::Upstream(format!("zstd gRPC frame compress failed: {e}")))?;
+        thread_local! {
+            static TLS_ZSTD_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let compressed = TLS_ZSTD_COMP.with(|cell| -> Result<Vec<u8>> {
+            let mut slot = cell.borrow_mut();
+            let comp = match slot.as_mut() {
+                Some(c) => c,
+                None => {
+                    let c = zstd::bulk::Compressor::new(1).map_err(|e| {
+                        EdgeError::Upstream(format!("init zstd compressor failed: {e}"))
+                    })?;
+                    slot.insert(c)
+                }
+            };
+            comp.compress(payload)
+                .map_err(|e| EdgeError::Upstream(format!("zstd gRPC frame compress failed: {e}")))
+        })?;
         if compressed.len() < payload.len() {
             let mut out = BytesMut::with_capacity(5 + compressed.len());
             out.extend_from_slice(&[1u8]);
@@ -530,6 +578,29 @@ impl GrpcFanoutHub {
             if ip_feeds.is_empty() {
                 per_ip.remove(&ip);
             }
+        }
+    }
+
+    /// Reserve a per-IP subscriber quota guard independently of [`Self::subscribe_with_limits`]
+    /// (used by [`crate::stream_router::StreamRouterState`] when sharing a single parsed upstream
+    /// subscription across many local subscribers while still enforcing per-IP admission limits).
+    pub fn reserve_ip_guard(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        feed_key: &str,
+        limits: SubscriberLimits,
+    ) -> Result<GrpcSubscriberIpGuard> {
+        let subscriber_ip = self.reserve_ip_slot(peer_ip, feed_key, limits)?;
+        Ok(GrpcSubscriberIpGuard {
+            hub: self.clone(),
+            feed_key: feed_key.to_owned(),
+            subscriber_ip,
+        })
+    }
+
+    pub fn record_fanned_out(&self, count: u64) {
+        if count > 0 {
+            self.frames_fanned_out.fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -923,6 +994,7 @@ impl GrpcFanoutHub {
         }
 
         let mut buf = BytesMut::new();
+        let mut zstd_dec: Option<zstd::bulk::Decompressor<'static>> = None;
         let mut policy_tick = tokio::time::interval(Duration::from_secs(5));
         policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         policy_tick.tick().await;
@@ -972,14 +1044,19 @@ impl GrpcFanoutHub {
                             ));
                         }
                         buf.extend_from_slice(data);
-                        drain_grpc_frames_each_encoded(&mut buf, stream_encoding, |complete| {
-                            frames_sent = frames_sent.saturating_add(1);
-                            let subs = tx.receiver_count() as u64;
-                            if subs > 0 {
-                                self.frames_fanned_out.fetch_add(subs, Ordering::Relaxed);
-                            }
-                            let _ = tx.send(GrpcFeedEvent::Frame(complete));
-                        })
+                        drain_grpc_frames_each_with_decompressor(
+                            &mut buf,
+                            stream_encoding,
+                            &mut zstd_dec,
+                            |complete| {
+                                frames_sent = frames_sent.saturating_add(1);
+                                let subs = tx.receiver_count() as u64;
+                                if subs > 0 {
+                                    self.frames_fanned_out.fetch_add(subs, Ordering::Relaxed);
+                                }
+                                let _ = tx.send(GrpcFeedEvent::Frame(complete));
+                            },
+                        )
                         .map_err(|e| (e, None, frames_sent))?;
                     }
                     if let Some(trailers) = frame.trailers_ref() {
@@ -1209,6 +1286,9 @@ where
         hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
     h2_builder
         .timer(hyper_util::rt::TokioTimer::new())
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(16 * 1024 * 1024)
+        .max_frame_size(64 * 1024)
         .keep_alive_interval(Duration::from_secs(15))
         .keep_alive_timeout(Duration::from_secs(5))
         .keep_alive_while_idle(true);
