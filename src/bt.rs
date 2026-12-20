@@ -27,7 +27,7 @@ use pipe_bittorrent::{
     index_hf::{index_huggingface_repo, IndexHfOptions},
     ipc::{ipc_endpoint_display, send_ipc_request, IpcRequest, IpcResponse},
     manifest::{ModelManifest, DEFAULT_PIPE_TRACKERS},
-    pack::{pack_path, verify_local_archive_with_pq, ArchiveSource, PackOptions},
+    pack::{pack_path, verify_local_archive_with_pq, ArchiveSource, PackOptions, PackingProfile},
     peer_tls::{parse_allowed_peer_pubkeys, PeerEncryptionMode},
     swarm::{SwarmConfig, SwarmNode},
     tracker::TrackerEvent,
@@ -395,7 +395,7 @@ pub struct SeedArgs {
 pub struct CrossSeedArgs {
     /// Custom directories to scan for existing model weights.
     pub dirs: Vec<PathBuf>,
-    /// Automatically scan standard local AI caches (HF Hub, MLX, Ollama, LM Studio).
+    /// Automatically scan standard local AI caches (HF Hub, MLX, Ollama, LM Studio, OpenFace, PirateFace).
     #[arg(long)]
     pub auto: bool,
     /// Preview matching models without creating hardlinks or registering them.
@@ -595,6 +595,10 @@ pub struct PackArgs {
     /// omits public Pipe trackers unless `--tracker` is explicitly provided).
     #[arg(long)]
     pub private: bool,
+    /// Canonical packing profile (`v1.1` = shared OpenFace/PirateFace Packing Standard v1.1,
+    /// `pipe-bt-v1` = legacy Pipe format, `openface-1.0` = legacy OpenFace v1.0).
+    #[arg(long, default_value = "v1.1")]
+    pub packing_profile: String,
     /// Optional path to a 32-byte hex Ed25519 signing key file to sign the manifest as a witness.
     #[arg(long)]
     pub sign_key: Option<PathBuf>,
@@ -714,6 +718,10 @@ pub struct IndexHfArgs {
     /// (`PIPE_BT_SUBMIT_TOKEN` / `LATTICE_MODELS_WITNESS_SUBMIT_TOKEN`) or saved Pipe CLI session.
     #[arg(long)]
     pub submit_token_file: Option<PathBuf>,
+    /// Canonical packing profile (`v1.1` = shared OpenFace/PirateFace Packing Standard v1.1,
+    /// `pipe-bt-v1` = legacy Pipe format, `openface-1.0` = legacy OpenFace v1.0).
+    #[arg(long, default_value = "v1.1")]
+    pub packing_profile: String,
     /// Keep pickle-family weights, Keras/HDF5 models and bundled code in the archive. By default
     /// they are left out (the swarm catalog refuses archives that contain them at launch).
     #[arg(long)]
@@ -1829,6 +1837,7 @@ fn run_pack(args: PackArgs) -> Result<Value> {
     } else {
         args.trackers
     };
+    let packing_profile = PackingProfile::parse(&args.packing_profile)?;
     let opts = PackOptions {
         source: ArchiveSource::Local,
         namespace: namespace.to_owned(),
@@ -1839,6 +1848,8 @@ fn run_pack(args: PackArgs) -> Result<Value> {
         webseeds: args.webseeds,
         dereference_symlinks: args.dereference_symlinks,
         override_piece_length: None,
+        packing_profile,
+        override_torrent_name: None,
         private: args.private,
     };
     let mut packed = pack_path(&args.path, &opts)?;
@@ -1870,6 +1881,7 @@ fn run_pack(args: PackArgs) -> Result<Value> {
         "torrent_path": torrent_out,
         "manifest_path": manifest_out,
         "torrent_name": packed.meta.name,
+        "canonical_spec": packed.manifest.canonical_spec,
         "private": packed.meta.is_private,
         "infohash_v2": packed.manifest.infohash_v2,
         "infohash_v1": packed.manifest.infohash_v1,
@@ -2062,6 +2074,8 @@ async fn run_share(args: ShareArgs, json_output: bool) -> Result<()> {
         webseeds: args.webseeds.clone(),
         dereference_symlinks: args.dereference_symlinks,
         override_piece_length: None,
+        packing_profile: PackingProfile::StandardV1_1,
+        override_torrent_name: None,
         private: is_private,
     };
     let path_for_pack = args.path.clone();
@@ -2367,6 +2381,7 @@ async fn run_index_hf(
         }
     });
     opts.extra_webseeds = args.webseeds;
+    opts.packing_profile = PackingProfile::parse(&args.packing_profile)?;
     opts.skip_unsafe_files = !args.include_unsafe_files;
     opts.progress = !json_output;
 
@@ -2418,6 +2433,7 @@ async fn run_index_hf(
     Ok(json!({
         "repo": args.repo,
         "torrent_name": packed.meta.name,
+        "canonical_spec": packed.manifest.canonical_spec,
         "torrent_path": torrent_out,
         "manifest_path": manifest_out,
         "infohash_v2": packed.manifest.infohash_v2,
@@ -3994,6 +4010,7 @@ mod tests {
             webseeds: Vec::new(),
             dereference_symlinks: false,
             private: true,
+            packing_profile: "v1.1".into(),
             sign_key: None,
             witness_id: "local".into(),
         })

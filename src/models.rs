@@ -621,6 +621,8 @@ async fn upload_public_p2p(
         webseeds: Vec::new(),
         dereference_symlinks: false,
         override_piece_length: None,
+        packing_profile: pipe_bittorrent::pack::PackingProfile::StandardV1_1,
+        override_torrent_name: None,
         private: false,
     };
     let packed = tokio::task::spawn_blocking(move || {

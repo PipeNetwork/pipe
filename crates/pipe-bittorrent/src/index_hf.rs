@@ -7,10 +7,10 @@
 
 use crate::error::{BtError, Result};
 use crate::manifest::DEFAULT_PIPE_TRACKERS;
-use crate::merkle::{canonical_piece_length, StreamingFileHasher};
+use crate::merkle::StreamingFileHasher;
 use crate::pack::{
-    assemble_canonical_archive, valid_relative_path, ArchiveSource, HashedFileEntry, PackOptions,
-    PackedArchive, MAX_MODEL_FILES,
+    assemble_canonical_archive, is_excluded_packing_path, valid_relative_path, ArchiveSource,
+    HashedFileEntry, PackOptions, PackedArchive, PackingProfile, MAX_MODEL_FILES,
 };
 use reqwest::{redirect::Policy, Client, Url};
 use serde::Deserialize;
@@ -33,6 +33,9 @@ pub struct IndexHfOptions {
     pub trackers: Vec<String>,
     pub extra_webseeds: Vec<String>,
     pub override_piece_length: Option<u64>,
+    /// Canonical packing profile (defaults to cross-ecosystem Packing Standard v1.1 so Pipe,
+    /// OpenFace, and PirateFace derive identical `infohash_v1` and `infohash_v2` independently).
+    pub packing_profile: PackingProfile,
     pub progress: bool,
     /// Leave out files that can run code when loaded (pickle-family weights, Keras/HDF5, bundled
     /// code), so a repository that ships both `.safetensors` and `.bin` weights still yields a
@@ -56,6 +59,7 @@ impl IndexHfOptions {
                 .collect(),
             extra_webseeds: Vec::new(),
             override_piece_length: None,
+            packing_profile: PackingProfile::StandardV1_1,
             progress: false,
             skip_unsafe_files: true,
         }
@@ -219,7 +223,7 @@ pub async fn index_huggingface_repo(opts: &IndexHfOptions) -> Result<PackedArchi
             )));
         }
         for e in page_entries {
-            if e.entry_type != "file" || e.path.split('/').any(|seg| seg.starts_with('.')) {
+            if e.entry_type != "file" || is_excluded_packing_path(&e.path) {
                 continue;
             }
             if !valid_relative_path(&e.path) {
@@ -291,7 +295,7 @@ pub async fn index_huggingface_repo(opts: &IndexHfOptions) -> Result<PackedArchi
         })?;
     let piece_length = opts
         .override_piece_length
-        .unwrap_or_else(|| canonical_piece_length(total_bytes));
+        .unwrap_or_else(|| opts.packing_profile.piece_length(total_bytes));
     let total_pieces = files
         .iter()
         .try_fold(0u64, |acc, (_, sz, _)| {
@@ -307,7 +311,9 @@ pub async fn index_huggingface_repo(opts: &IndexHfOptions) -> Result<PackedArchi
             crate::pack::MAX_TORRENT_PIECES
         )));
     }
+    let total_files = files.len();
     let non_empty_last = files.iter().rposition(|(_, sz, _)| *sz > 0);
+    let profile = opts.packing_profile;
 
     // 3. Stream up to 4 model files concurrently in fixed RAM chunks through StreamingFileHasher
     //    (zero disk writes) with exponential-backoff retry, preserving exact deterministic BEP-52
@@ -324,7 +330,8 @@ pub async fn index_huggingface_repo(opts: &IndexHfOptions) -> Result<PackedArchi
             let commit_sha = commit_sha.clone();
             let hf_token = effective_token.clone();
             let progress = opts.progress;
-            let pad_final = Some(idx) != non_empty_last;
+            let pad_final =
+                profile.should_pad_file(total_files, idx, expected_size, non_empty_last);
             async move {
                 let _permit = sem
                     .acquire_owned()
@@ -405,6 +412,8 @@ pub async fn index_huggingface_repo(opts: &IndexHfOptions) -> Result<PackedArchi
         webseeds,
         dereference_symlinks: false,
         override_piece_length: Some(piece_length),
+        packing_profile: opts.packing_profile,
+        override_torrent_name: None,
         private: false,
     };
     assemble_canonical_archive(hashed_entries, piece_length, &pack_opts)
@@ -811,13 +820,21 @@ mod tests {
         opts.override_piece_length = Some(32 * 1024);
 
         let archive = index_huggingface_repo(&opts).await.unwrap();
-        assert_eq!(archive.meta.name, "pipe-hf--qwen--tiny@a09a35458c70");
+        assert_eq!(archive.meta.name, "Qwen--Tiny@a09a35458c70");
+        assert_eq!(archive.manifest.canonical_spec, "openface.packing.v1.1");
         assert_eq!(archive.meta.files.len(), 2);
         assert_eq!(
             archive.manifest.webseeds[0],
             format!("{}/Qwen/Tiny/resolve/{commit}/", server.uri())
         );
         assert!(archive.manifest.safety.status.is_safe());
+
+        // Legacy pipe-bt-v1 profile remains explicitly selectable for backward compatibility.
+        let mut legacy_opts = opts.clone();
+        legacy_opts.packing_profile = PackingProfile::PipeBtV1;
+        let legacy_archive = index_huggingface_repo(&legacy_opts).await.unwrap();
+        assert_eq!(legacy_archive.meta.name, "pipe-hf--qwen--tiny@a09a35458c70");
+        assert_eq!(legacy_archive.manifest.canonical_spec, "pipe-bt-v1");
 
         // Compare against local pack of identical files -> must yield identical infohash_v2!
         let tmp = tempfile::tempdir().unwrap();

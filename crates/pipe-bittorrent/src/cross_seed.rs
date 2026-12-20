@@ -50,7 +50,7 @@ pub struct CrossSeedReport {
 }
 
 /// Discover standard local AI model cache directories on Linux, macOS, and Windows,
-/// including Hugging Face, LM Studio, Ollama, MLX, and OpenFace seeder directories.
+/// including Hugging Face, LM Studio, Ollama, MLX, OpenFace, and PirateFace directories.
 pub fn discover_default_model_caches() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut push_if_dir = |p: PathBuf| {
@@ -73,8 +73,23 @@ pub fn discover_default_model_caches() -> Vec<PathBuf> {
             }
         }
     }
+    for env_key in ["PF_CACHE", "PIRATEFACE_SEEDS"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let base = PathBuf::from(trimmed);
+                push_if_dir(base.clone());
+                push_if_dir(base.join("models"));
+                push_if_dir(base.join("torrents"));
+            }
+        }
+    }
+    if let Some(cache_dir) = dirs::cache_dir() {
+        push_if_dir(cache_dir.join("pirateface"));
+        push_if_dir(cache_dir.join("openface"));
+    }
     if let Some(data_dir) = dirs::data_local_dir() {
-        for rel in ["openface", "openface/data", "openface/models"] {
+        for rel in ["openface", "openface/data", "openface/models", "pirateface"] {
             push_if_dir(data_dir.join(rel));
         }
     }
@@ -90,6 +105,8 @@ pub fn discover_default_model_caches() -> Vec<PathBuf> {
             ".openface/data",
             ".openface/models",
             ".cache/openface",
+            ".cache/pirateface",
+            "pirateface-seeds",
         ] {
             push_if_dir(home.join(rel));
         }

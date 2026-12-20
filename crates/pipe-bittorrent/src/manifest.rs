@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CANONICAL_SPEC: &str = "pipe-bt-v1";
+pub const PACKING_STANDARD_V1_1_SPEC: &str = "openface.packing.v1.1";
+pub const OPENFACE_V1_0_SPEC: &str = "openface.packing.v1.0";
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const WITNESS_DOMAIN_PREFIX: &str = "pipe-bt-witness-v1";
 pub const BEP44_SALT_PREFIX: &[u8; 4] = b"pbt1";

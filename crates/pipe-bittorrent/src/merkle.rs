@@ -11,7 +11,7 @@ pub const BLOCK_SIZE: usize = 16 * 1024;
 /// Level-0 all-zero padding hash (32 zero bytes).
 pub const ZERO_HASH: [u8; 32] = [0u8; 32];
 
-/// Deterministic `pipe-bt-v1` piece length formula.
+/// Deterministic legacy `pipe-bt-v1` / OpenFace v1.0 piece length formula.
 pub fn canonical_piece_length(total_bytes: u64) -> u64 {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -26,6 +26,21 @@ pub fn canonical_piece_length(total_bytes: u64) -> u64 {
     } else {
         16 * MIB
     }
+}
+
+/// Deterministic Packing Standard v1.1 (OpenFace v0.4.6 + PirateFace Section 4) piece length
+/// curve: starts at `256 KiB` (`exp = 18`), doubles while `total_bytes > 2000 * 2^exp` up to
+/// `64 MiB` (`exp = 26`), then doubles while `total_bytes > 57000 * 2^exp` up to `256 MiB`
+/// (`exp = 28`).
+pub fn canonical_piece_length_v1_1(total_bytes: u64) -> u64 {
+    let mut exp: u32 = 18;
+    while exp < 26 && total_bytes > 2_000u64.saturating_mul(1u64 << exp) {
+        exp += 1;
+    }
+    while exp < 28 && total_bytes > 57_000u64.saturating_mul(1u64 << exp) {
+        exp += 1;
+    }
+    1u64 << exp
 }
 
 /// Cryptographic outputs computed in a single streaming pass over a file.

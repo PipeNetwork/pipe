@@ -5,10 +5,11 @@ use crate::bencode::{self, Value as BValue};
 use crate::error::{BtError, Result};
 use crate::manifest::{
     parse_hex_20, parse_hex_32, ManifestFile, ModelManifest, SafetyAudit, CANONICAL_SPEC,
-    DEFAULT_PIPE_TRACKERS, MANIFEST_SCHEMA_VERSION,
+    DEFAULT_PIPE_TRACKERS, MANIFEST_SCHEMA_VERSION, OPENFACE_V1_0_SPEC, PACKING_STANDARD_V1_1_SPEC,
 };
 use crate::merkle::{
-    canonical_piece_length, stream_hash_reader, verify_piece_layer, FileHashResult, BLOCK_SIZE,
+    canonical_piece_length, canonical_piece_length_v1_1, stream_hash_reader, verify_piece_layer,
+    FileHashResult, BLOCK_SIZE,
 };
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
@@ -27,13 +28,14 @@ pub const MAX_RELATIVE_PATH_LEN: usize = 512;
 pub const MAX_TORRENT_TRACKERS: usize = 32;
 pub const MAX_TORRENT_WEBSEEDS: usize = 16;
 
-/// Source of a canonical `pipe-bt-v1` or imported BitTorrent v2 archive.
+/// Source of a canonical BitTorrent v2 archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveSource {
     Pipe,
     HuggingFace,
     Local,
     OpenFace,
+    PirateFace,
 }
 
 impl ArchiveSource {
@@ -43,11 +45,89 @@ impl ArchiveSource {
             Self::HuggingFace => "huggingface",
             Self::Local => "local",
             Self::OpenFace => "openface",
+            Self::PirateFace => "pirateface",
         }
     }
 }
 
-/// Build the canonical `pipe-bt-v1` root directory name (`info.name`).
+/// Canonical hybrid BitTorrent v1+v2 packing profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackingProfile {
+    /// Cross-ecosystem Packing Standard v1.1 (OpenFace v0.4.6 + PirateFace):
+    /// - Case-preserving `<org>--<repo>@<commit_12>` (or `<repo>@<commit_12>`) root `info.name`
+    /// - Section 4 piece-length curve (`256 KiB` -> `64 MiB` -> `256 MiB`)
+    /// - Multi-file (`len > 1`): indexed `.pad/<n>-<pad_len>` (`1`-based sorted real-file index)
+    ///   after every non-empty file including the last (with v1 SHA-1 zero-padded)
+    /// - Single-file (`len == 1`): multi-file `info.files` layout with no `.pad` and no final zero-pad
+    #[default]
+    StandardV1_1,
+    /// Legacy Pipe `pipe-bt-v1` profile (`<prefix>--<ns_lower>--<name_lower>@<rev12>`,
+    /// v1.0 piece-length step table capped at 16 MiB, bare `.pad/<len>` omitted on last file).
+    PipeBtV1,
+    /// Legacy OpenFace v1.0 profile (case-preserving `<org>--<repo>@<commit_12>`,
+    /// v1.0 piece-length step table capped at 16 MiB, bare `.pad/<len>` omitted on last file).
+    OpenFaceV1_0,
+}
+
+impl PackingProfile {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1.1" | "v1.1" | "standard-v1.1" | "packing-v1.1" | "openface.packing.v1.1" => {
+                Ok(Self::StandardV1_1)
+            }
+            "pipe-bt-v1" | "pipe-v1" | "legacy" => Ok(Self::PipeBtV1),
+            "1.0" | "v1.0" | "openface-1.0" | "openface-v1.0" | "openface.packing.v1.0" => {
+                Ok(Self::OpenFaceV1_0)
+            }
+            other => Err(BtError::InvalidTorrent(format!(
+                "unknown packing profile '{other}' (expected 'v1.1', 'pipe-bt-v1', or 'openface-1.0')"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StandardV1_1 => "v1.1",
+            Self::PipeBtV1 => "pipe-bt-v1",
+            Self::OpenFaceV1_0 => "openface-1.0",
+        }
+    }
+
+    pub fn canonical_spec(self) -> &'static str {
+        match self {
+            Self::StandardV1_1 => PACKING_STANDARD_V1_1_SPEC,
+            Self::PipeBtV1 => CANONICAL_SPEC,
+            Self::OpenFaceV1_0 => OPENFACE_V1_0_SPEC,
+        }
+    }
+
+    pub fn piece_length(self, total_bytes: u64) -> u64 {
+        match self {
+            Self::StandardV1_1 => canonical_piece_length_v1_1(total_bytes),
+            Self::PipeBtV1 | Self::OpenFaceV1_0 => canonical_piece_length(total_bytes),
+        }
+    }
+
+    /// Whether a real file at sorted index `file_idx` (0-based, counting 0-byte files) should be
+    /// followed by a BEP-47 `.pad` entry and zero-padded in BEP-3 v1 `info.pieces`.
+    pub fn should_pad_file(
+        self,
+        total_files: usize,
+        file_idx: usize,
+        file_size: u64,
+        non_empty_last: Option<usize>,
+    ) -> bool {
+        if file_size == 0 {
+            return false;
+        }
+        match self {
+            Self::StandardV1_1 => total_files > 1,
+            Self::PipeBtV1 | Self::OpenFaceV1_0 => Some(file_idx) != non_empty_last,
+        }
+    }
+}
+
+/// Build the legacy `pipe-bt-v1` root directory name (`info.name`).
 pub fn canonical_torrent_name(
     source: ArchiveSource,
     namespace: &str,
@@ -70,8 +150,121 @@ pub fn canonical_torrent_name(
         ArchiveSource::HuggingFace => "pipe-hf",
         ArchiveSource::Local => "local",
         ArchiveSource::OpenFace => "openface",
+        ArchiveSource::PirateFace => "pirateface",
     };
     Ok(format!("{prefix}--{ns}--{nm}@{rev_short}"))
+}
+
+/// Build the canonical root directory name (`info.name`) for the requested `PackingProfile`.
+///
+/// For `PackingProfile::StandardV1_1` and `PackingProfile::OpenFaceV1_0`, emits the
+/// case-preserving `<org>--<repo>@<commit_12>` (or `<repo>@<commit_12>` when `namespace` is
+/// empty) shared by OpenFace v0.4.6 and PirateFace.
+pub fn canonical_torrent_name_for_profile(
+    profile: PackingProfile,
+    source: ArchiveSource,
+    namespace: &str,
+    name: &str,
+    revision: &str,
+) -> Result<String> {
+    match profile {
+        PackingProfile::PipeBtV1 => canonical_torrent_name(source, namespace, name, revision),
+        PackingProfile::StandardV1_1 | PackingProfile::OpenFaceV1_0 => {
+            let nm = normalize_case_preserving_slug(name)?;
+            let rev_short: String = revision
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                .take(12)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if rev_short.is_empty() {
+                return Err(BtError::InvalidPath("revision must not be empty".into()));
+            }
+            let raw = if namespace.trim().is_empty() {
+                format!("{nm}@{rev_short}")
+            } else {
+                let ns = normalize_case_preserving_slug(namespace)?;
+                format!("{ns}--{nm}@{rev_short}")
+            };
+            if !valid_torrent_name(&raw) {
+                return Err(BtError::InvalidPath(format!(
+                    "canonical torrent name '{raw}' is not a valid folder name"
+                )));
+            }
+            Ok(raw)
+        }
+    }
+}
+
+fn normalize_case_preserving_slug(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 || s == "." || s == ".." || s.contains("..") {
+        return Err(BtError::InvalidPath(format!(
+            "identifier '{raw}' must be 1..=128 safe characters"
+        )));
+    }
+    if s.starts_with('.') || s.ends_with('.') || is_windows_reserved_device_name(s) {
+        return Err(BtError::InvalidPath(format!(
+            "identifier '{raw}' is not a safe folder segment"
+        )));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BtError::InvalidPath(format!(
+            "identifier '{raw}' contains invalid characters"
+        )));
+    }
+    Ok(s.to_owned())
+}
+
+/// Returns true when a single path segment is excluded by Packing Standard v1.1 Section 3
+/// (dotfiles/dotdirs, `__pycache__`, `Thumbs.db`, SSH private keys).
+fn is_excluded_path_component(part: &str) -> bool {
+    if part.is_empty() || part.starts_with('.') {
+        return true;
+    }
+    let lower = part.to_ascii_lowercase();
+    lower == "__pycache__"
+        || lower == "thumbs.db"
+        || lower.starts_with("id_rsa")
+        || lower.starts_with("id_dsa")
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_ed25519")
+}
+
+/// Returns true when a relative POSIX file path should be skipped during packing under
+/// Packing Standard v1.1 Section 3 (dotfiles/dotdirs, `__pycache__`, SSH private keys,
+/// key/cert material, incomplete/lock/temp/sidecar files).
+pub fn is_excluded_packing_path(rel_path: &str) -> bool {
+    let mut last_part = "";
+    for part in rel_path.split('/') {
+        if is_excluded_path_component(part) {
+            return true;
+        }
+        last_part = part;
+    }
+    let file_lower = last_part.to_ascii_lowercase();
+    file_lower == "openface.manifest.v1.json"
+        || [
+            ".pem",
+            ".key",
+            ".ppk",
+            ".p12",
+            ".pfx",
+            ".kdbx",
+            ".incomplete",
+            ".lock",
+            ".part",
+            ".tmp",
+            ".metadata",
+            ".pipe.torrent",
+            ".pipe.manifest.json",
+            ".openface.torrent",
+        ]
+        .iter()
+        .any(|ext| file_lower.ends_with(ext))
 }
 
 fn normalize_slug(raw: &str) -> Result<String> {
@@ -206,6 +399,11 @@ pub struct PackOptions {
     pub webseeds: Vec<String>,
     pub dereference_symlinks: bool,
     pub override_piece_length: Option<u64>,
+    /// Canonical packing profile (defaults to cross-ecosystem Packing Standard v1.1).
+    pub packing_profile: PackingProfile,
+    /// Optional explicit torrent root directory name (`info.name`), overriding the profile-derived
+    /// name when valid (used for conformance vectors and custom mirrors).
+    pub override_torrent_name: Option<String>,
     /// Emit BEP-27 `info.private = 1` so DHT, PEX, LPD, `ut_holepunch`, and `pipe_id` are
     /// disabled for private/team model swarms.
     pub private: bool,
@@ -226,6 +424,8 @@ impl Default for PackOptions {
             webseeds: Vec::new(),
             dereference_symlinks: false,
             override_piece_length: None,
+            packing_profile: PackingProfile::StandardV1_1,
+            override_torrent_name: None,
             private: false,
         }
     }
@@ -370,7 +570,6 @@ impl TorrentMeta {
         };
 
         if aligned {
-            let non_empty_last = self.files.iter().rposition(|f| f.length > 0);
             for (file_idx, file) in self.files.iter().enumerate() {
                 if file.length == 0 {
                     continue;
@@ -380,7 +579,6 @@ impl TorrentMeta {
                     .and_then(|root| self.piece_layers.get(&root));
                 let single_piece = file.length <= piece_len;
                 let num_pieces = file.length.div_ceil(piece_len);
-                let is_last_file = Some(file_idx) == non_empty_last;
 
                 for local_p in 0..num_pieces {
                     if pieces.len() >= MAX_TORRENT_PIECES as usize {
@@ -405,16 +603,15 @@ impl TorrentMeta {
                         layer.and_then(|l| l.get(local_p as usize).copied())
                     };
                     let sha1 = self.v1_pieces.get(global_idx as usize).copied();
-                    let trailing_pad_exists = if self.infohash_v2.is_none() {
-                        // Standalone BEP-47 aligned v1 torrents may include a trailing `.pad` file
-                        // after the last real file, reflected in `self.stream_bytes`.
-                        let piece_end_stream = (global_idx as u64)
-                            .saturating_add(1)
-                            .saturating_mul(piece_len);
-                        piece_end_stream <= self.stream_bytes
-                    } else {
-                        !is_last_file
-                    };
+                    // Check the actual v1 byte stream span (`self.stream_bytes`) so BOTH
+                    // Packing Standard v1.1 (trailing `.pad/<n>-<len>` on multi-file torrents)
+                    // and legacy v1.0 / `pipe-bt-v1` / single-file torrents (no trailing `.pad`)
+                    // compute `v1_zero_padded` accurately for v1 peers.
+                    let piece_end_stream = (global_idx as u64)
+                        .saturating_add(1)
+                        .saturating_mul(piece_len);
+                    let trailing_pad_exists =
+                        self.infohash_v1.is_some() && piece_end_stream <= self.stream_bytes;
                     let v1_zero_padded = trailing_pad_exists && (len as u64) < piece_len;
                     pieces.push(PieceInfo {
                         index: global_idx,
@@ -569,8 +766,23 @@ pub fn assemble_canonical_archive(
         }
     };
 
-    let torrent_name =
-        canonical_torrent_name(options.source, &options.namespace, &options.name, &revision)?;
+    let torrent_name = match &options.override_torrent_name {
+        Some(custom) => {
+            if !valid_torrent_name(custom) {
+                return Err(BtError::InvalidPath(format!(
+                    "invalid override torrent name '{custom}'"
+                )));
+            }
+            custom.clone()
+        }
+        None => canonical_torrent_name_for_profile(
+            options.packing_profile,
+            options.source,
+            &options.namespace,
+            &options.name,
+            &revision,
+        )?,
+    };
 
     // Build BEP-52 `file tree` and `piece layers`, plus BEP-3/BEP-47 `files` and `pieces`.
     let mut file_tree: BTreeMap<Vec<u8>, BValue> = BTreeMap::new();
@@ -578,6 +790,7 @@ pub fn assemble_canonical_archive(
     let mut v1_files_list: Vec<BValue> = Vec::new();
     let mut v1_pieces_concat: Vec<u8> = Vec::new();
 
+    let total_files = entries.len();
     let non_empty_last = entries.iter().rposition(|e| e.hash.size_bytes > 0);
     for (idx, entry) in entries.iter().enumerate() {
         let components: Vec<&str> = entry.path.split('/').collect();
@@ -615,17 +828,29 @@ pub fn assemble_canonical_archive(
             v1_pieces_concat.extend_from_slice(p);
         }
 
-        // BEP-47 virtual `.pad/<pad_len>` file after every non-final non-empty file not ending on a piece boundary
-        if entry.hash.size_bytes > 0 && Some(idx) != non_empty_last {
+        // BEP-47 virtual `.pad` entry:
+        // - Packing Standard v1.1: indexed `.pad/<n>-<pad_len>` (1-based sorted real-file index)
+        //   after every non-empty file including the last when `total_files > 1`; none for 1 file.
+        // - Legacy v1.0 / `pipe-bt-v1`: bare `.pad/<pad_len>` only after non-final non-empty files.
+        if options.packing_profile.should_pad_file(
+            total_files,
+            idx,
+            entry.hash.size_bytes,
+            non_empty_last,
+        ) {
             let rem = entry.hash.size_bytes % piece_length;
             if rem != 0 {
                 let pad_len = piece_length - rem;
+                let pad_name = match options.packing_profile {
+                    PackingProfile::StandardV1_1 => format!("{}-{pad_len}", idx + 1),
+                    PackingProfile::PipeBtV1 | PackingProfile::OpenFaceV1_0 => pad_len.to_string(),
+                };
                 let mut pad_dict = BTreeMap::new();
                 pad_dict.insert(b"attr".to_vec(), BValue::str("p"));
                 pad_dict.insert(b"length".to_vec(), BValue::Int(pad_len as i64));
                 pad_dict.insert(
                     b"path".to_vec(),
-                    BValue::List(vec![BValue::str(".pad"), BValue::str(pad_len.to_string())]),
+                    BValue::List(vec![BValue::str(".pad"), BValue::str(pad_name)]),
                 );
                 v1_files_list.push(BValue::Dict(pad_dict));
             }
@@ -691,7 +916,7 @@ pub fn assemble_canonical_archive(
 
     let manifest = ModelManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
-        canonical_spec: CANONICAL_SPEC.into(),
+        canonical_spec: options.packing_profile.canonical_spec().into(),
         source: options.source.as_str().into(),
         namespace: options.namespace.clone(),
         name: options.name.clone(),
@@ -813,16 +1038,18 @@ fn open_regular_file_checked(path: &Path, dereference_symlinks: bool) -> Result<
 }
 
 /// Deterministically pack a local model directory or single `.gguf` file into a canonical
-/// `pipe-bt-v1` Hybrid BitTorrent v1+v2 `.torrent` and `ModelManifest`.
+/// Hybrid BitTorrent v1+v2 `.torrent` and `ModelManifest` using `options.packing_profile`
+/// (defaults to Packing Standard v1.1).
 pub fn pack_path(path: &Path, options: &PackOptions) -> Result<PackedArchive> {
     let collected = collect_local_files(path, options.dereference_symlinks)?;
     let total_bytes: u64 = collected.iter().map(|(_, _, sz)| *sz).sum();
     let piece_length = options
         .override_piece_length
-        .unwrap_or_else(|| canonical_piece_length(total_bytes));
+        .unwrap_or_else(|| options.packing_profile.piece_length(total_bytes));
 
     let non_empty_last = collected.iter().rposition(|(_, _, sz)| *sz > 0);
     let total_files = collected.len();
+    let profile = options.packing_profile;
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -832,7 +1059,8 @@ pub fn pack_path(path: &Path, options: &PackOptions) -> Result<PackedArchive> {
     let entries = if workers <= 1 {
         let mut out = Vec::with_capacity(total_files);
         for (idx, (rel_path, local_path, expected_size)) in collected.into_iter().enumerate() {
-            let pad_final = Some(idx) != non_empty_last;
+            let pad_final =
+                profile.should_pad_file(total_files, idx, expected_size, non_empty_last);
             let file = open_regular_file_checked(&local_path, options.dereference_symlinks)?;
             let hash = stream_hash_reader(file, piece_length, pad_final)?;
             if hash.size_bytes != expected_size {
@@ -863,7 +1091,8 @@ pub fn pack_path(path: &Path, options: &PackOptions) -> Result<PackedArchive> {
                         break;
                     }
                     let (ref rel_path, ref local_path, expected_size) = collected[idx];
-                    let pad_final = Some(idx) != non_empty_last;
+                    let pad_final =
+                        profile.should_pad_file(total_files, idx, expected_size, non_empty_last);
                     let res = open_regular_file_checked(local_path, deref)
                         .and_then(|file| stream_hash_reader(file, piece_length, pad_final))
                         .and_then(|hash| {
@@ -957,7 +1186,7 @@ fn collect_local_files(
             let s = os
                 .to_str()
                 .ok_or_else(|| BtError::InvalidPath("non-UTF8 path".into()))?;
-            if s.starts_with('.') || s == "Thumbs.db" {
+            if is_excluded_path_component(s) {
                 skip = true;
                 break;
             }
@@ -976,11 +1205,7 @@ fn collect_local_files(
             continue;
         }
         let rel_str = parts.join("/");
-        if rel_str.ends_with(".tmp")
-            || rel_str.ends_with(".part")
-            || rel_str.ends_with(".pipe.torrent")
-            || rel_str.ends_with(".pipe.manifest.json")
-        {
+        if is_excluded_packing_path(&rel_str) {
             continue;
         }
         if !valid_relative_path(&rel_str) {
@@ -1137,7 +1362,7 @@ pub fn parse_torrent_with_options(
     }
 
     // Parse file list (preferring BEP-52 `file tree` when present)
-    let (files, total_bytes, stream_bytes) = if has_v2 {
+    let (files, total_bytes, mut stream_bytes) = if has_v2 {
         let tree = info
             .dict_get(b"file tree")
             .and_then(BValue::as_dict)
@@ -1267,6 +1492,9 @@ pub fn parse_torrent_with_options(
                 "hybrid torrent v1 stream pieces ({v1_pieces_expected}) != v2 pieces ({v2_pieces_expected})"
             )));
         }
+        // Preserve the true v1 stream length (including any trailing `.pad` on the last file in
+        // Packing Standard v1.1 multi-file torrents, and excluding it in v1.0 / single-file).
+        stream_bytes = v1_stream_bytes;
     }
 
     if has_v1 {
@@ -1924,7 +2152,6 @@ pub fn verify_local_archive_with_pq(
         }
     }
 
-    let non_empty_last = meta.files.iter().rposition(|f| f.length > 0);
     let mut v1_offset = 0usize;
     let mut verified_bytes = 0u64;
     let verify_v1_stream = !meta.is_hybrid && !meta.v1_pieces.is_empty();
@@ -1976,7 +2203,7 @@ pub fn verify_local_archive_with_pq(
 
     let dir_is_single_file =
         fs::symlink_metadata(dir).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file());
-    for (idx, tf) in meta.files.iter().enumerate() {
+    for tf in &meta.files {
         if !valid_relative_path(&tf.path) {
             return Err(BtError::InvalidPath(format!(
                 "refusing unsafe torrent file path '{}'",
@@ -2016,7 +2243,11 @@ pub fn verify_local_archive_with_pq(
                 metadata.len()
             )));
         }
-        let pad_final = Some(idx) != non_empty_last;
+        let file_end_aligned = (tf.first_piece as u64)
+            .saturating_add(tf.piece_count as u64)
+            .saturating_mul(meta.piece_length);
+        let pad_final =
+            tf.length > 0 && meta.infohash_v1.is_some() && file_end_aligned <= meta.stream_bytes;
         let mut f = open_regular_file_checked(&local_path, false)?;
         let hashed = if verify_v1_stream {
             use std::io::Read;
@@ -2308,17 +2539,36 @@ mod tests {
 
         assert_eq!(a.meta.infohash_v2, b.meta.infohash_v2);
         assert_eq!(a.meta.infohash_v1, b.meta.infohash_v1);
-        assert_eq!(a.meta.name, "pipe--acme--tiny@1234567890ab");
+        assert_eq!(a.meta.name, "acme--tiny@1234567890ab");
+        assert_eq!(a.manifest.canonical_spec, PACKING_STANDARD_V1_1_SPEC);
         assert!(a.meta.is_hybrid);
         assert_eq!(a.meta.files.len(), 2);
         assert_eq!(a.meta.files[0].path, "config.json");
         assert_eq!(a.meta.files[1].path, "sub/model.safetensors");
         // Verify BEP-47 piece alignment: config.json occupies piece 0, model.safetensors starts at piece 1.
+        // Under Packing Standard v1.1 multi-file, the final partial piece (piece 3) is also zero-padded.
         let table = a.meta.piece_table();
         assert_eq!(table.len(), 4);
         assert_eq!(table[0].slices, vec![(0, 0, 0, 22)]);
         assert!(table[0].v1_zero_padded);
         assert_eq!(table[1].slices, vec![(1, 0, 0, 32 * 1024)]);
+        assert!(table[3].v1_zero_padded);
+
+        // Legacy `pipe-bt-v1` profile remains backward compatible (`pipe--` prefix, no final `.pad`).
+        let legacy = pack_path(
+            dir_a.path(),
+            &PackOptions {
+                packing_profile: PackingProfile::PipeBtV1,
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy.meta.name, "pipe--acme--tiny@1234567890ab");
+        assert_eq!(legacy.manifest.canonical_spec, CANONICAL_SPEC);
+        let legacy_table = legacy.meta.piece_table();
+        assert!(legacy_table[0].v1_zero_padded);
+        assert!(!legacy_table[3].v1_zero_padded);
+        assert!(verify_local_archive(dir_a.path(), &legacy.torrent_bytes, None, &[]).is_ok());
 
         // Magnet round-trip
         let mag = MagnetLink::parse(&a.magnet_uri).unwrap();
@@ -2829,5 +3079,325 @@ mod tests {
             1
         );
         assert_eq!(parsed.webseeds.len(), 2);
+    }
+
+    #[test]
+    fn packing_standard_v1_1_piece_length_curve_and_exclusions_match_spec() {
+        // Exact Section 4 boundary table (OpenFace v0.4.6 + PirateFace PACKING_SPEC.md).
+        assert_eq!(canonical_piece_length_v1_1(0), 256 * 1024);
+        assert_eq!(canonical_piece_length_v1_1(524_288_000), 256 * 1024);
+        assert_eq!(canonical_piece_length_v1_1(524_288_001), 512 * 1024);
+        assert_eq!(canonical_piece_length_v1_1(1_048_576_000), 512 * 1024);
+        assert_eq!(canonical_piece_length_v1_1(1_048_576_001), 1024 * 1024);
+        assert_eq!(
+            canonical_piece_length_v1_1(33_554_432_000),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            canonical_piece_length_v1_1(39_149_038_531),
+            32 * 1024 * 1024
+        );
+        assert_eq!(
+            canonical_piece_length_v1_1(67_108_864_001),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            canonical_piece_length_v1_1(3_825_205_248_000),
+            64 * 1024 * 1024
+        );
+        assert_eq!(
+            canonical_piece_length_v1_1(3_825_205_248_001),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            canonical_piece_length_v1_1(7_650_410_496_001),
+            256 * 1024 * 1024
+        );
+
+        // Section 3 exclusions
+        for excluded in [
+            ".git/HEAD",
+            ".gitattributes",
+            ".pad/1-245759",
+            "sub/__pycache__/x.pyc",
+            "keys/id_rsa",
+            "id_rsa.pub",
+            "id_ed25519",
+            "cert.pem",
+            "tls.key",
+            "model.incomplete",
+            "weights.lock",
+            "shard.part",
+            "Thumbs.db",
+            "cache.tmp",
+            "hf.metadata",
+        ] {
+            assert!(
+                is_excluded_packing_path(excluded),
+                "expected '{excluded}' to be excluded"
+            );
+        }
+        for included in ["config.json", "model.safetensors", "a/b", "MTP/README.md"] {
+            assert!(
+                !is_excluded_packing_path(included),
+                "expected '{included}' to be included"
+            );
+        }
+    }
+
+    #[test]
+    fn official_openface_pirateface_packing_standard_v1_1_golden_and_single_file_vectors() {
+        // 1. Cross-ecosystem Packing Standard v1.1 Golden Conformance Vector
+        //    (openface@v0.4.6/spec/test_vectors.json & pirateface_cli/docs/PACKING_SPEC.md).
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a/b"), vec![b'x'; 16_385]).unwrap();
+        fs::write(dir.path().join("a.txt"), b"hello").unwrap();
+        // Also drop excluded Section 3 junk into the folder to verify it is ignored cleanly.
+        fs::create_dir_all(dir.path().join("__pycache__")).unwrap();
+        fs::write(dir.path().join("__pycache__/foo.pyc"), b"ignored").unwrap();
+        fs::write(dir.path().join(".gitattributes"), b"ignored").unwrap();
+        fs::write(dir.path().join("id_rsa"), b"secret").unwrap();
+        fs::write(dir.path().join("tls.pem"), b"secret").unwrap();
+
+        let packed = pack_path(
+            dir.path(),
+            &PackOptions {
+                source: ArchiveSource::HuggingFace,
+                namespace: "unsloth".into(),
+                name: "Qwen4-35B-A3B-GGUF".into(),
+                tag: "main".into(),
+                revision: Some("3ef64303abd0e81681d257437fc35d1ab0d49519".into()),
+                packing_profile: PackingProfile::StandardV1_1,
+                ..PackOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(packed.meta.name, "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0");
+        assert_eq!(packed.meta.piece_length, 262_144);
+        assert_eq!(packed.meta.raw_info.len(), 477);
+        assert_eq!(
+            packed.manifest.infohash_v1,
+            "74315edc8eadb7c1473b4d10134190175f932a36"
+        );
+        assert_eq!(
+            packed.manifest.infohash_v2,
+            "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815"
+        );
+        assert_eq!(packed.manifest.files.len(), 2);
+        assert_eq!(packed.manifest.files[0].path, "a/b");
+        assert_eq!(
+            packed.manifest.files[0].pieces_root.as_deref(),
+            Some("5d7e3b4a9671335a93efe56675ef83c9c3ff053ee0bf575edda7b7af8f7d39b1")
+        );
+        assert_eq!(packed.manifest.files[1].path, "a.txt");
+        assert_eq!(
+            packed.manifest.files[1].pieces_root.as_deref(),
+            Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        );
+
+        // Verify offline archive verification + trailing-pad v1 seeder serving on the final piece!
+        let report = verify_local_archive(
+            dir.path(),
+            &packed.torrent_bytes,
+            Some(&packed.manifest),
+            &[],
+        )
+        .unwrap();
+        assert!(report.valid);
+        let table = packed.meta.piece_table();
+        assert_eq!(table.len(), 2);
+        assert!(table[0].v1_zero_padded);
+        assert!(
+            table[1].v1_zero_padded,
+            "v1.1 multi-file final piece has trailing .pad/2-262139 and must be v1_zero_padded"
+        );
+        let mut storage =
+            crate::storage::TorrentStorage::open_readonly(dir.path(), packed.meta.clone(), &[])
+                .unwrap();
+        assert_eq!(storage.verify_existing_readonly().unwrap(), 2);
+        assert!(storage.is_complete());
+        let padded_block = storage.read_block(1, 0, 16_384).unwrap();
+        assert_eq!(&padded_block[..5], b"hello");
+        assert!(padded_block[5..].iter().all(|&b| b == 0));
+        let pure_pad_block = storage.read_block(1, 16_384, 16_384).unwrap();
+        assert!(pure_pad_block.iter().all(|&b| b == 0));
+
+        // 2. Packing Standard v1.1 Single-File Vector (no `.pad`, unpadded final v1 SHA-1).
+        let single_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            single_dir.path().join("model-Q4_K_M.gguf"),
+            b"packing-standard-v1.1-single-file-payload\n",
+        )
+        .unwrap();
+        let single = pack_path(
+            single_dir.path(),
+            &PackOptions {
+                source: ArchiveSource::HuggingFace,
+                namespace: "bartowski".into(),
+                name: "single-gguf".into(),
+                tag: "main".into(),
+                revision: Some("123456789abc".into()),
+                packing_profile: PackingProfile::StandardV1_1,
+                ..PackOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(single.meta.name, "bartowski--single-gguf@123456789abc");
+        assert_eq!(single.meta.raw_info.len(), 269);
+        assert_eq!(
+            single.manifest.infohash_v1,
+            "eada3abb3398ca4d5619fa51584db235fc7d80a6"
+        );
+        assert_eq!(
+            single.manifest.infohash_v2,
+            "8793f686cf8aec2134233b1c4eb854e10c9d013d898378e7c130445036ebecf7"
+        );
+        assert!(!single.meta.piece_table()[0].v1_zero_padded);
+        assert!(
+            verify_local_archive(
+                single_dir.path(),
+                &single.torrent_bytes,
+                Some(&single.manifest),
+                &[]
+            )
+            .unwrap()
+            .valid
+        );
+    }
+
+    #[test]
+    fn official_openface_v1_0_legacy_conformance_vectors() {
+        // Verifies all 4 OpenFace v1.0 legacy vectors from openface@v0.4.6/spec/test_vectors.json.
+        let run_v1_0 = |ns: &str, name: &str, rev: &str, files: &[(&str, Vec<u8>)]| {
+            let dir = tempfile::tempdir().unwrap();
+            for (rel, data) in files {
+                let full = dir.path().join(rel);
+                if let Some(p) = full.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(&full, data).unwrap();
+            }
+            let packed = pack_path(
+                dir.path(),
+                &PackOptions {
+                    source: ArchiveSource::OpenFace,
+                    namespace: ns.into(),
+                    name: name.into(),
+                    tag: "main".into(),
+                    revision: Some(rev.into()),
+                    packing_profile: PackingProfile::OpenFaceV1_0,
+                    ..PackOptions::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                verify_local_archive(
+                    dir.path(),
+                    &packed.torrent_bytes,
+                    Some(&packed.manifest),
+                    &[]
+                )
+                .unwrap()
+                .valid
+            );
+            packed
+        };
+
+        // Vector 1: prefix-collision-directories
+        let v1 = run_v1_0(
+            "wikimedia",
+            "wikipedia",
+            "deadbeef1234",
+            &[
+                (
+                    "20231101.be-x-old/train-00000.parquet",
+                    b"belarusian-taraskievica-shard\n".to_vec(),
+                ),
+                (
+                    "20231101.be/train-00000.parquet",
+                    b"belarusian-standard-shard\n".to_vec(),
+                ),
+                ("README.md", b"# Wikipedia Snapshot\n".to_vec()),
+            ],
+        );
+        assert_eq!(
+            v1.manifest.infohash_v1,
+            "4c503926912c07f85a763847dc7eb6b2ad8433eb"
+        );
+        assert_eq!(
+            v1.manifest.infohash_v2,
+            "8eae61c5aa5cc027acef54a31b4ad882aa6b8ff794603b244361f4e435fe6f36"
+        );
+
+        // Vector 2: sibling-dir-vs-file-and-padding
+        let v2 = run_v1_0(
+            "openface",
+            "vector-sibling",
+            "0123456789ab",
+            &[
+                ("a.txt", b"sibling file after directory a/\n".to_vec()),
+                ("a/z.bin", b"nested file inside directory a/\n".to_vec()),
+                (
+                    "sub-old/weight.bin",
+                    b"hyphenated dir after sub/\n".to_vec(),
+                ),
+                ("sub/weight.bin", b"prefix dir before sub-old/\n".to_vec()),
+            ],
+        );
+        assert_eq!(
+            v2.manifest.infohash_v1,
+            "1490d9d07e3628f970f435d5d042b9a700ffebd4"
+        );
+        assert_eq!(
+            v2.manifest.infohash_v2,
+            "970d452cbd09e54fc0978408f807628b16251d5813f173b9b081a5460e365545"
+        );
+
+        // Vector 3: trailing-zero-byte-files
+        let v3 = run_v1_0(
+            "openface",
+            "vector-empty",
+            "abcdef012345",
+            &[
+                ("00-empty-leading.txt", Vec::new()),
+                (
+                    "01-weights.safetensors",
+                    b"openface-non-empty-payload".to_vec(),
+                ),
+                ("99-empty-trailing.txt", Vec::new()),
+            ],
+        );
+        assert_eq!(
+            v3.manifest.infohash_v1,
+            "2a33962afd64f239fe7b60d6af5cbe5f283ae2da"
+        );
+        assert_eq!(
+            v3.manifest.infohash_v2,
+            "8de742ada4fabbbca38b7725d6ccb48a92f52135da82b204c74d036c387c38fc"
+        );
+
+        // Vector 4: multi-piece-bep52-merkle
+        let pattern: Vec<u8> = (0..600_000usize)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let v4 = run_v1_0(
+            "openface",
+            "vector-multipiece",
+            "fedcba987654",
+            &[
+                ("config.json", b"{\"arch\":\"openface-test\"}\n".to_vec()),
+                ("model.safetensors", pattern),
+            ],
+        );
+        assert_eq!(
+            v4.manifest.infohash_v1,
+            "f1c949023379dd7a3836c6ce4f7936fd6b5e7fa5"
+        );
+        assert_eq!(
+            v4.manifest.infohash_v2,
+            "9a585724b2a26af6a1a31697a37e993f73f785c32c34f9ccd7f4d19d620c2715"
+        );
     }
 }
