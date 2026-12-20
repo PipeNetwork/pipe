@@ -88,6 +88,12 @@ fn mint_signed_grant(
         dual_stream,
         issued_at_ms: now_ms,
         expires_at_ms,
+        program_id: None,
+        program_sha256: None,
+        program_max_cu: None,
+        program_max_map_bytes: None,
+        program_config_b64: None,
+        program_owner_scope: None,
         witness_id: "w-test".into(),
         public_key_hex: hex::encode(witness_key.verifying_key().to_bytes()),
         signature_hex: String::new(),
@@ -108,6 +114,12 @@ fn mint_signed_grant(
         dual_stream,
         issued_at_ms: now_ms,
         expires_at_ms,
+        program_id: None,
+        program_sha256: None,
+        program_max_cu: None,
+        program_max_map_bytes: None,
+        program_config_b64: None,
+        program_owner_scope: None,
         witness_id: "w-test".into(),
         public_key_hex: hex::encode(witness_key.verifying_key().to_bytes()),
         signature_hex: sig_hex,
@@ -683,7 +695,9 @@ async fn e2e_pq_tls_mtls_racing_geyser_filter_and_fraud_proof_receipts() {
                 saw_a += 1;
             }
             StreamEvent::SlotSummary { .. } => saw_summary = true,
-            StreamEvent::Failover { .. } => {}
+            StreamEvent::Failover { .. }
+            | StreamEvent::ProgramFrame { .. }
+            | StreamEvent::ProgramLog { .. } => {}
         }
     }
 
@@ -1005,7 +1019,9 @@ async fn e2e_rogue_tampered_frame_and_censored_seq_gap_trigger_instant_hot_failo
                         saw_honest_after_failover = true;
                     }
                 }
-                StreamEvent::SlotSummary { .. } => {}
+                StreamEvent::SlotSummary { .. }
+                | StreamEvent::ProgramFrame { .. }
+                | StreamEvent::ProgramLog { .. } => {}
             }
         }
         handle.close().await;

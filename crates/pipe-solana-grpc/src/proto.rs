@@ -15,6 +15,7 @@ pub const PAYLOAD_KIND_GEYSER_UPDATE: u32 = 3;
 
 pub const FRAME_FLAG_FILTERED_SUBSET: u32 = 0x01;
 pub const FRAME_FLAG_LEADER_SIGNED_SHRED: u32 = 0x02;
+pub const FRAME_FLAG_PROGRAM_EMIT: u32 = 0x04;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeyserFilter {
@@ -39,6 +40,8 @@ pub struct SubscribeRequest {
     pub from_slot: u64,
     pub want_zstd: bool,
     pub stream_slot: u32,
+    pub program_id: String,
+    pub program_sha256: String,
 }
 
 impl SubscribeRequest {
@@ -102,6 +105,9 @@ pub struct DeliveryReceiptMsg {
     pub bytes_received: u64,
     pub ts_ms: i64,
     pub client_sig: Vec<u8>,
+    pub program_cu_used: u64,
+    pub frames_dropped: u64,
+    pub frames_emitted: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,12 +158,38 @@ pub struct StreamErrorMsg {
     pub fatal: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramFrame {
+    pub program_id: String,
+    pub program_sha256: String,
+    pub feed_id: String,
+    pub source_slot: u64,
+    pub source_seq_no: u64,
+    pub cu_used: u64,
+    pub node_ts_ms: i64,
+    pub payload: Vec<u8>,
+    pub node_pubkey: String,
+    pub node_sig: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProgramLogEvent {
+    pub program_id: String,
+    pub source_slot: u64,
+    pub cu_used: u64,
+    pub verdict: u32,
+    pub logs: Vec<String>,
+    pub error: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamServerMessage {
     Frame(SignedFrame),
     Pong(PongMsg),
     SlotSummary(SlotSummary),
     Error(StreamErrorMsg),
+    ProgramFrame(ProgramFrame),
+    ProgramLog(ProgramLogEvent),
 }
 
 pub fn encode_grpc_frame(payload: &[u8]) -> Bytes {
@@ -485,6 +517,8 @@ pub fn encode_stream_client_message(msg: &StreamClientMessage) -> Vec<u8> {
             pb_push_u64(&mut sub, 5, s.from_slot);
             pb_push_bool(&mut sub, 6, s.want_zstd);
             pb_push_u32(&mut sub, 7, s.stream_slot);
+            pb_push_bytes(&mut sub, 8, s.program_id.as_bytes());
+            pb_push_bytes(&mut sub, 9, s.program_sha256.as_bytes());
             pb_push_submsg(&mut out, 1, &sub);
         }
         StreamClientMessage::FilterUpdate(f) => {
@@ -509,6 +543,9 @@ pub fn encode_stream_client_message(msg: &StreamClientMessage) -> Vec<u8> {
             pb_push_u64(&mut rec, 6, r.bytes_received);
             pb_push_i64(&mut rec, 7, r.ts_ms);
             pb_push_bytes(&mut rec, 8, &r.client_sig);
+            pb_push_u64(&mut rec, 9, r.program_cu_used);
+            pb_push_u64(&mut rec, 10, r.frames_dropped);
+            pb_push_u64(&mut rec, 11, r.frames_emitted);
             pb_push_submsg(&mut out, 4, &rec);
         }
     }
@@ -557,6 +594,32 @@ pub fn encode_stream_server_message(msg: &StreamServerMessage) -> Vec<u8> {
             pb_push_bytes(&mut sub, 2, e.message.as_bytes());
             pb_push_bool(&mut sub, 3, e.fatal);
             pb_push_submsg(&mut out, 4, &sub);
+        }
+        StreamServerMessage::ProgramFrame(pf) => {
+            let mut sub = Vec::with_capacity(pf.payload.len() + 256);
+            pb_push_bytes(&mut sub, 1, pf.program_id.as_bytes());
+            pb_push_bytes(&mut sub, 2, pf.program_sha256.as_bytes());
+            pb_push_bytes(&mut sub, 3, pf.feed_id.as_bytes());
+            pb_push_u64(&mut sub, 4, pf.source_slot);
+            pb_push_u64(&mut sub, 5, pf.source_seq_no);
+            pb_push_u64(&mut sub, 6, pf.cu_used);
+            pb_push_i64(&mut sub, 7, pf.node_ts_ms);
+            pb_push_bytes(&mut sub, 8, &pf.payload);
+            pb_push_bytes(&mut sub, 9, pf.node_pubkey.as_bytes());
+            pb_push_bytes(&mut sub, 10, &pf.node_sig);
+            pb_push_submsg(&mut out, 5, &sub);
+        }
+        StreamServerMessage::ProgramLog(pl) => {
+            let mut sub = Vec::with_capacity(128 + pl.error.len());
+            pb_push_bytes(&mut sub, 1, pl.program_id.as_bytes());
+            pb_push_u64(&mut sub, 2, pl.source_slot);
+            pb_push_u64(&mut sub, 3, pl.cu_used);
+            pb_push_u32(&mut sub, 4, pl.verdict);
+            for line in &pl.logs {
+                pb_push_bytes(&mut sub, 5, line.as_bytes());
+            }
+            pb_push_bytes(&mut sub, 6, pl.error.as_bytes());
+            pb_push_submsg(&mut out, 6, &sub);
         }
     }
     out
@@ -679,6 +742,94 @@ pub fn decode_stream_server_message(data: &[u8]) -> Result<StreamServerMessage> 
                     }
                 }
                 parsed = Some(StreamServerMessage::Error(e));
+            }
+            (5, 2) => {
+                let sub = pb_read_len_delim(data, &mut pos)?;
+                let mut sp = 0usize;
+                let mut pf = ProgramFrame::default();
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, &mut sp)?;
+                    let sf = (stag >> 3) as u32;
+                    let swt = (stag & 7) as u8;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            pf.program_id = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    StreamError::Protocol("invalid UTF-8 program_id".into())
+                                })?
+                                .to_owned();
+                        }
+                        (2, 2) => {
+                            pf.program_sha256 =
+                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                    .map_err(|_| {
+                                        StreamError::Protocol("invalid UTF-8 program_sha256".into())
+                                    })?
+                                    .to_owned();
+                        }
+                        (3, 2) => {
+                            pf.feed_id = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    StreamError::Protocol("invalid UTF-8 program feed_id".into())
+                                })?
+                                .to_owned();
+                        }
+                        (4, 0) => pf.source_slot = pb_read_varint(sub, &mut sp)?,
+                        (5, 0) => pf.source_seq_no = pb_read_varint(sub, &mut sp)?,
+                        (6, 0) => pf.cu_used = pb_read_varint(sub, &mut sp)?,
+                        (7, 0) => pf.node_ts_ms = pb_read_varint(sub, &mut sp)? as i64,
+                        (8, 2) => pf.payload = pb_read_len_delim(sub, &mut sp)?.to_vec(),
+                        (9, 2) => {
+                            pf.node_pubkey = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    StreamError::Protocol("invalid UTF-8 node_pubkey".into())
+                                })?
+                                .to_owned();
+                        }
+                        (10, 2) => pf.node_sig = pb_read_len_delim(sub, &mut sp)?.to_vec(),
+                        _ => pb_skip_field(sub, &mut sp, swt)?,
+                    }
+                }
+                parsed = Some(StreamServerMessage::ProgramFrame(pf));
+            }
+            (6, 2) => {
+                let sub = pb_read_len_delim(data, &mut pos)?;
+                let mut sp = 0usize;
+                let mut pl = ProgramLogEvent::default();
+                while sp < sub.len() {
+                    let stag = pb_read_varint(sub, &mut sp)?;
+                    let sf = (stag >> 3) as u32;
+                    let swt = (stag & 7) as u8;
+                    match (sf, swt) {
+                        (1, 2) => {
+                            pl.program_id = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    StreamError::Protocol("invalid UTF-8 log program_id".into())
+                                })?
+                                .to_owned();
+                        }
+                        (2, 0) => pl.source_slot = pb_read_varint(sub, &mut sp)?,
+                        (3, 0) => pl.cu_used = pb_read_varint(sub, &mut sp)?,
+                        (4, 0) => pl.verdict = pb_read_varint(sub, &mut sp)? as u32,
+                        (5, 2) => {
+                            let s = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    StreamError::Protocol("invalid UTF-8 program log".into())
+                                })?
+                                .to_owned();
+                            pl.logs.push(s);
+                        }
+                        (6, 2) => {
+                            pl.error = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    StreamError::Protocol("invalid UTF-8 program log error".into())
+                                })?
+                                .to_owned();
+                        }
+                        _ => pb_skip_field(sub, &mut sp, swt)?,
+                    }
+                }
+                parsed = Some(StreamServerMessage::ProgramLog(pl));
             }
             _ => pb_skip_field(data, &mut pos, wt)?,
         }

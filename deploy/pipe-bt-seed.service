@@ -12,7 +12,8 @@ NoNewPrivileges=true
 LockPersonality=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LimitNOFILE=4096
-MemoryMax=2G
+# Headroom for BT/edge caches plus bounded 256 MiB customer sBPF runtime budget
+MemoryMax=3G
 
 [Install]
 WantedBy=default.target

@@ -30,6 +30,18 @@ pub struct StreamSessionGrant {
     pub dual_stream: bool,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_max_cu: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_max_map_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_config_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_owner_scope: Option<String>,
     pub witness_id: String,
     pub public_key_hex: String,
     pub signature_hex: String,

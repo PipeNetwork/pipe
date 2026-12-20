@@ -14,14 +14,10 @@ pub struct ActivationUnknown {
     pub id: uuid::Uuid,
 }
 
-pub use crate::compute::Commands as ComputeCommands;
 pub use crate::durable::Commands as DurableCommands;
 pub use crate::hosting::Commands as HostingCommands;
 pub use crate::kv::Commands as KvCommands;
 pub use crate::models::Commands as ModelCommands;
-pub async fn compute(c: &ControlClient, cmd: ComputeCommands, j: bool) -> Result<()> {
-    crate::compute::run(c, cmd, j).await
-}
 pub async fn kv(c: &ControlClient, cmd: KvCommands, j: bool) -> Result<()> {
     crate::kv::run(c, cmd, j).await
 }
@@ -54,7 +50,7 @@ pub enum CredentialCommands {
         /// Limit organization scopes to this membership (repeatable).
         #[arg(long = "organization")]
         organizations: Vec<String>,
-        /// Limit product scopes to KIND:UUID; kinds: compute_vm, kv_instance, durable_namespace, hosting_site.
+        /// Limit product scopes to KIND:UUID; kinds: kv_instance, durable_namespace, hosting_site.
         #[arg(long = "resource")]
         resources: Vec<String>,
         #[arg(long, default_value_t = 86400)]
@@ -111,13 +107,7 @@ pub async fn credentials(client: &ControlClient, cmd: CredentialCommands, j: boo
                         .split_once(':')
                         .ok_or_else(|| anyhow!("resource must be KIND:UUID"))?;
                     ensure!(
-                        [
-                            "compute_vm",
-                            "kv_instance",
-                            "durable_namespace",
-                            "hosting_site"
-                        ]
-                        .contains(&kind),
+                        ["kv_instance", "durable_namespace", "hosting_site"].contains(&kind),
                         "unsupported resource kind"
                     );
                     Ok(json!({"kind":kind,"id":id.parse::<uuid::Uuid>()?}))

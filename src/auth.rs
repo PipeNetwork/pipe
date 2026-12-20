@@ -198,6 +198,9 @@ impl ControlClient {
     pub async fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.send(Method::POST, path, Some(body)).await
     }
+    pub async fn put(&self, path: &str, body: Value) -> Result<Value> {
+        self.send(Method::PUT, path, Some(body)).await
+    }
     pub async fn delete(&self, path: &str) -> Result<Value> {
         self.send(Method::DELETE, path, None).await
     }
@@ -519,70 +522,6 @@ impl ControlClient {
     }
     pub(crate) async fn authorize_storage_key_management(&self, no_browser: bool) -> Result<()> {
         self.authorize_storage_scopes(no_browser, true).await
-    }
-
-    pub(crate) async fn authorize_compute_writes(
-        &self,
-        billing: bool,
-        no_browser: bool,
-    ) -> Result<()> {
-        if std::env::var_os("PIPE_CLI_TOKEN").is_some() {
-            return Ok(()); // The server validates the automation grant.
-        }
-        let session = self
-            .session()?
-            .ok_or_else(|| anyhow!("not logged in; run 'pipe auth login'"))?;
-        if !session.access_token.starts_with("pcli_a_") {
-            return Ok(()); // Preserve legacy wallet authentication.
-        }
-        let scope = session.scope.as_deref().unwrap_or_default();
-        let required = if billing {
-            ["compute.write", "billing.write"]
-        } else {
-            ["compute.write", ""]
-        };
-        let required: Vec<&str> = required
-            .into_iter()
-            .filter(|scope| !scope.is_empty())
-            .collect();
-        let missing: Vec<&str> = required
-            .iter()
-            .copied()
-            .filter(|required| {
-                !scope
-                    .split_ascii_whitespace()
-                    .any(|current| current == *required)
-            })
-            .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let expanded =
-            crate::wallet_auth::normalized_scope(&format!("{scope} {}", missing.join(" ")));
-        if crate::output::no_input() {
-            return Err(crate::error::ApiError {
-                status: StatusCode::FORBIDDEN,
-                code: "insufficient_scope".into(),
-                message: format!(
-                    "VM write access needs browser approval; run 'pipe auth login --scope \"{expanded}\"', then retry"
-                ),
-                request_id: None,
-            }
-            .into());
-        }
-        eprintln!(
-            "Approve {} in your browser to continue.",
-            missing.join(" and ")
-        );
-        crate::device::login_for_account(
-            self,
-            "Pipe CLI VM write access",
-            &expanded,
-            no_browser,
-            Some(&session),
-        )
-        .await?;
-        Ok(())
     }
 
     async fn authorize_storage_scopes(&self, no_browser: bool, key_management: bool) -> Result<()> {

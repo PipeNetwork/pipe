@@ -80,3 +80,4 @@ local_*
 !/deploy/sync-curated-hf-models.sh
 !/scripts/check-bt-release-security.sh
 !/scripts/run-cross-repo-e2e.sh
+!/lean/pipe-lean-sbpf/Scripts/test_canaries.sh

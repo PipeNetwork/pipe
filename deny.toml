@@ -73,6 +73,11 @@ expression = "Apache-2.0"
 license-files = []
 
 [[licenses.clarify]]
+crate = "pipe-sbpf"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
 crate = "pipe-transports"
 expression = "Apache-2.0"
 license-files = []

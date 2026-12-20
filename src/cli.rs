@@ -76,7 +76,7 @@ pub enum Commands {
     Login {
         #[arg(
             long,
-            default_value = "account.read org.read billing.read storage.read usage.read compute.read hosting.read kv.read durable.read"
+            default_value = "account.read org.read billing.read storage.read usage.read hosting.read kv.read durable.read"
         )]
         scope: String,
         #[arg(long)]
@@ -92,7 +92,7 @@ pub enum Commands {
     Init {
         #[arg(
             long,
-            default_value = "account.read billing.read billing.write storage.read usage.read compute.read compute.write"
+            default_value = "account.read billing.read billing.write storage.read usage.read solana.read solana.write"
         )]
         scope: String,
         #[arg(long)]
@@ -144,16 +144,6 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::platform::ApiCommands,
     },
-    /// Customer compute workflows.
-    Compute {
-        #[command(subcommand)]
-        command: crate::platform::ComputeCommands,
-    },
-    /// Short, name-oriented VM workflows.
-    Vm {
-        #[command(subcommand)]
-        command: crate::compute::VmCommands,
-    },
     /// Customer KV management.
     Kv {
         #[command(subcommand)]
@@ -167,6 +157,11 @@ pub enum Commands {
     Hosting {
         #[command(subcommand)]
         command: crate::platform::HostingCommands,
+    },
+    /// Deploy and invoke paid customer sBPF edge programs (Lean 4 verified EDSL or ELF upload).
+    Programs {
+        #[command(subcommand)]
+        command: crate::programs::Commands,
     },
     /// Upload and publish models in your Models workspace, or pull public models over P2P.
     Models {
@@ -281,7 +276,7 @@ pub enum AuthCommands {
         device_label: String,
         #[arg(
             long,
-            default_value = "account.read org.read billing.read storage.read usage.read compute.read hosting.read kv.read durable.read"
+            default_value = "account.read org.read billing.read storage.read usage.read hosting.read kv.read durable.read"
         )]
         scope: String,
         #[arg(long)]
@@ -290,7 +285,7 @@ pub enum AuthCommands {
     Login {
         #[arg(
             long,
-            default_value = "account.read org.read billing.read storage.read usage.read compute.read hosting.read kv.read durable.read"
+            default_value = "account.read org.read billing.read storage.read usage.read hosting.read kv.read durable.read"
         )]
         scope: String,
         #[arg(long)]
@@ -592,9 +587,6 @@ pub enum ObjectCommands {
 pub async fn run(mut cli: Cli) -> Result<()> {
     output::configure(cli.output, cli.no_input, cli.show_secret);
     cli.json |= matches!(cli.output, Some(output::Mode::Json | output::Mode::Jsonl));
-    if let Commands::Vm { command } = &cli.command {
-        crate::compute::preflight_vm(command)?;
-    }
     if destructive(&cli.command) && !cli.yes {
         output::require_input()?;
         eprint!("This command deletes a resource or submits a payment. Type yes to continue: ");
@@ -669,11 +661,10 @@ pub async fn run(mut cli: Cli) -> Result<()> {
             crate::doctor::run(&client, export.as_deref(), cli.json).await
         }
         Commands::Api { command } => crate::platform::api(&client, command, cli.json).await,
-        Commands::Compute { command } => crate::platform::compute(&client, command, cli.json).await,
-        Commands::Vm { command } => crate::compute::run_vm(&client, command, cli.json).await,
         Commands::Kv { command } => crate::platform::kv(&client, command, cli.json).await,
         Commands::Durable { command } => crate::platform::durable(&client, command, cli.json).await,
         Commands::Hosting { command } => crate::platform::hosting(&client, command, cli.json).await,
+        Commands::Programs { command } => crate::programs::run(&client, command, cli.json).await,
         Commands::Models { command } => crate::platform::models(&client, command, cli.json).await,
         Commands::Storage { command } => match command {
             StorageCommands::Workspace(command) => {
@@ -2844,17 +2835,14 @@ fn destructive(command: &Commands) -> bool {
     if let Commands::Hosting { command } = command {
         return crate::hosting::needs_confirmation(command);
     }
+    if let Commands::Programs { command } = command {
+        return crate::programs::needs_confirmation(command);
+    }
     if let Commands::Durable { command } = command {
         return crate::durable::needs_confirmation(command);
     }
     if let Commands::Kv { command } = command {
         return crate::kv::needs_confirmation(command);
-    }
-    if let Commands::Compute { command } = command {
-        return crate::compute::needs_confirmation(command);
-    }
-    if let Commands::Vm { command } = command {
-        return crate::compute::vm_needs_confirmation(command);
     }
     if let Commands::Bt { command } = command {
         return crate::bt::needs_confirmation(command);

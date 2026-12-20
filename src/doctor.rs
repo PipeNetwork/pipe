@@ -11,7 +11,6 @@ fn capabilities(v: &Value) -> Value {
     for name in [
         "account",
         "storage",
-        "compute",
         "hosting",
         "kv",
         "durable",
