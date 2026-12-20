@@ -1207,12 +1207,11 @@ pub async fn run_pos_challenge_worker(
             }
         };
         let Some(mut cur_step) = body.challenge else {
-            // Server says none of our complete swarms currently need NAT PoS verification.
-            for ih in due_ihs {
-                verified_until.insert(ih, Instant::now() + Duration::from_secs(600));
-            }
+            // Either already verified on the server, or a freshly handed-off/completed swarm has
+            // not yet been reported by the next heartbeat. Retry after a short pause without
+            // putting the swarm on a 10-minute verified cooldown.
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(60)) => continue,
+                _ = tokio::time::sleep(Duration::from_secs(20)) => continue,
                 _ = shutdown.changed() => break,
             }
         };
