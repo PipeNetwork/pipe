@@ -40,8 +40,8 @@ def worker():
         # Only the socket worker may invoke the compiler. The child receives
         # neither the client connection nor the parent environment.
         subprocess.run(
-            [ROOT / "pipe-lean-sbpf", "compile", "source.lean", "--out",
-             "out.so", "--attestation", "att.json"],
+            [ROOT / "pipe-lean-sbpf", "compile", cwd / "source.lean", "--out",
+             cwd / "out.so", "--attestation", cwd / "att.json"],
             env={"HOME": job, "TMPDIR": job, "PATH": "/usr/bin:/bin",
                  "LEAN_NUM_THREADS": "1", "PIPE_LEAN_BIN": str(ROOT / "bin/lean"),
                  "LEAN_PATH": str(ROOT / "modules")},

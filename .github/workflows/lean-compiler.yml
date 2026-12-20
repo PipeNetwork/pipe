@@ -31,10 +31,15 @@ jobs:
           mkdir -p "$pkg"/{bin,lib,modules}
           install -m755 Scripts/bridge.py .lake/build/bin/pipe-lean-sbpf "$pkg/"
           cp -L "$RUNNER_TEMP/lean-4.20.0-linux/bin/lean" "$pkg/bin/"
+          cp -aL "$RUNNER_TEMP/lean-4.20.0-linux/lib/"*.so* "$pkg/lib/"
           cp -aL "$RUNNER_TEMP/lean-4.20.0-linux/lib/lean" "$pkg/lib/"
           cp -aL .lake/build/lib/lean/. "$pkg/modules/"
-          find "$pkg/lib" "$pkg/modules" -type f ! -name '*.olean' ! -name '*.so' -delete
+          find "$pkg/lib" "$pkg/modules" -type f ! -name '*.olean' ! -name '*.so*' -delete
           cp -r Examples "$pkg/"
+          ldd "$pkg/bin/lean"
+          ldd "$pkg/pipe-lean-sbpf"
+          "$pkg/bin/lean" --version
+          env -i LEAN_PATH="$pkg/modules" PIPE_LEAN_BIN="$pkg/bin/lean" PATH=/usr/bin:/bin HOME=/tmp "$pkg/pipe-lean-sbpf" compile "$pkg/Examples/HttpHello.lean" --out /tmp/test.so --attestation /tmp/test.json
           python3 - "$pkg" <<'PY'
           import hashlib, json, pathlib, subprocess, sys, struct
           pkg = pathlib.Path(sys.argv[1])
