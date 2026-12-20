@@ -1057,6 +1057,23 @@ impl CatalogClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
+    /// Fetch the measured download ETA & acceleration cost estimate
+    /// (`GET /v1/models/swarm/estimate?infohash_v2=...`).
+    pub async fn fetch_download_estimate(&self, infohash_v2: &str) -> Result<serde_json::Value> {
+        let ih2 = infohash_v2.trim().to_ascii_lowercase();
+        let path = format!("/v1/models/swarm/estimate?infohash_v2={ih2}");
+        let (client, parsed) = self.validated_api_client_and_url(&path, "download estimate")?;
+        let resp = client.get(parsed.clone()).send().await?;
+        if !resp.status().is_success() {
+            return Err(BtError::Other(format!(
+                "download estimate request failed ({}): {parsed}",
+                resp.status()
+            )));
+        }
+        let body = read_bounded_response(resp, MAX_API_JSON_BODY_BYTES).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
     /// Emit a best-effort, anonymous, opt-outable Day-1 pull telemetry report
     /// (`POST /v1/models/swarm/telemetry/pull`). Uses a 2-second timeout and never fails the pull.
     pub async fn send_pull_telemetry(&self, report: &PullTelemetryReport) {

@@ -459,6 +459,9 @@ pub struct ProxyArgs {
     /// Disable anonymous Day-1 pull completion telemetry.
     #[arg(long, env = "PIPE_BT_NO_TELEMETRY")]
     pub no_telemetry: bool,
+    /// Print measured community P2P vs accelerated Edge CDN ETA & USDC cost estimate without downloading.
+    #[arg(long)]
+    pub estimate: bool,
     #[arg(long, env = "PIPE_BT_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 }
@@ -553,6 +556,9 @@ pub struct PullArgs {
     /// Disable anonymous Day-1 pull completion telemetry.
     #[arg(long, env = "PIPE_BT_NO_TELEMETRY")]
     pub no_telemetry: bool,
+    /// Print measured community P2P vs accelerated Edge CDN ETA & USDC cost estimate without downloading.
+    #[arg(long)]
+    pub estimate: bool,
     #[arg(long, env = "PIPE_BT_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 }
@@ -959,6 +965,79 @@ pub async fn run_pull(
     });
 
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if args.estimate {
+        let client = CatalogClient::new(&api_url)?;
+        let raw_target = args.target.trim();
+        let ih2 = if raw_target.len() == 64 && raw_target.bytes().all(|b| b.is_ascii_hexdigit()) {
+            raw_target.to_ascii_lowercase()
+        } else {
+            let (base, tag) = match raw_target.split_once('@') {
+                Some((b, t)) if !t.is_empty() => (b, Some(t)),
+                _ => (raw_target, None),
+            };
+            let (ns, name) = base
+                .split_once('/')
+                .filter(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "--estimate target must be a 64-hex infohash_v2 or namespace/name[@tag]"
+                    )
+                })?;
+            let entry = client
+                .resolve_model(ns, name, tag)
+                .await?
+                .ok_or_else(|| anyhow!("model '{raw_target}' not found in Pipe swarm catalog"))?;
+            entry.infohash_v2
+        };
+        let est = client.fetch_download_estimate(&ih2).await?;
+        if json_output {
+            output::print(&est, true)?;
+        } else {
+            let bytes = est["estimate"]["bytes"].as_u64().unwrap_or(0);
+            let comm_secs = est["estimate"]["community_eta_secs"].as_u64().unwrap_or(0);
+            let accel_secs = est["estimate"]["accelerated_eta_secs"]
+                .as_u64()
+                .unwrap_or(0);
+            let comm_bps = est["estimate"]["community_bps"].as_u64().unwrap_or(0);
+            let accel_bps = est["estimate"]["accelerated_bps"].as_u64().unwrap_or(0);
+            let cost_usd = est["estimate"]["estimated_cost_usdc"]
+                .as_str()
+                .unwrap_or("0.00");
+            let accel_on = est["estimate"]["acceleration_enabled"]
+                .as_bool()
+                .unwrap_or(false);
+            let fmt_eta = |secs: u64| -> String {
+                let h = secs / 3600;
+                let m = (secs % 3600) / 60;
+                let s = secs % 60;
+                if h > 0 {
+                    format!("{h}h {m}m")
+                } else if m > 0 {
+                    format!("{m}m {s}s")
+                } else {
+                    format!("{s}s")
+                }
+            };
+            println!("Model download — {}", format_bytes(bytes));
+            println!(
+                "  Community network (free): {} ({}/s)",
+                fmt_eta(comm_secs),
+                format_bytes(comm_bps)
+            );
+            println!(
+                "  Accelerated delivery:     {} ({}/s · ~${} USDC){}",
+                fmt_eta(accel_secs),
+                format_bytes(accel_bps),
+                cost_usd,
+                if accel_on {
+                    ""
+                } else {
+                    " [Phase 2 — free P2P active now]"
+                }
+            );
+        }
+        return Ok(());
+    }
     // Validate ALL CLI flags & globs BEFORE resolving/purchasing a Paid Turbo lease so an
     // invalid flag can never charge USDC or create an invoice before failing locally.
     let include_globs = expand_pull_include_globs(&args.include, &args.quant)?;
