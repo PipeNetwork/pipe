@@ -19,6 +19,34 @@ pub(crate) const MAX_TORRENT_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MANIFEST_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_API_JSON_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// Anonymous, opt-outable Day-1 pull telemetry report (`POST /v1/models/swarm/telemetry/pull`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PullTelemetryReport {
+    pub infohash_v2: String,
+    pub client_kind: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u32>,
+    pub duration_ms: u64,
+    pub bytes_total: u64,
+    pub bytes_from_p2p: u64,
+    pub bytes_from_webseed: u64,
+    pub bytes_from_pipe_edge: u64,
+    pub sustained_bps: u64,
+    pub peers_connected_max: u32,
+}
+
+/// True when the operator opted out via `PIPE_BT_NO_TELEMETRY=1|true|yes`.
+pub fn pull_telemetry_disabled_by_env() -> bool {
+    matches!(
+        std::env::var("PIPE_BT_NO_TELEMETRY")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
 /// Built-in static `catalog.jsonl` failover mirrors used automatically when targeting the
 /// production Pipe Swarm API (`api.pipedev.network`) unless disabled via `--no-default-mirrors`
 /// or `PIPE_BT_DISABLE_DEFAULT_MIRRORS=1`.
@@ -1027,6 +1055,22 @@ impl CatalogClient {
         }
         let body = read_bounded_response(resp, MAX_API_JSON_BODY_BYTES).await?;
         Ok(serde_json::from_slice(&body)?)
+    }
+
+    /// Emit a best-effort, anonymous, opt-outable Day-1 pull telemetry report
+    /// (`POST /v1/models/swarm/telemetry/pull`). Uses a 2-second timeout and never fails the pull.
+    pub async fn send_pull_telemetry(&self, report: &PullTelemetryReport) {
+        let Ok((client, parsed)) =
+            self.validated_api_client_and_url("/v1/models/swarm/telemetry/pull", "pull telemetry")
+        else {
+            return;
+        };
+        let _ = client
+            .post(parsed)
+            .timeout(Duration::from_secs(2))
+            .json(report)
+            .send()
+            .await;
     }
 
     /// Fetch the public seeder leaderboard (`GET /v1/models/swarm/leaderboard`).

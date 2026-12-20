@@ -1773,6 +1773,10 @@ pub struct SwarmStats {
     pub encrypted_peers: usize,
     pub bytes_uploaded: u64,
     pub bytes_downloaded: u64,
+    pub bytes_from_p2p: u64,
+    pub bytes_from_webseed: u64,
+    pub ttfb_ms: Option<u32>,
+    pub peers_connected_max: usize,
     pub webseed_rate_limited: bool,
 }
 
@@ -2130,8 +2134,13 @@ impl PickerState {
     }
 
     fn in_flight_piece_cap(piece_length: usize) -> usize {
-        (MAX_IN_FLIGHT_P2P_BYTES / piece_length.max(1))
-            .clamp(MIN_IN_FLIGHT_P2P_PIECES, MAX_IN_FLIGHT_P2P_PIECES)
+        let by_budget = MAX_IN_FLIGHT_P2P_BYTES / piece_length.max(1);
+        // For huge OpenFace v1.1 piece lengths (> 64 MiB, up to 256 MiB), keep in-flight RAM
+        // strictly bounded to `MAX_IN_FLIGHT_P2P_BYTES` (256 MiB) instead of inflating to 1 GiB.
+        if piece_length > 64 * 1024 * 1024 {
+            return by_budget.clamp(1, MAX_IN_FLIGHT_P2P_PIECES);
+        }
+        by_budget.clamp(MIN_IN_FLIGHT_P2P_PIECES, MAX_IN_FLIGHT_P2P_PIECES)
     }
 
     /// Reclaim zero-progress abandoned `PartialPiece` buffers AND stalled partial pieces that
@@ -2568,8 +2577,13 @@ pub struct Swarm {
     unpaid_hash_computes: Arc<std::sync::Mutex<UnpaidComputeAllowance>>,
     active_uploaders: Arc<std::sync::Mutex<ActiveUploaders>>,
     piece_write_sem: Arc<Semaphore>,
+    created_at: Instant,
+    first_byte_elapsed_ms: Arc<AtomicU64>,
+    peers_connected_max: Arc<AtomicUsize>,
     bytes_uploaded: Arc<AtomicU64>,
     bytes_downloaded: Arc<AtomicU64>,
+    bytes_from_p2p: Arc<AtomicU64>,
+    bytes_from_webseed: Arc<AtomicU64>,
     direct_bt_pieces_verified: Arc<AtomicU64>,
     has_leaf_verified_pieces: Arc<AtomicBool>,
     webseed_rate_limited: Arc<AtomicBool>,
@@ -2861,7 +2875,7 @@ impl Swarm {
             st.commit_written_piece(piece_idx)
         };
         if was_new {
-            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+            self.note_downloaded_bytes(len, false);
             let _ = self.have_tx.send(piece_idx);
         }
         // Release `picker` before locking `storage` to preserve global lock ordering.
@@ -3025,8 +3039,34 @@ impl Swarm {
         }
     }
 
+    fn note_downloaded_bytes(&self, bytes: u64, from_webseed: bool) {
+        if bytes == 0 {
+            return;
+        }
+        self.bytes_downloaded.fetch_add(bytes, Ordering::Relaxed);
+        if from_webseed {
+            self.bytes_from_webseed.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.bytes_from_p2p.fetch_add(bytes, Ordering::Relaxed);
+        }
+        if self.first_byte_elapsed_ms.load(Ordering::Relaxed) == 0 {
+            let elapsed = self
+                .created_at
+                .elapsed()
+                .as_millis()
+                .clamp(1, u128::from(u32::MAX)) as u64;
+            let _ = self.first_byte_elapsed_ms.compare_exchange(
+                0,
+                elapsed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     pub async fn stats(&self) -> SwarmStats {
         let storage = self.storage.lock().await;
+        let first_ms = self.first_byte_elapsed_ms.load(Ordering::Relaxed);
         SwarmStats {
             name: self.meta.name.clone(),
             infohash_v2: self.meta.infohash_v2_hex(),
@@ -3041,6 +3081,10 @@ impl Swarm {
             encrypted_peers: self.encrypted_peers.load(Ordering::Relaxed),
             bytes_uploaded: self.bytes_uploaded.load(Ordering::Relaxed),
             bytes_downloaded: self.bytes_downloaded.load(Ordering::Relaxed),
+            bytes_from_p2p: self.bytes_from_p2p.load(Ordering::Relaxed),
+            bytes_from_webseed: self.bytes_from_webseed.load(Ordering::Relaxed),
+            ttfb_ms: (first_ms > 0).then(|| first_ms.min(u64::from(u32::MAX)) as u32),
+            peers_connected_max: self.peers_connected_max.load(Ordering::Relaxed),
             webseed_rate_limited: self.webseed_rate_limited.load(Ordering::Relaxed),
         }
     }
@@ -3787,7 +3831,7 @@ impl Swarm {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(source_url);
                 if was_new {
-                    self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+                    self.note_downloaded_bytes(len, true);
                     let _ = self.have_tx.send(piece_idx);
                 }
                 // SECURITY/CONCURRENCY: Always release `picker` BEFORE locking `storage` (every
@@ -4697,7 +4741,12 @@ impl Swarm {
             let _ = self.peer_kick_tx.send(PeerKickTarget::Session(id));
         }
         Some(SessionGuards {
-            _conn: ConnectedPeerGuard::enter(self.connected_peers.clone()),
+            _conn: {
+                let g = ConnectedPeerGuard::enter(self.connected_peers.clone());
+                let cur = self.connected_peers.load(Ordering::Relaxed);
+                self.peers_connected_max.fetch_max(cur, Ordering::Relaxed);
+                g
+            },
             slot,
             on_probation,
             inbound_pool: None,
@@ -6255,8 +6304,7 @@ impl Swarm {
                         res
                     };
                     if verified_bytes_in_batch > 0 {
-                        self.bytes_downloaded
-                            .fetch_add(verified_bytes_in_batch, Ordering::Relaxed);
+                        self.note_downloaded_bytes(verified_bytes_in_batch, false);
                         slot.note_downloaded(verified_bytes_in_batch);
                     }
                     if verified_block_in_batch {
@@ -6389,9 +6437,7 @@ impl Swarm {
                                 Ok((was_new, done)) => {
                                     let verified_now = Instant::now();
                                     if uncredited_total > 0 {
-                                        swarm_bg
-                                            .bytes_downloaded
-                                            .fetch_add(uncredited_total, Ordering::Relaxed);
+                                        swarm_bg.note_downloaded_bytes(uncredited_total, false);
                                         let mut slots = swarm_bg
                                             .peer_slots
                                             .lock()
@@ -7218,8 +7264,7 @@ impl Swarm {
                                     if !verified_peers.is_empty() || credited_total > 0 {
                                         let verified_now = Instant::now();
                                         if credited_total > 0 {
-                                            self.bytes_downloaded
-                                                .fetch_add(credited_total, Ordering::Relaxed);
+                                            self.note_downloaded_bytes(credited_total, false);
                                             let mut slots = self
                                                 .peer_slots
                                                 .lock()
@@ -7868,8 +7913,13 @@ impl SwarmNode {
             ))),
             active_uploaders: Arc::default(),
             piece_write_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PIECE_WRITES)),
+            created_at: Instant::now(),
+            first_byte_elapsed_ms: Arc::new(AtomicU64::new(0)),
+            peers_connected_max: Arc::new(AtomicUsize::new(0)),
             bytes_uploaded: Arc::new(AtomicU64::new(0)),
             bytes_downloaded: Arc::new(AtomicU64::new(0)),
+            bytes_from_p2p: Arc::new(AtomicU64::new(0)),
+            bytes_from_webseed: Arc::new(AtomicU64::new(0)),
             direct_bt_pieces_verified: Arc::new(AtomicU64::new(0)),
             has_leaf_verified_pieces: Arc::new(AtomicBool::new(false)),
             webseed_rate_limited: Arc::new(AtomicBool::new(false)),

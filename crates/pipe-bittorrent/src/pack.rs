@@ -20,18 +20,20 @@ use walkdir::WalkDir;
 
 pub const MAX_MODEL_FILES: usize = 2048;
 pub const MAX_TORRENT_FILES: usize = 4096;
-pub const MAX_PIECE_LENGTH: u64 = 64 * 1024 * 1024;
+/// Maximum BEP-52 piece length (256 MiB, matching OpenFace v1.1 multi-hundred-GB archives).
+pub const MAX_PIECE_LENGTH: u64 = 256 * 1024 * 1024;
 pub const MAX_TORRENT_PIECES: u32 = 262_144;
 pub const MAX_RELATIVE_PATH_LEN: usize = 512;
 pub const MAX_TORRENT_TRACKERS: usize = 32;
 pub const MAX_TORRENT_WEBSEEDS: usize = 16;
 
-/// Source of a canonical `pipe-bt-v1` archive.
+/// Source of a canonical `pipe-bt-v1` or imported BitTorrent v2 archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveSource {
     Pipe,
     HuggingFace,
     Local,
+    OpenFace,
 }
 
 impl ArchiveSource {
@@ -40,6 +42,7 @@ impl ArchiveSource {
             Self::Pipe => "pipe",
             Self::HuggingFace => "huggingface",
             Self::Local => "local",
+            Self::OpenFace => "openface",
         }
     }
 }
@@ -66,6 +69,7 @@ pub fn canonical_torrent_name(
         ArchiveSource::Pipe => "pipe",
         ArchiveSource::HuggingFace => "pipe-hf",
         ArchiveSource::Local => "local",
+        ArchiveSource::OpenFace => "openface",
     };
     Ok(format!("{prefix}--{ns}--{nm}@{rev_short}"))
 }
@@ -1432,6 +1436,113 @@ fn walk_file_tree(
     Ok(())
 }
 
+/// Rewrite a `.torrent` file's top-level `announce`, `announce-list`, and `url-list` fields to
+/// merge `extra_trackers` and `extra_webseeds` while emitting the raw bencoded `info` dictionary
+/// **bit-for-bit verbatim**. This guarantees identical `infohash_v1` and `infohash_v2` so Pipe
+/// nodes join the exact same DHT/BitTorrent swarm as upstream OpenFace or external `.torrent`s.
+pub fn augment_torrent_preserving_info(
+    raw_torrent: &[u8],
+    extra_trackers: &[String],
+    extra_webseeds: &[String],
+) -> Result<Vec<u8>> {
+    let (root, info_span) = bencode::decode_with_info_span(raw_torrent)?;
+    let span = info_span
+        .ok_or_else(|| BtError::InvalidTorrent("torrent missing top-level 'info' dict".into()))?;
+    let BValue::Dict(mut map) = root else {
+        return Err(BtError::InvalidTorrent(
+            "torrent root must be a bencoded dictionary".into(),
+        ));
+    };
+
+    let mut trackers: Vec<String> = Vec::new();
+    let mut push_tracker = |tr: &str| {
+        let t = tr.trim();
+        if !t.is_empty()
+            && trackers.len() < MAX_TORRENT_TRACKERS
+            && !trackers.iter().any(|x| x == t)
+        {
+            trackers.push(t.to_owned());
+        }
+    };
+    if let Some(a) = map.get(b"announce".as_slice()).and_then(BValue::as_str) {
+        push_tracker(a);
+    }
+    if let Some(BValue::List(tiers)) = map.get(b"announce-list".as_slice()) {
+        for tier in tiers {
+            if let BValue::List(urls) = tier {
+                for u in urls {
+                    if let Some(s) = u.as_str() {
+                        push_tracker(s);
+                    }
+                }
+            }
+        }
+    }
+    for tr in extra_trackers {
+        push_tracker(tr);
+    }
+    if let Some(first) = trackers.first() {
+        map.insert(b"announce".to_vec(), BValue::str(first));
+        map.insert(
+            b"announce-list".to_vec(),
+            BValue::List(
+                trackers
+                    .iter()
+                    .map(|t| BValue::List(vec![BValue::str(t)]))
+                    .collect(),
+            ),
+        );
+    }
+
+    let mut webseeds: Vec<String> = Vec::new();
+    let mut push_webseed = |ws: &str| {
+        let w = ws.trim();
+        if !w.is_empty()
+            && webseeds.len() < MAX_TORRENT_WEBSEEDS
+            && !webseeds.iter().any(|x| x == w)
+        {
+            webseeds.push(w.to_owned());
+        }
+    };
+    match map.get(b"url-list".as_slice()) {
+        Some(BValue::Bytes(raw)) => {
+            if let Ok(s) = std::str::from_utf8(raw) {
+                push_webseed(s);
+            }
+        }
+        Some(BValue::List(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    push_webseed(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    for ws in extra_webseeds {
+        push_webseed(ws);
+    }
+    if !webseeds.is_empty() {
+        map.insert(
+            b"url-list".to_vec(),
+            BValue::List(webseeds.iter().map(BValue::str).collect()),
+        );
+    }
+
+    let mut out = Vec::with_capacity(raw_torrent.len() + 512);
+    out.push(b'd');
+    for (k, v) in &map {
+        out.extend_from_slice(&bencode::encode(&BValue::Bytes(k.clone())));
+        if k.as_slice() == b"info" {
+            out.extend_from_slice(&raw_torrent[span.clone()]);
+        } else {
+            out.extend_from_slice(&bencode::encode(v));
+        }
+    }
+    out.push(b'e');
+    Ok(out)
+}
+
 fn parse_v1_files(
     info: &BValue,
     name: &str,
@@ -2663,5 +2774,60 @@ mod tests {
         assert!(priv_packed.meta.trackers.is_empty());
         assert_ne!(priv_packed.meta.infohash_v2, pub_packed.meta.infohash_v2);
         assert_ne!(priv_packed.meta.infohash_v1, pub_packed.meta.infohash_v1);
+    }
+
+    #[test]
+    fn augment_torrent_preserving_info_keeps_exact_infohashes_and_256mib_pieces_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("weights.safetensors"),
+            vec![0x5Au8; 64 * 1024],
+        )
+        .unwrap();
+        let packed = pack_path(
+            dir.path(),
+            &PackOptions {
+                namespace: "openface-org".into(),
+                name: "demo-model".into(),
+                override_piece_length: Some(256 * 1024 * 1024),
+                trackers: vec!["udp://tracker.openface.co:6969/announce".into()],
+                webseeds: vec!["https://openface.co/ws/model/demo/".into()],
+                ..PackOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(packed.meta.piece_length, 256 * 1024 * 1024);
+
+        let augmented = augment_torrent_preserving_info(
+            &packed.torrent_bytes,
+            &[
+                "udp://api.pipedev.network:6969/announce".into(),
+                "https://api.pipedev.network/control-api/v1/models/swarm/announce".into(),
+                "udp://tracker.openface.co:6969/announce".into(),
+            ],
+            &["https://huggingface.co/openface-org/demo-model/resolve/main/".into()],
+        )
+        .unwrap();
+        let parsed = parse_torrent(&augmented).unwrap();
+        assert_eq!(parsed.infohash_v2, packed.meta.infohash_v2);
+        assert_eq!(parsed.infohash_v1, packed.meta.infohash_v1);
+        assert_eq!(parsed.piece_length, 256 * 1024 * 1024);
+        assert!(parsed
+            .trackers
+            .iter()
+            .any(|t| t == "udp://tracker.openface.co:6969/announce"));
+        assert!(parsed
+            .trackers
+            .iter()
+            .any(|t| t == "udp://api.pipedev.network:6969/announce"));
+        assert_eq!(
+            parsed
+                .trackers
+                .iter()
+                .filter(|t| *t == "udp://tracker.openface.co:6969/announce")
+                .count(),
+            1
+        );
+        assert_eq!(parsed.webseeds.len(), 2);
     }
 }

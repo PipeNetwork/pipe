@@ -4116,6 +4116,8 @@ pub struct PullOptions {
     /// Download pickle-family weights or bundled code (which can run code when loaded).
     /// Off by default: such a pull is refused before any byte is fetched.
     pub allow_unsafe_formats: bool,
+    /// Disable anonymous Day-1 pull completion telemetry (`--no-telemetry` / `PIPE_BT_NO_TELEMETRY=1`).
+    pub disable_telemetry: bool,
 }
 
 impl PullOptions {
@@ -4147,6 +4149,7 @@ impl PullOptions {
             progress: false,
             progress_cb: None,
             allow_unsafe_formats: false,
+            disable_telemetry: crate::catalog::pull_telemetry_disabled_by_env(),
         }
     }
 }
@@ -4184,6 +4187,24 @@ pub struct PullReport {
     /// True when the completed archive was handed off to a running `pipe bt seed` daemon over IPC.
     #[serde(default)]
     pub handed_off_to_daemon: bool,
+    /// Total pull elapsed wall-clock milliseconds.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// Time to first verified byte in milliseconds (if network transfer occurred).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u32>,
+    /// Verified bytes downloaded from BitTorrent / WebRTC P2P peers.
+    #[serde(default)]
+    pub bytes_from_p2p: u64,
+    /// Verified bytes downloaded from HTTP WebSeed fallback.
+    #[serde(default)]
+    pub bytes_from_webseed: u64,
+    /// Average sustained throughput (bytes/sec) across the download.
+    #[serde(default)]
+    pub sustained_bps: u64,
+    /// Peak concurrent connected P2P peers observed during the pull.
+    #[serde(default)]
+    pub peers_connected_max: usize,
 }
 
 /// Attempt zero-copy hydration of all wanted files from the local `pipe bt seed` daemon's
@@ -4460,6 +4481,7 @@ async fn pull_archive_inner(
     node: &Arc<SwarmNode>,
     dht: &Arc<DhtNode>,
 ) -> Result<PullReport> {
+    let pull_started = std::time::Instant::now();
     let (meta, witness_verified, resolved_via, mut seed_peers) =
         resolve_pull_target(opts, node, dht).await?;
     if opts.handoff_to_daemon && meta.is_private {
@@ -4525,6 +4547,13 @@ async fn pull_archive_inner(
                     resolved_via: format!("{resolved_via}+local_daemon"),
                     reused_local_daemon: true,
                     handed_off_to_daemon: false,
+                    duration_ms: pull_started.elapsed().as_millis().min(u128::from(u64::MAX))
+                        as u64,
+                    ttfb_ms: None,
+                    bytes_from_p2p: 0,
+                    bytes_from_webseed: 0,
+                    sustained_bps: 0,
+                    peers_connected_max: 0,
                 });
             }
         }
@@ -4796,9 +4825,47 @@ async fn pull_archive_inner(
 
     drop(discovery_task);
 
+    let duration_ms = pull_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let transferred_bytes = stats
+        .bytes_from_p2p
+        .saturating_add(stats.bytes_from_webseed);
+    let sustained_bps = if duration_ms > 0 && transferred_bytes > 0 {
+        ((u128::from(transferred_bytes) * 1000) / u128::from(duration_ms)).min(u128::from(u64::MAX))
+            as u64
+    } else {
+        0
+    };
+
     let infohash_v2 = meta.infohash_v2_hex();
     let infohash_v1 = meta.infohash_v1_hex();
     let files_total = meta.files.len();
+
+    if !opts.disable_telemetry
+        && !opts.dht_only
+        && !meta.is_private
+        && !crate::catalog::pull_telemetry_disabled_by_env()
+        && transferred_bytes > 0
+    {
+        if let Some(ref ih2) = infohash_v2 {
+            if let Ok(client) = CatalogClient::new(&opts.api_url) {
+                let payload = crate::catalog::PullTelemetryReport {
+                    infohash_v2: ih2.clone(),
+                    client_kind: "cli_pull".into(),
+                    outcome: "completed".into(),
+                    ttfb_ms: stats.ttfb_ms,
+                    duration_ms,
+                    bytes_total: transferred_bytes,
+                    bytes_from_p2p: stats.bytes_from_p2p,
+                    bytes_from_webseed: stats.bytes_from_webseed,
+                    bytes_from_pipe_edge: 0,
+                    sustained_bps,
+                    peers_connected_max: stats.peers_connected_max.min(u32::MAX as usize) as u32,
+                };
+                client.send_pull_telemetry(&payload).await;
+            }
+        }
+    }
+
     Ok(PullReport {
         torrent_name: meta.name,
         infohash_v2,
@@ -4812,6 +4879,12 @@ async fn pull_archive_inner(
         resolved_via,
         reused_local_daemon: false,
         handed_off_to_daemon,
+        duration_ms,
+        ttfb_ms: stats.ttfb_ms,
+        bytes_from_p2p: stats.bytes_from_p2p,
+        bytes_from_webseed: stats.bytes_from_webseed,
+        sustained_bps,
+        peers_connected_max: stats.peers_connected_max,
     })
 }
 

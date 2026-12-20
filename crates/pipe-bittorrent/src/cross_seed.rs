@@ -49,13 +49,33 @@ pub struct CrossSeedReport {
     pub dry_run: bool,
 }
 
-/// Discover standard local AI model cache directories on Linux, macOS, and Windows.
+/// Discover standard local AI model cache directories on Linux, macOS, and Windows,
+/// including Hugging Face, LM Studio, Ollama, MLX, and OpenFace seeder directories.
 pub fn discover_default_model_caches() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Ok(hf_home) = std::env::var("HF_HOME") {
-        let p = PathBuf::from(hf_home).join("hub");
-        if p.is_dir() {
+    let mut push_if_dir = |p: PathBuf| {
+        if p.is_dir() && !roots.contains(&p) {
             roots.push(p);
+        }
+    };
+    if let Ok(hf_home) = std::env::var("HF_HOME") {
+        push_if_dir(PathBuf::from(hf_home).join("hub"));
+    }
+    for env_key in ["OPENFACE_DATA_DIR", "OPENFACE_HOME", "OPENFACE_STORAGE_DIR"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let base = PathBuf::from(trimmed);
+                push_if_dir(base.clone());
+                push_if_dir(base.join("data"));
+                push_if_dir(base.join("models"));
+                push_if_dir(base.join("downloads"));
+            }
+        }
+    }
+    if let Some(data_dir) = dirs::data_local_dir() {
+        for rel in ["openface", "openface/data", "openface/models"] {
+            push_if_dir(data_dir.join(rel));
         }
     }
     if let Some(home) = dirs::home_dir() {
@@ -66,11 +86,12 @@ pub fn discover_default_model_caches() -> Vec<PathBuf> {
             ".ollama/models/blobs",
             ".cache/mlx",
             ".cache/mlx-lm",
+            ".openface",
+            ".openface/data",
+            ".openface/models",
+            ".cache/openface",
         ] {
-            let p = home.join(rel);
-            if p.is_dir() && !roots.contains(&p) {
-                roots.push(p);
-            }
+            push_if_dir(home.join(rel));
         }
     }
     roots

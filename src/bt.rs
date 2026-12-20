@@ -456,6 +456,9 @@ pub struct ProxyArgs {
     /// Off by default: such files are rejected with HTTP 403 unless explicitly opted in.
     #[arg(long)]
     pub allow_unsafe_formats: bool,
+    /// Disable anonymous Day-1 pull completion telemetry.
+    #[arg(long, env = "PIPE_BT_NO_TELEMETRY")]
+    pub no_telemetry: bool,
     #[arg(long, env = "PIPE_BT_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 }
@@ -547,6 +550,9 @@ pub struct PullArgs {
     /// which can run code when loaded. Without it such a pull is refused before downloading.
     #[arg(long)]
     pub allow_unsafe_formats: bool,
+    /// Disable anonymous Day-1 pull completion telemetry.
+    #[arg(long, env = "PIPE_BT_NO_TELEMETRY")]
+    pub no_telemetry: bool,
     #[arg(long, env = "PIPE_BT_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
 }
@@ -1105,6 +1111,7 @@ pub async fn run_pull(
     opts.peer_encryption = peer_encryption;
     opts.allowed_peer_pubkeys = args.allow_peers;
     opts.allow_unsafe_formats = args.allow_unsafe_formats;
+    opts.disable_telemetry = args.no_telemetry;
     opts.progress = !json_output;
 
     let hinted_429 = Arc::new(AtomicBool::new(false));
@@ -2654,6 +2661,7 @@ async fn run_proxy_cli(args: ProxyArgs, api_url: String, json_output: bool) -> R
         webseed_lease,
         explicit_webseed_lease: explicit_lease.is_some(),
         allow_unsafe_formats: args.allow_unsafe_formats,
+        disable_telemetry: args.no_telemetry,
         verbose: !json_output,
     })
     .await?;

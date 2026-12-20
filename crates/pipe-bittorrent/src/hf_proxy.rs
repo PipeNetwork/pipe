@@ -99,6 +99,7 @@ pub struct HfProxyOptions {
     /// Serve pickle-family weights or bundled code files (which can execute arbitrary code when
     /// loaded). Off by default: such files are rejected with HTTP 403 before any bytes are fetched.
     pub allow_unsafe_formats: bool,
+    pub disable_telemetry: bool,
     pub verbose: bool,
 }
 
@@ -1827,10 +1828,12 @@ async fn ensure_verified_file(
     // Dynamically expand wanted pieces for this shard; for an already-initialized swarm with no
     // connected peers (e.g. peers dropped while idle between shards), nudge rediscovery (subject
     // to its internal 15s cooldown) and await ONLY this shard!
+    let before_stats = entry.swarm.stats().await;
+    let fetch_started = std::time::Instant::now();
     let needs_more = entry.swarm.want_file(rel_path).await?;
     if !created_new
         && (needs_more || !entry.swarm.file_pieces_complete(rel_path).await)
-        && entry.swarm.stats().await.connected_peers == 0
+        && before_stats.connected_peers == 0
     {
         entry.rediscover_notify.notify_one();
     }
@@ -1838,6 +1841,54 @@ async fn ensure_verified_file(
         tokio::time::timeout(PROXY_PULL_TIMEOUT, entry.swarm.wait_file_complete(rel_path))
             .await
             .map_err(|_| BtError::Other("proxy download timed out".into()));
+    let after_stats = entry.swarm.stats().await;
+    let duration_ms = fetch_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let p2p_delta = after_stats
+        .bytes_from_p2p
+        .saturating_sub(before_stats.bytes_from_p2p);
+    let ws_delta = after_stats
+        .bytes_from_webseed
+        .saturating_sub(before_stats.bytes_from_webseed);
+    let transferred = p2p_delta.saturating_add(ws_delta);
+    let outcome_str = if matches!(&wait_res, Ok(Ok(()))) {
+        "completed"
+    } else {
+        "failed"
+    };
+    if !state.opts.disable_telemetry
+        && !state.opts.dht_only
+        && !crate::catalog::pull_telemetry_disabled_by_env()
+        && (transferred > 0 || outcome_str == "failed")
+    {
+        let sustained_bps = if duration_ms > 0 && transferred > 0 {
+            ((u128::from(transferred) * 1000) / u128::from(duration_ms)).min(u128::from(u64::MAX))
+                as u64
+        } else {
+            0
+        };
+        let payload = crate::catalog::PullTelemetryReport {
+            infohash_v2: ih2.clone(),
+            client_kind: "hf_proxy".into(),
+            outcome: outcome_str.into(),
+            ttfb_ms: after_stats.ttfb_ms,
+            duration_ms,
+            bytes_total: transferred,
+            bytes_from_p2p: p2p_delta,
+            bytes_from_webseed: ws_delta,
+            bytes_from_pipe_edge: 0,
+            sustained_bps,
+            peers_connected_max: after_stats.peers_connected_max.min(u32::MAX as usize) as u32,
+        };
+        let api_url = state.opts.api_url.clone();
+        tokio::spawn(async move {
+            if let Ok(client) = CatalogClient::new(&api_url) {
+                client.send_pull_telemetry(&payload).await;
+            }
+        });
+    }
     if let Some(outcome) = entry.swarm.webseed_lease_outcome() {
         if (outcome.expired || outcome.exhausted)
             && state
@@ -2212,6 +2263,7 @@ mod tests {
             webseed_lease: None,
             explicit_webseed_lease: false,
             allow_unsafe_formats: false,
+            disable_telemetry: true,
             verbose: false,
         })
         .await
@@ -2335,6 +2387,7 @@ mod tests {
             webseed_lease: None,
             explicit_webseed_lease: false,
             allow_unsafe_formats: false,
+            disable_telemetry: true,
             verbose: false,
         })
         .await
@@ -2459,6 +2512,7 @@ mod tests {
             webseed_lease: None,
             explicit_webseed_lease: false,
             allow_unsafe_formats: false,
+            disable_telemetry: true,
             verbose: false,
         })
         .await
@@ -2710,6 +2764,7 @@ mod tests {
             webseed_lease: None,
             explicit_webseed_lease: false,
             allow_unsafe_formats: false,
+            disable_telemetry: true,
             verbose: false,
         })
         .await
@@ -2914,6 +2969,7 @@ mod tests {
             webseed_lease: None,
             explicit_webseed_lease: false,
             allow_unsafe_formats: false,
+            disable_telemetry: true,
             verbose: false,
         })
         .await
@@ -2970,6 +3026,7 @@ mod tests {
             webseed_lease: None,
             explicit_webseed_lease: false,
             allow_unsafe_formats: true,
+            disable_telemetry: true,
             verbose: false,
         })
         .await
