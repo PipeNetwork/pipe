@@ -21,10 +21,8 @@ pub const BEP44_MAX_VALUE_BYTES: usize = 1000;
 pub const MAX_MANIFEST_WITNESSES: usize = 16;
 
 /// Default Pipe public tracker endpoints embedded in generated torrents.
-pub const DEFAULT_PIPE_TRACKERS: &[&str] = &[
-    "udp://tracker.pipedev.network:6969/announce",
-    "https://tracker.pipedev.network/announce",
-];
+pub const DEFAULT_PIPE_TRACKERS: &[&str] =
+    &["https://api.pipe.network/control-api/v1/models/swarm/announce"];
 
 /// Optional compiled-in Pipe Network witness Ed25519 public keys (hex).
 /// Empty by default (zero-ceremony mode): Pipe CLI and Pipe Edge nodes automatically sync

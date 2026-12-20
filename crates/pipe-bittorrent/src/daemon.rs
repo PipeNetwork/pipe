@@ -176,6 +176,8 @@ pub struct SeederDaemon {
     nat_task: Option<tokio::task::JoinHandle<()>>,
     webrtc_shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     webrtc_task: Option<tokio::task::JoinHandle<()>>,
+    pos_challenge_task: Option<tokio::task::JoinHandle<()>>,
+    webrtc_rebalance_pulls: HashMap<String, tokio::task::JoinHandle<()>>,
     edge_port: u16,
     edge_status_fn: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     edge_nat_mapping: Arc<tokio::sync::Mutex<Option<NatMappingResult>>>,
@@ -402,6 +404,8 @@ impl SeederDaemon {
                     nat_task,
                     webrtc_shutdown_tx: None,
                     webrtc_task: None,
+                    pos_challenge_task: None,
+                    webrtc_rebalance_pulls: HashMap::new(),
                     edge_port: 0,
                     edge_status_fn: None,
                     edge_nat_mapping: Arc::new(tokio::sync::Mutex::new(None)),
@@ -441,22 +445,28 @@ impl SeederDaemon {
                     return Err(err);
                 }
 
-                // Start browser-to-node WebRTC DataChannel signaling worker when connected to Lattice.
-                if daemon.cfg.enable_webrtc && !daemon.cfg.standalone {
+                // Start browser-to-node WebRTC DataChannel signaling worker & outbound NAT
+                // Proof-of-Storage challenge worker when connected to Lattice.
+                if !daemon.cfg.standalone {
                     if let Some(n) = daemon.node.clone() {
                         let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
                         let api_url = daemon.cfg.api_url.clone();
                         let node_key = Arc::new(daemon.node_key.clone());
                         let allow_loopback = daemon.allow_insecure_loopback_webseed;
                         daemon.webrtc_shutdown_tx = Some(shut_tx);
-                        daemon.webrtc_task =
-                            Some(tokio::spawn(crate::webrtc::run_webrtc_signaling_worker(
-                                api_url,
-                                n,
-                                node_key,
-                                allow_loopback,
-                                shut_rx,
-                            )));
+                        if daemon.cfg.enable_webrtc {
+                            daemon.webrtc_task =
+                                Some(tokio::spawn(crate::webrtc::run_webrtc_signaling_worker(
+                                    api_url.clone(),
+                                    n.clone(),
+                                    node_key.clone(),
+                                    allow_loopback,
+                                    shut_rx.clone(),
+                                )));
+                        }
+                        daemon.pos_challenge_task = Some(tokio::spawn(
+                            crate::webrtc::run_pos_challenge_worker(api_url, n, node_key, shut_rx),
+                        ));
                     }
                 }
 
@@ -1383,6 +1393,57 @@ impl SeederDaemon {
         self.refresh_swarms_and_bep44().await;
         if self.stop_requested {
             return Ok(json!({"stopping": true}));
+        }
+        // NAT-to-NAT WebRTC rebalance fallback: for up to 2 incomplete public swarms with zero
+        // direct BitTorrent peers, pull verified pieces via `pipe-bt-v1` WebRTC hole-punching.
+        self.webrtc_rebalance_pulls
+            .retain(|ih, handle| !handle.is_finished() && self.active_swarms.contains_key(ih));
+        if self.cfg.enable_webrtc && !self.cfg.standalone && self.webrtc_rebalance_pulls.len() < 2 {
+            if let Some(shut_tx) = self.webrtc_shutdown_tx.as_ref() {
+                let mut candidates: Vec<(String, Arc<Swarm>)> = self
+                    .active_swarms
+                    .iter()
+                    .filter(|(ih, sw)| {
+                        !sw.meta().is_private
+                            && sw.meta().infohash_v2.is_some()
+                            && !self.webrtc_rebalance_pulls.contains_key(*ih)
+                    })
+                    .map(|(ih, sw)| (ih.clone(), sw.clone()))
+                    .collect();
+                candidates.sort_by(|a, b| a.0.cmp(&b.0));
+                for (ih, sw) in candidates {
+                    if self.webrtc_rebalance_pulls.len() >= 2 {
+                        break;
+                    }
+                    let st = sw.stats().await;
+                    if !st.complete && st.connected_peers == 0 {
+                        let api_url = self.cfg.api_url.clone();
+                        let allow_loopback = self.allow_insecure_loopback_webseed;
+                        let shut_rx = shut_tx.subscribe();
+                        let handle = tokio::spawn(async move {
+                            // Give direct BitTorrent TCP/uTP/LPD peers a brief head start first.
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                                _ = async {
+                                    let mut rx = shut_rx.clone();
+                                    let _ = rx.changed().await;
+                                } => return,
+                            }
+                            let st_after = sw.stats().await;
+                            if !st_after.complete && st_after.connected_peers == 0 {
+                                let _ = crate::webrtc::pull_swarm_via_webrtc(
+                                    &api_url,
+                                    sw,
+                                    allow_loopback,
+                                    shut_rx,
+                                )
+                                .await;
+                            }
+                        });
+                        self.webrtc_rebalance_pulls.insert(ih, handle);
+                    }
+                }
+            }
         }
         self.finish_scrub().await;
         self.start_due_scrub().await;
@@ -3740,6 +3801,12 @@ impl SeederDaemon {
         if let Some(task) = self.webrtc_task {
             task.abort();
         }
+        if let Some(task) = self.pos_challenge_task {
+            task.abort();
+        }
+        for (_, task) in self.webrtc_rebalance_pulls {
+            task.abort();
+        }
         if let Some(task) = self.nat_task {
             task.abort();
         }
@@ -4569,6 +4636,51 @@ async fn pull_archive_inner(
             }
         })
     }));
+
+    // NAT-to-NAT WebRTC P2P pull fallback: when pulling a public archive via Lattice API (not
+    // `--dht` / private / peer-allowlisted) and direct BitTorrent TCP/uTP/LPD peers make no
+    // progress, establish a `str0m` WebRTC DataChannel (`pipe-bt-v1`) to a NATed Pipe seeder.
+    let (_webrtc_shut_tx, webrtc_shut_rx) = tokio::sync::watch::channel(false);
+    let _webrtc_pull_task = AbortOnDrop(
+        if needs_network_download
+            && !meta.is_private
+            && !opts.dht_only
+            && opts.allowed_peer_pubkeys.is_empty()
+            && !opts.api_url.is_empty()
+            && meta.infohash_v2.is_some()
+        {
+            let sw_w = swarm.clone();
+            let api_w = opts.api_url.clone();
+            let allow_lb = opts.allow_insecure_loopback_webseed;
+            let shut_w = webrtc_shut_rx;
+            Some(tokio::spawn(async move {
+                let mut prev_verified = sw_w.stats().await.bytes_verified;
+                let mut delay = Duration::from_millis(2500);
+                loop {
+                    tokio::time::sleep(delay).await;
+                    let st = sw_w.stats().await;
+                    if st.complete {
+                        break;
+                    }
+                    let made_progress = st.bytes_verified > prev_verified;
+                    prev_verified = st.bytes_verified;
+                    if st.connected_peers == 0 || !made_progress {
+                        let _ = crate::webrtc::pull_swarm_via_webrtc(
+                            &api_w,
+                            sw_w.clone(),
+                            allow_lb,
+                            shut_w.clone(),
+                        )
+                        .await;
+                        prev_verified = sw_w.stats().await.bytes_verified;
+                    }
+                    delay = Duration::from_secs(3);
+                }
+            }))
+        } else {
+            None
+        },
+    );
 
     struct SyncLeaseOnDrop {
         data_dir: Option<PathBuf>,

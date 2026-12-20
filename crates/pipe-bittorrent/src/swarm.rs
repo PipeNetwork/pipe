@@ -2716,6 +2716,149 @@ impl Swarm {
         Ok(Some(data))
     }
 
+    /// Return `(piece_index, file_index, offset_in_file, payload_length)` for every wanted,
+    /// not-yet-verified piece whose bytes map cleanly onto a single file slice (BEP-47/BEP-52
+    /// aligned archives). Used by the WebRTC P2P pull/rebalance client fallback.
+    pub async fn missing_wanted_pieces(&self) -> Vec<(u32, usize, u64, u32)> {
+        let st = self.storage.lock().await;
+        let mut out = Vec::new();
+        for p in st.pieces() {
+            if !st.is_wanted(p.index) || st.have_piece(p.index) || p.payload_length == 0 {
+                continue;
+            }
+            if p.slices.len() == 1 && p.slices[0].2 == 0 && p.slices[0].3 == p.payload_length {
+                let (file_index, offset_in_file, _, len) = p.slices[0];
+                out.push((p.index, file_index, offset_in_file, len));
+            }
+        }
+        out
+    }
+
+    /// Cryptographically verify and commit a complete piece downloaded via an auxiliary P2P
+    /// transport (such as WebRTC DataChannels). Returns `Ok(true)` if the piece was newly stored,
+    /// `Ok(false)` if already present, or `Err(BtError::Integrity)` if verification fails.
+    pub async fn write_verified_external_piece(
+        &self,
+        piece_idx: u32,
+        data: Vec<u8>,
+    ) -> Result<bool> {
+        let len = data.len() as u64;
+        let write_job = {
+            let st = self.storage.lock().await;
+            if st.have_piece(piece_idx) {
+                return Ok(false);
+            }
+            st.prepare_write_piece(piece_idx)?
+        };
+        let io_guard = self.enter_io_job();
+        tokio::task::spawn_blocking(move || {
+            let _io_guard = io_guard;
+            write_job.verify_and_write(&data)
+        })
+        .await
+        .map_err(|e| BtError::Protocol(format!("external piece write worker panicked: {e}")))??;
+
+        let was_new = {
+            let mut st = self.storage.lock().await;
+            st.commit_written_piece(piece_idx)
+        };
+        if was_new {
+            self.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
+            let _ = self.have_tx.send(piece_idx);
+        }
+        // Release `picker` before locking `storage` to preserve global lock ordering.
+        {
+            let mut picker = self.picker.lock().await;
+            picker.in_flight_webseed.remove(&piece_idx);
+            picker.in_flight_p2p.remove(&piece_idx);
+        }
+        let (is_done, resume_job) = {
+            let st = self.storage.lock().await;
+            if st.is_complete() {
+                let job = if self.config.read_only_seed {
+                    None
+                } else {
+                    st.prepare_save_fast_resume().ok()
+                };
+                (true, job)
+            } else {
+                (false, None)
+            }
+        };
+        if is_done {
+            if let Some(job) = resume_job {
+                let io_guard = self.enter_io_job();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _io_guard = io_guard;
+                    job.execute()
+                })
+                .await;
+            }
+            self.complete_notify.notify_waiters();
+        }
+        Ok(was_new)
+    }
+
+    /// Answer an outbound BEP-52 Proof-of-Storage challenge for a verified piece held on disk:
+    /// returns `(block_bytes, leaf_and_uncle_hashes_bytes)` or `Ok(None)` if the piece is missing.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_bep52_challenge(
+        &self,
+        global_piece_index: u32,
+        block_index_in_piece: u32,
+        block_length: u32,
+        need_leaf_hashes: bool,
+        pieces_root: &[u8; 32],
+        leaf_index: u32,
+        req_len: u32,
+        proof_layers: u32,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if block_length == 0 || block_length as usize > BLOCK_SIZE {
+            return Err(BtError::Protocol("invalid challenge block length".into()));
+        }
+        let begin = block_index_in_piece
+            .checked_mul(BLOCK_SIZE as u32)
+            .ok_or_else(|| BtError::Protocol("challenge block offset overflow".into()))?;
+        let (read_job, hash_work) = {
+            let mut st = self.storage.lock().await;
+            if !st.have_piece(global_piece_index) {
+                return Ok(None);
+            }
+            let rj = st.prepare_read_block(global_piece_index, begin, block_length)?;
+            let hw = if need_leaf_hashes {
+                Some(st.prepare_hash_request(pieces_root, 0, leaf_index, req_len, proof_layers)?)
+            } else {
+                None
+            };
+            (rj, hw)
+        };
+        let io_guard = self.enter_io_job();
+        let block = tokio::task::spawn_blocking(move || {
+            let _io_guard = io_guard;
+            read_job.execute()
+        })
+        .await
+        .map_err(|e| BtError::Protocol(format!("challenge block read panicked: {e}")))??;
+
+        let hashes = match hash_work {
+            None => Vec::new(),
+            Some(HashRequestWork::Ready(bytes)) => bytes,
+            Some(HashRequestWork::ComputePiece(job)) => {
+                let io_guard = self.enter_io_job();
+                let job_run = job.clone();
+                let leaves = tokio::task::spawn_blocking(move || {
+                    let _io_guard = io_guard;
+                    job_run.compute_leaves()
+                })
+                .await
+                .map_err(|e| BtError::Protocol(format!("challenge leaf hash panicked: {e}")))??;
+                let mut st = self.storage.lock().await;
+                st.finish_hash_request(job, leaves)?
+            }
+        };
+        Ok(Some((block, hashes)))
+    }
+
     /// Prepare a full re-hash of the pieces this swarm holds on disk; see
     /// [`crate::storage::ScrubJob`].
     pub async fn prepare_scrub(&self) -> Result<crate::storage::ScrubJob> {
@@ -7189,6 +7332,32 @@ impl SwarmNode {
                 if seen.insert(ih2) {
                     out.push(hex::encode(ih2));
                 }
+            }
+        }
+        out
+    }
+
+    /// Return deduplicated lowercase hex `infohash_v2` identifiers for loaded non-private swarms
+    /// that are 100% verified/complete locally (eligible for Proof-of-Storage verification).
+    pub async fn complete_public_infohash_v2_hexes(&self) -> Vec<String> {
+        let swarms: Vec<Arc<Swarm>> = {
+            let map = self.swarms.lock().await;
+            map.values()
+                .filter(|s| !s.meta.is_private && s.meta.infohash_v2.is_some())
+                .cloned()
+                .collect()
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for swarm in swarms {
+            let Some(ih2) = swarm.meta.infohash_v2 else {
+                continue;
+            };
+            if !seen.insert(ih2) {
+                continue;
+            }
+            if !swarm.has_uncompleted_wanted().await {
+                out.push(hex::encode(ih2));
             }
         }
         out
