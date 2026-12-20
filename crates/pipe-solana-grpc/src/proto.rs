@@ -171,41 +171,62 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Bytes {
 pub fn encode_grpc_frame_maybe_zstd(payload: &[u8], want_zstd: bool) -> Result<Bytes> {
     if want_zstd && payload.len() >= 64 {
         thread_local! {
-            static TLS_ZSTD_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
-                const { std::cell::RefCell::new(None) };
+            static TLS_ZSTD: std::cell::RefCell<(Option<zstd::bulk::Compressor<'static>>, Vec<u8>)> =
+                const { std::cell::RefCell::new((None, Vec::new())) };
         }
-        let compressed = TLS_ZSTD_COMP.with(|cell| -> Result<Vec<u8>> {
+        let maybe_frame = TLS_ZSTD.with(|cell| -> Result<Option<Bytes>> {
             let mut slot = cell.borrow_mut();
-            let comp = match slot.as_mut() {
+            let (ref mut comp_opt, ref mut comp_buf) = *slot;
+            let comp = match comp_opt.as_mut() {
                 Some(c) => c,
                 None => {
                     let c = zstd::bulk::Compressor::new(1).map_err(|e| {
                         StreamError::Protocol(format!("init zstd compressor failed: {e}"))
                     })?;
-                    slot.insert(c)
+                    comp_opt.insert(c)
                 }
             };
-            comp.compress(payload)
-                .map_err(|e| StreamError::Protocol(format!("zstd compress failed: {e}")))
+            let bound = payload
+                .len()
+                .saturating_add(payload.len() >> 6)
+                .saturating_add(256);
+            comp_buf.clear();
+            if comp_buf.capacity() < bound {
+                comp_buf.reserve(bound - comp_buf.len());
+            }
+            let written = comp
+                .compress_to_buffer(payload, comp_buf)
+                .map_err(|e| StreamError::Protocol(format!("zstd compress failed: {e}")))?;
+            let result = if written < payload.len() {
+                let mut out = BytesMut::with_capacity(5 + written);
+                out.extend_from_slice(&[1u8]);
+                out.extend_from_slice(&(written as u32).to_be_bytes());
+                out.extend_from_slice(&comp_buf[..written]);
+                Some(out.freeze())
+            } else {
+                None
+            };
+            if comp_buf.capacity() > 256 * 1024 {
+                *comp_buf = Vec::new();
+            }
+            Ok(result)
         })?;
-        if compressed.len() < payload.len() {
-            let mut out = BytesMut::with_capacity(5 + compressed.len());
-            out.extend_from_slice(&[1u8]);
-            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-            out.extend_from_slice(&compressed);
-            return Ok(out.freeze());
+        if let Some(frame) = maybe_frame {
+            return Ok(frame);
         }
     }
     Ok(encode_grpc_frame(payload))
 }
 
-/// Drain complete 5-byte length-prefixed gRPC frames from `buf`, reusing a caller-owned
-/// [`zstd::bulk::Decompressor`] across frames to avoid per-frame ~256 KiB `ZSTD_DCtx` allocs
-/// while strictly enforcing the [`MAX_GRPC_FRAME_BYTES`] (16 MiB) zip-bomb cap.
-pub fn drain_grpc_server_messages_with_decompressor(
+/// Drain complete 5-byte length-prefixed gRPC frames from `buf`, reusing both a caller-owned
+/// [`zstd::bulk::Decompressor`] AND a reusable decompression scratch buffer `decomp_buf` to
+/// eliminate per-frame `ZSTD_DCtx` and `Vec<u8>` heap allocations while strictly enforcing the
+/// [`MAX_GRPC_FRAME_BYTES`] (16 MiB) zip-bomb cap.
+pub fn drain_grpc_server_messages_with_buffers(
     buf: &mut BytesMut,
     zstd_enabled: bool,
     decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
+    decomp_buf: &mut Vec<u8>,
     out: &mut Vec<(StreamServerMessage, usize)>,
 ) -> Result<()> {
     loop {
@@ -238,15 +259,44 @@ pub fn drain_grpc_server_messages_with_decompressor(
                     decompressor.insert(created)
                 }
             };
-            let decompressed = dec
-                .decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
-                .map_err(|e| StreamError::Protocol(format!("zstd decompress failed: {e}")))?;
-            if decompressed.len() > MAX_GRPC_FRAME_BYTES {
-                return Err(StreamError::Protocol(
-                    "decompressed frame exceeded 16 MiB cap".into(),
-                ));
+            let src = &buf[5..total];
+            let decoded = match zstd::bulk::Decompressor::upper_bound(src) {
+                Some(exact) => {
+                    if exact > MAX_GRPC_FRAME_BYTES {
+                        return Err(StreamError::Protocol(
+                            "declared zstd frame exceeded 16 MiB cap".into(),
+                        ));
+                    }
+                    decomp_buf.clear();
+                    if decomp_buf.capacity() < exact {
+                        decomp_buf.reserve(exact - decomp_buf.len());
+                    }
+                    let written = dec.decompress_to_buffer(src, decomp_buf).map_err(|e| {
+                        StreamError::Protocol(format!("zstd decompress failed: {e}"))
+                    })?;
+                    if written > MAX_GRPC_FRAME_BYTES {
+                        return Err(StreamError::Protocol(
+                            "decompressed frame exceeded 16 MiB cap".into(),
+                        ));
+                    }
+                    decode_stream_server_message(&decomp_buf[..written])?
+                }
+                None => {
+                    let decompressed = dec.decompress(src, MAX_GRPC_FRAME_BYTES).map_err(|e| {
+                        StreamError::Protocol(format!("zstd decompress failed: {e}"))
+                    })?;
+                    if decompressed.len() > MAX_GRPC_FRAME_BYTES {
+                        return Err(StreamError::Protocol(
+                            "decompressed frame exceeded 16 MiB cap".into(),
+                        ));
+                    }
+                    decode_stream_server_message(&decompressed)?
+                }
+            };
+            if decomp_buf.capacity() > 256 * 1024 {
+                *decomp_buf = Vec::with_capacity(16 * 1024);
             }
-            decode_stream_server_message(&decompressed)?
+            decoded
         } else {
             decode_stream_server_message(&buf[5..total])?
         };
@@ -254,6 +304,18 @@ pub fn drain_grpc_server_messages_with_decompressor(
         out.push((msg, total));
     }
     Ok(())
+}
+
+/// Drain complete 5-byte length-prefixed gRPC frames from `buf`, reusing a caller-owned
+/// [`zstd::bulk::Decompressor`] across frames while enforcing [`MAX_GRPC_FRAME_BYTES`].
+pub fn drain_grpc_server_messages_with_decompressor(
+    buf: &mut BytesMut,
+    zstd_enabled: bool,
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
+    out: &mut Vec<(StreamServerMessage, usize)>,
+) -> Result<()> {
+    let mut decomp_buf = Vec::new();
+    drain_grpc_server_messages_with_buffers(buf, zstd_enabled, decompressor, &mut decomp_buf, out)
 }
 
 pub fn drain_grpc_server_messages(

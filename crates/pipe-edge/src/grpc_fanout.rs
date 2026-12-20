@@ -132,17 +132,17 @@ pub fn parse_stream_grpc_encoding(headers: &HeaderMap) -> Result<GrpcStreamEncod
 
 /// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
 /// from `buf`, decompressing bounded `zstd` frames (capped at [`MAX_GRPC_FRAME_BYTES`] against
-/// zip-bomb DoS) using a caller-owned reusable [`zstd::bulk::Decompressor`] (avoiding per-frame
-/// ~256 KiB `ZSTD_DCtx` allocation/free), into canonical uncompressed 5-byte gRPC frames
-/// (`compressed == 0`), and invoking `on_frame` for each complete frame.
-pub fn drain_grpc_frames_each_with_decompressor<F>(
+/// zip-bomb DoS) using a caller-owned reusable [`zstd::bulk::Decompressor`] into a single-alloc
+/// canonical uncompressed 5-byte gRPC frame (`raw`) while preserving the already-validated
+/// original upstream `zstd` frame (`upstream_zstd`) for zero-recompression passthrough!
+pub fn drain_grpc_shared_frames_with_decompressor<F>(
     buf: &mut BytesMut,
     encoding: GrpcStreamEncoding,
     decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
     mut on_frame: F,
 ) -> Result<()>
 where
-    F: FnMut(Bytes),
+    F: FnMut(Arc<GrpcSharedFrame>),
 {
     let mut split_large = false;
     loop {
@@ -171,7 +171,17 @@ where
         if buf.len() < total {
             break;
         }
-        let frame = if compressed == 1 {
+        let shared = if compressed == 1 {
+            let upstream_zstd = if total > DETACH_SLAB_MIN_CAPACITY {
+                split_large = true;
+                buf.split_to(total).freeze()
+            } else if buf.capacity() <= DETACH_SLAB_MIN_CAPACITY {
+                buf.split_to(total).freeze()
+            } else {
+                let detached = Bytes::copy_from_slice(&buf[..total]);
+                buf.advance(total);
+                detached
+            };
             let dec = match decompressor.as_mut() {
                 Some(d) => d,
                 None => {
@@ -181,28 +191,60 @@ where
                     decompressor.insert(created)
                 }
             };
-            let decompressed = dec
-                .decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
-                .map_err(|e| {
-                    EdgeError::Upstream(format!("zstd gRPC frame decompress failed: {e}"))
-                })?;
-            if decompressed.len() > MAX_GRPC_FRAME_BYTES {
-                return Err(EdgeError::Upstream(format!(
-                    "decompressed zstd gRPC frame {} exceeds {MAX_GRPC_FRAME_BYTES} byte cap",
-                    decompressed.len()
-                )));
-            }
-            buf.advance(total);
-            encode_grpc_frame(&decompressed)
-        } else if total <= DETACH_SLAB_MIN_CAPACITY {
-            let detached = Bytes::copy_from_slice(&buf[..total]);
-            buf.advance(total);
-            detached
+            let src = &upstream_zstd[5..];
+            let raw = match zstd::bulk::Decompressor::upper_bound(src) {
+                Some(exact) => {
+                    if exact > MAX_GRPC_FRAME_BYTES {
+                        return Err(EdgeError::Upstream(format!(
+                            "declared zstd gRPC frame {exact} exceeds {MAX_GRPC_FRAME_BYTES} byte cap"
+                        )));
+                    }
+                    let mut raw_vec = vec![0u8; 5 + exact];
+                    let written =
+                        dec.decompress_to_buffer(src, &mut raw_vec[5..])
+                            .map_err(|e| {
+                                EdgeError::Upstream(format!(
+                                    "zstd gRPC frame decompress failed: {e}"
+                                ))
+                            })?;
+                    if written > MAX_GRPC_FRAME_BYTES {
+                        return Err(EdgeError::Upstream(format!(
+                            "decompressed zstd gRPC frame {written} exceeds {MAX_GRPC_FRAME_BYTES} byte cap"
+                        )));
+                    }
+                    raw_vec[0] = 0;
+                    raw_vec[1..5].copy_from_slice(&(written as u32).to_be_bytes());
+                    raw_vec.truncate(5 + written);
+                    Bytes::from(raw_vec)
+                }
+                None => {
+                    let decompressed = dec.decompress(src, MAX_GRPC_FRAME_BYTES).map_err(|e| {
+                        EdgeError::Upstream(format!("zstd gRPC frame decompress failed: {e}"))
+                    })?;
+                    if decompressed.len() > MAX_GRPC_FRAME_BYTES {
+                        return Err(EdgeError::Upstream(format!(
+                            "decompressed zstd gRPC frame {} exceeds {MAX_GRPC_FRAME_BYTES} byte cap",
+                            decompressed.len()
+                        )));
+                    }
+                    encode_grpc_frame(&decompressed)
+                }
+            };
+            Arc::new(GrpcSharedFrame::new(raw, Some(upstream_zstd)))
         } else {
-            split_large = true;
-            buf.split_to(total).freeze()
+            let raw = if total > DETACH_SLAB_MIN_CAPACITY {
+                split_large = true;
+                buf.split_to(total).freeze()
+            } else if buf.capacity() <= DETACH_SLAB_MIN_CAPACITY {
+                buf.split_to(total).freeze()
+            } else {
+                let detached = Bytes::copy_from_slice(&buf[..total]);
+                buf.advance(total);
+                detached
+            };
+            Arc::new(GrpcSharedFrame::new(raw, None))
         };
-        on_frame(frame);
+        on_frame(shared);
     }
     if buf.is_empty() {
         if split_large || buf.capacity() > DETACH_SLAB_MIN_CAPACITY {
@@ -214,6 +256,25 @@ where
         *buf = fresh;
     }
     Ok(())
+}
+
+/// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
+/// from `buf`, decompressing bounded `zstd` frames (capped at [`MAX_GRPC_FRAME_BYTES`] against
+/// zip-bomb DoS) using a caller-owned reusable [`zstd::bulk::Decompressor`] (avoiding per-frame
+/// ~256 KiB `ZSTD_DCtx` allocation/free), into canonical uncompressed 5-byte gRPC frames
+/// (`compressed == 0`), and invoking `on_frame` for each complete frame.
+pub fn drain_grpc_frames_each_with_decompressor<F>(
+    buf: &mut BytesMut,
+    encoding: GrpcStreamEncoding,
+    decompressor: &mut Option<zstd::bulk::Decompressor<'static>>,
+    mut on_frame: F,
+) -> Result<()>
+where
+    F: FnMut(Bytes),
+{
+    drain_grpc_shared_frames_with_decompressor(buf, encoding, decompressor, |shared| {
+        on_frame(shared.raw.clone());
+    })
 }
 
 /// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
@@ -331,33 +392,52 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Bytes {
 
 /// Encode a raw protobuf payload into a zstd-compressed (or uncompressed when `want_zstd == false`
 /// or payload is tiny) 5-byte length-prefixed gRPC frame using a thread-local reusable
-/// [`zstd::bulk::Compressor`] (avoiding per-frame `ZSTD_CCtx` allocation/free).
+/// [`zstd::bulk::Compressor`] and scratch buffer (zero per-frame `ZSTD_CCtx` or `Vec` allocs).
 pub fn encode_grpc_frame_maybe_zstd(payload: &[u8], want_zstd: bool) -> Result<Bytes> {
     if want_zstd && payload.len() >= 64 {
         thread_local! {
-            static TLS_ZSTD_COMP: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
-                const { std::cell::RefCell::new(None) };
+            static TLS_ZSTD: std::cell::RefCell<(Option<zstd::bulk::Compressor<'static>>, Vec<u8>)> =
+                const { std::cell::RefCell::new((None, Vec::new())) };
         }
-        let compressed = TLS_ZSTD_COMP.with(|cell| -> Result<Vec<u8>> {
+        let maybe_frame = TLS_ZSTD.with(|cell| -> Result<Option<Bytes>> {
             let mut slot = cell.borrow_mut();
-            let comp = match slot.as_mut() {
+            let (ref mut comp_opt, ref mut comp_buf) = *slot;
+            let comp = match comp_opt.as_mut() {
                 Some(c) => c,
                 None => {
                     let c = zstd::bulk::Compressor::new(1).map_err(|e| {
                         EdgeError::Upstream(format!("init zstd compressor failed: {e}"))
                     })?;
-                    slot.insert(c)
+                    comp_opt.insert(c)
                 }
             };
-            comp.compress(payload)
-                .map_err(|e| EdgeError::Upstream(format!("zstd gRPC frame compress failed: {e}")))
+            let bound = payload
+                .len()
+                .saturating_add(payload.len() >> 6)
+                .saturating_add(256);
+            comp_buf.clear();
+            if comp_buf.capacity() < bound {
+                comp_buf.reserve(bound - comp_buf.len());
+            }
+            let written = comp.compress_to_buffer(payload, comp_buf).map_err(|e| {
+                EdgeError::Upstream(format!("zstd gRPC frame compress failed: {e}"))
+            })?;
+            let result = if written < payload.len() {
+                let mut out = BytesMut::with_capacity(5 + written);
+                out.extend_from_slice(&[1u8]);
+                out.extend_from_slice(&(written as u32).to_be_bytes());
+                out.extend_from_slice(&comp_buf[..written]);
+                Some(out.freeze())
+            } else {
+                None
+            };
+            if comp_buf.capacity() > 256 * 1024 {
+                *comp_buf = Vec::new();
+            }
+            Ok(result)
         })?;
-        if compressed.len() < payload.len() {
-            let mut out = BytesMut::with_capacity(5 + compressed.len());
-            out.extend_from_slice(&[1u8]);
-            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-            out.extend_from_slice(&compressed);
-            return Ok(out.freeze());
+        if let Some(frame) = maybe_frame {
+            return Ok(frame);
         }
     }
     Ok(encode_grpc_frame(payload))
@@ -372,10 +452,38 @@ pub struct GrpcFanoutStats {
     pub frames_fanned_out: u64,
 }
 
+/// Shared single-hop gRPC fan-out frame carrying the canonical uncompressed 5-byte gRPC frame,
+/// the already-validated original upstream `zstd` frame (for zero-recompression passthrough on
+/// shared feeds), and a lazy `OnceLock` cache of StreamRouter parsed metadata.
+pub struct GrpcSharedFrame {
+    pub raw: Bytes,
+    pub upstream_zstd: Option<Bytes>,
+    pub(crate) stream_prepared: OnceLock<Option<crate::stream_router::PreparedStreamMessage>>,
+}
+
+impl std::fmt::Debug for GrpcSharedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrpcSharedFrame")
+            .field("raw_len", &self.raw.len())
+            .field("has_upstream_zstd", &self.upstream_zstd.is_some())
+            .finish()
+    }
+}
+
+impl GrpcSharedFrame {
+    pub fn new(raw: Bytes, upstream_zstd: Option<Bytes>) -> Self {
+        Self {
+            raw,
+            upstream_zstd,
+            stream_prepared: OnceLock::new(),
+        }
+    }
+}
+
 /// Event fanned out from an upstream streaming gRPC pump to local downstream subscribers.
 #[derive(Clone, Debug)]
 pub enum GrpcFeedEvent {
-    Frame(Bytes),
+    Frame(Arc<GrpcSharedFrame>),
     Closed { grpc_status: u8, message: String },
 }
 
@@ -1044,7 +1152,7 @@ impl GrpcFanoutHub {
                             ));
                         }
                         buf.extend_from_slice(data);
-                        drain_grpc_frames_each_with_decompressor(
+                        drain_grpc_shared_frames_with_decompressor(
                             &mut buf,
                             stream_encoding,
                             &mut zstd_dec,

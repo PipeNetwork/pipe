@@ -2407,6 +2407,7 @@ dependencies = [
  "bs58",
  "bytes",
  "chrono",
+ "curve25519-dalek",
  "ed25519-dalek",
  "futures-util",
  "hex",

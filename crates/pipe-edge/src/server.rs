@@ -5950,7 +5950,8 @@ async fn handle_grpc_request(
                         r = sub.rx.recv() => r,
                     };
                     match recv_res {
-                        Ok(GrpcFeedEvent::Frame(frame_bytes)) => {
+                        Ok(GrpcFeedEvent::Frame(shared_frame)) => {
+                            let frame_bytes = shared_frame.raw.clone();
                             if !conn_is_tls
                                 && !rt_stream.is_grpc_route_non_tls_allowed(
                                     &route_id_stream,

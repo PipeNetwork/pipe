@@ -10,6 +10,7 @@ description = "Zero-sidecar direct-to-edge Solana gRPC streaming SDK over mutual
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["alloc", "precomputed-tables"] }
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 futures-util = "0.3"
 hex = "0.4"

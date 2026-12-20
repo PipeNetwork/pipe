@@ -20,6 +20,20 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Hardware-accelerated 3-part SHA-512 via `aws-lc-rs` (ARMv8 SHA-512 / x86 AVX2), used for
+/// Ed25519 `H(R || A || M)` batch verification without intermediate concatenation buffers.
+#[inline]
+pub fn sha512_3(a: &[u8], b: &[u8], c: &[u8]) -> [u8; 64] {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA512);
+    ctx.update(a);
+    ctx.update(b);
+    ctx.update(c);
+    let digest = ctx.finish();
+    let mut out = [0u8; 64];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 /// Hardware-accelerated streaming SHA-256 hasher via `aws-lc-rs`.
 pub struct Sha256Hasher {
     ctx: aws_lc_rs::digest::Context,

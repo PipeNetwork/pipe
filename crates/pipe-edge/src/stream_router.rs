@@ -23,7 +23,7 @@ use crate::error::{EdgeError, Result};
 use crate::grpc_fanout::{
     drain_grpc_frames_each_with_decompressor, encode_grpc_frame, encode_grpc_frame_maybe_zstd,
     grpc_status_trailers, parse_stream_grpc_encoding, GrpcFanoutHub, GrpcFeedEvent,
-    GrpcStreamEncoding, GrpcSubscriberIpGuard, SubscriberLimits,
+    GrpcStreamEncoding, SubscriberLimits,
 };
 use crate::policy::{EdgeOriginRoute, EdgeRouteKind, SignedEdgePolicy};
 use base64::Engine as _;
@@ -38,8 +38,8 @@ use pipe_pq::mldsa::{PqDetachedSignature, ML_DSA_65_ALG};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -65,8 +65,6 @@ pub const UNRECEIPTED_GRACE_BYTES: u64 = 16 * 1024 * 1024;
 const RECEIPT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PENDING_RECEIPTS: usize = 4096;
 const RECEIPT_BATCH_SIZE: usize = 64;
-const SHARED_FEED_CHANNEL_CAPACITY: usize = 8192;
-const MAX_SHARED_SUBSCRIBERS_PER_FEED: usize = 512;
 const DOWNSTREAM_CHANNEL_CAPACITY: usize = 512;
 const DOWNSTREAM_COALESCE_MAX_BYTES: usize = 64 * 1024;
 const DOWNSTREAM_COALESCE_MAX_FRAMES: usize = 64;
@@ -312,7 +310,7 @@ pub fn stream_frame_signing_bytes(
     payload_kind: u32,
     payload: &[u8],
 ) -> Vec<u8> {
-    let payload_hash = Sha256::digest(payload);
+    let payload_hash = pipe_pq::sha256(payload);
     let mut out = Vec::with_capacity(
         STREAM_FRAME_SIGNING_DOMAIN.len() + feed_id.len() + 1 + 8 + 8 + 8 + 4 + 32,
     );
@@ -1588,15 +1586,17 @@ impl CompiledGeyserFilter {
 }
 
 // ---------------------------------------------------------------------------
-// Parse-Once, Compress-Once SharedStreamFeedHub (Zero-Copy 1-to-512 Fan-Out)
+// Single-Hop Parse-Once, Zero-Recompress Shared Frame Cache (1-to-512 Fan-Out)
 // ---------------------------------------------------------------------------
 
-struct PreparedSignedFrame {
+pub(crate) struct PreparedSignedFrame {
     /// Canonical uncompressed 5-byte gRPC frame (`[0, len:4, pb...]`) directly from upstream.
     raw_grpc_frame: Bytes,
-    feed_id: String,
+    /// Byte offsets within `raw_grpc_frame` of UTF-8-validated `feed_id` (zero String alloc!).
+    feed_id_start: usize,
+    feed_id_end: usize,
     slot: u64,
-    origin_lag_ms: i64,
+    origin_ts_ms: i64,
     existing_flags: u32,
     /// Byte offsets within `raw_grpc_frame` of outer field 1 (`SignedFrame`) and its payload.
     field1_start: usize,
@@ -1604,6 +1604,8 @@ struct PreparedSignedFrame {
     sub_end: usize,
     payload_start: usize,
     payload_end: usize,
+    /// Pre-populated with upstream's already-compressed zstd gRPC frame when available (ZERO
+    /// zstd re-compression on shared feeds!).
     wire_zstd: OnceLock<std::result::Result<Bytes, String>>,
     wire_filtered_identity: OnceLock<Bytes>,
     wire_filtered_zstd: OnceLock<std::result::Result<Bytes, String>>,
@@ -1611,6 +1613,12 @@ struct PreparedSignedFrame {
 }
 
 impl PreparedSignedFrame {
+    fn feed_id(&self) -> &str {
+        // Validated as UTF-8 in `scan_prepared_stream_message`.
+        std::str::from_utf8(&self.raw_grpc_frame[self.feed_id_start..self.feed_id_end])
+            .unwrap_or("")
+    }
+
     fn payload(&self) -> &[u8] {
         &self.raw_grpc_frame[self.payload_start..self.payload_end]
     }
@@ -1669,10 +1677,10 @@ impl PreparedSignedFrame {
     }
 }
 
-// Always heap-allocated inside `Arc<PreparedStreamMessage>` and >99.9% of events are `Frame`,
+// Always stored inside `Arc<GrpcSharedFrame>` and >99.9% of events are `Frame`,
 // so keeping `PreparedSignedFrame` inline avoids a second heap indirection per frame.
 #[allow(clippy::large_enum_variant)]
-enum PreparedStreamMessage {
+pub(crate) enum PreparedStreamMessage {
     Frame(PreparedSignedFrame),
     SlotSummary {
         raw_grpc_frame: Bytes,
@@ -1700,6 +1708,16 @@ impl PreparedStreamMessage {
             })
             .clone()
     }
+}
+
+fn preseeded_zstd_lock(
+    upstream_zstd: Option<Bytes>,
+) -> OnceLock<std::result::Result<Bytes, String>> {
+    let lock = OnceLock::new();
+    if let Some(z) = upstream_zstd {
+        let _ = lock.set(Ok(z));
+    }
+    lock
 }
 
 /// Patch ONLY `SignedFrame.flags |= FRAME_FLAG_FILTERED_SUBSET` onto an existing canonical 5-byte
@@ -1741,10 +1759,14 @@ fn patch_filtered_subset_flag(
     out.freeze()
 }
 
-/// Zero-copy single-pass scanner over a canonical uncompressed 5-byte gRPC frame containing a
-/// `StreamServerMessage`. Extracts routing metadata (`feed_id`, `slot`, `origin_lag_ms`,
-/// `existing_flags`, `payload` byte slice range) WITHOUT copying `payload` or `origin_sig`.
-fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamMessage> {
+/// Zero-copy, zero-allocation single-pass scanner over a canonical uncompressed 5-byte gRPC frame
+/// containing a `StreamServerMessage`. Extracts routing metadata (`feed_id` range, `slot`,
+/// `origin_ts_ms`, `existing_flags`, `payload` byte slice range) and pre-seeds `wire_zstd` with
+/// `upstream_zstd` when available (eliminating zstd re-compression on shared feeds!).
+pub(crate) fn scan_prepared_stream_message(
+    raw_grpc_frame: Bytes,
+    upstream_zstd: Option<Bytes>,
+) -> Option<PreparedStreamMessage> {
     if raw_grpc_frame.len() < 5 {
         return None;
     }
@@ -1753,7 +1775,8 @@ fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamM
 
     enum Kind {
         Frame {
-            feed_id: String,
+            feed_id_start: usize,
+            feed_id_end: usize,
             slot: u64,
             origin_ts_ms: i64,
             existing_flags: u32,
@@ -1783,7 +1806,8 @@ fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamM
                 pos = sub_end_pb;
                 let sub = &pb[sub_start_pb..sub_end_pb];
                 let mut sp = 0usize;
-                let mut feed_id = String::new();
+                let mut feed_id_start = 5 + sub_start_pb;
+                let mut feed_id_end = 5 + sub_start_pb;
                 let mut slot = 0u64;
                 let mut origin_ts_ms = 0i64;
                 let mut existing_flags = 0u32;
@@ -1795,9 +1819,13 @@ fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamM
                     let swt = (stag & 7) as u8;
                     match (sf, swt) {
                         (1, 2) => {
-                            let s =
-                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp).ok()?).ok()?;
-                            feed_id = s.to_owned();
+                            let flen = pb_read_varint(sub, &mut sp).ok()? as usize;
+                            let fstart = sp;
+                            let fend = sp.checked_add(flen).filter(|&e| e <= sub.len())?;
+                            let _ = std::str::from_utf8(&sub[fstart..fend]).ok()?;
+                            sp = fend;
+                            feed_id_start = 5 + sub_start_pb + fstart;
+                            feed_id_end = 5 + sub_start_pb + fend;
                         }
                         (2, 0) => slot = pb_read_varint(sub, &mut sp).ok()?,
                         (3, 0) => {
@@ -1827,7 +1855,8 @@ fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamM
                     }
                 }
                 kind = Some(Kind::Frame {
-                    feed_id,
+                    feed_id_start,
+                    feed_id_end,
                     slot,
                     origin_ts_ms,
                     existing_flags,
@@ -1888,9 +1917,11 @@ fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamM
         }
     }
 
+    let wire_zstd = preseeded_zstd_lock(upstream_zstd);
     match kind? {
         Kind::Frame {
-            feed_id,
+            feed_id_start,
+            feed_id_end,
             slot,
             origin_ts_ms,
             existing_flags,
@@ -1899,83 +1930,32 @@ fn scan_prepared_stream_message(raw_grpc_frame: Bytes) -> Option<PreparedStreamM
             sub_end,
             payload_start,
             payload_end,
-        } => {
-            let origin_lag_ms = if origin_ts_ms > 0 {
-                chrono::Utc::now()
-                    .timestamp_millis()
-                    .saturating_sub(origin_ts_ms)
-                    .max(0)
-            } else {
-                0
-            };
-            Some(PreparedStreamMessage::Frame(PreparedSignedFrame {
-                raw_grpc_frame,
-                feed_id,
-                slot,
-                origin_lag_ms,
-                existing_flags,
-                field1_start,
-                sub_start,
-                sub_end,
-                payload_start,
-                payload_end,
-                wire_zstd: OnceLock::new(),
-                wire_filtered_identity: OnceLock::new(),
-                wire_filtered_zstd: OnceLock::new(),
-                geyser_meta: OnceLock::new(),
-            }))
-        }
+        } => Some(PreparedStreamMessage::Frame(PreparedSignedFrame {
+            raw_grpc_frame,
+            feed_id_start,
+            feed_id_end,
+            slot,
+            origin_ts_ms,
+            existing_flags,
+            field1_start,
+            sub_start,
+            sub_end,
+            payload_start,
+            payload_end,
+            wire_zstd,
+            wire_filtered_identity: OnceLock::new(),
+            wire_filtered_zstd: OnceLock::new(),
+            geyser_meta: OnceLock::new(),
+        })),
         Kind::SlotSummary { slot } => Some(PreparedStreamMessage::SlotSummary {
             raw_grpc_frame,
             slot,
-            wire_zstd: OnceLock::new(),
+            wire_zstd,
         }),
         Kind::Passthrough => Some(PreparedStreamMessage::Passthrough {
             raw_grpc_frame,
-            wire_zstd: OnceLock::new(),
+            wire_zstd,
         }),
-    }
-}
-
-#[derive(Clone)]
-enum SharedStreamEvent {
-    Message(Arc<PreparedStreamMessage>),
-    Closed { grpc_status: u8, message: String },
-}
-
-struct SharedFeedEntry {
-    id: u64,
-    tx: broadcast::Sender<SharedStreamEvent>,
-    subscribers: Arc<AtomicUsize>,
-    stop_tx: watch::Sender<bool>,
-}
-
-struct SharedFeedSubscription {
-    rx: broadcast::Receiver<SharedStreamEvent>,
-    state: Arc<StreamRouterState>,
-    feed_key: String,
-    entry_id: u64,
-    subscribers: Arc<AtomicUsize>,
-    stop_tx: watch::Sender<bool>,
-    _ip_guard: GrpcSubscriberIpGuard,
-}
-
-impl Drop for SharedFeedSubscription {
-    fn drop(&mut self) {
-        let mut map = self
-            .state
-            .shared_feeds
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = self.subscribers.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            let _ = self.stop_tx.send(true);
-            if let Some(cur) = map.get(&self.feed_key) {
-                if cur.id == self.entry_id && self.subscribers.load(Ordering::Acquire) == 0 {
-                    map.remove(&self.feed_key);
-                }
-            }
-        }
     }
 }
 
@@ -2004,8 +1984,6 @@ struct SessionUsage {
 
 pub struct StreamRouterState {
     sessions: Mutex<HashMap<String, SessionUsage>>,
-    shared_feeds: Mutex<HashMap<String, Arc<SharedFeedEntry>>>,
-    next_shared_feed_id: AtomicU64,
     pending_receipts: Mutex<HashMap<(String, String), VerifiedReceiptDto>>,
     receipts_verified: AtomicU64,
     receipts_flushed: AtomicU64,
@@ -2039,8 +2017,6 @@ impl StreamRouterState {
         let http = builder.build().unwrap_or_else(|_| reqwest::Client::new());
         let state = Arc::new(Self {
             sessions: Mutex::new(HashMap::new()),
-            shared_feeds: Mutex::new(HashMap::new()),
-            next_shared_feed_id: AtomicU64::new(1),
             pending_receipts: Mutex::new(HashMap::new()),
             receipts_verified: AtomicU64::new(0),
             receipts_flushed: AtomicU64::new(0),
@@ -2117,141 +2093,6 @@ impl StreamRouterState {
             state: Arc::clone(self),
             session_id: session_id.to_owned(),
             bytes_sent,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn subscribe_shared_feed(
-        self: &Arc<Self>,
-        grpc_hub: &Arc<GrpcFanoutHub>,
-        feed_key: String,
-        route: EdgeOriginRoute,
-        upstream_path: String,
-        upstream_sub_frame: Bytes,
-        peer_ip: IpAddr,
-        sub_limits: SubscriberLimits,
-    ) -> Result<SharedFeedSubscription> {
-        let ip_guard = grpc_hub.reserve_ip_guard(peer_ip, &feed_key, sub_limits)?;
-        let mut map = self.shared_feeds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&feed_key).cloned() {
-            if !*existing.stop_tx.borrow() {
-                if existing.subscribers.load(Ordering::Acquire) >= MAX_SHARED_SUBSCRIBERS_PER_FEED {
-                    return Err(EdgeError::Rejected(
-                        "maximum subscribers reached for StreamRouter feed".into(),
-                    ));
-                }
-                existing.subscribers.fetch_add(1, Ordering::AcqRel);
-                return Ok(SharedFeedSubscription {
-                    rx: existing.tx.subscribe(),
-                    state: Arc::clone(self),
-                    feed_key,
-                    entry_id: existing.id,
-                    subscribers: Arc::clone(&existing.subscribers),
-                    stop_tx: existing.stop_tx.clone(),
-                    _ip_guard: ip_guard,
-                });
-            }
-            map.remove(&feed_key);
-        }
-
-        // Open ONE canonical upstream subscription in GrpcFanoutHub per distinct feed_key.
-        // Client IP quota is already enforced above by `ip_guard`; pass loopback internally so
-        // the shared parser task does not double-count against any individual client IP.
-        let mut upstream_sub = grpc_hub.subscribe_with_limits(
-            feed_key.clone(),
-            route,
-            upstream_path,
-            upstream_sub_frame,
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            sub_limits,
-        )?;
-        let (tx, rx) = broadcast::channel::<SharedStreamEvent>(SHARED_FEED_CHANNEL_CAPACITY);
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        let entry_id = self.next_shared_feed_id.fetch_add(1, Ordering::Relaxed);
-        let subscribers = Arc::new(AtomicUsize::new(1));
-        let entry = Arc::new(SharedFeedEntry {
-            id: entry_id,
-            tx: tx.clone(),
-            subscribers: Arc::clone(&subscribers),
-            stop_tx: stop_tx.clone(),
-        });
-        map.insert(feed_key.clone(), entry);
-        drop(map);
-
-        let state_bg = Arc::clone(self);
-        let hub_bg = Arc::clone(grpc_hub);
-        let key_bg = feed_key.clone();
-        let stop_tx_bg = stop_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
-                            break;
-                        }
-                    }
-                    ev = upstream_sub.rx.recv() => {
-                        match ev {
-                            Ok(GrpcFeedEvent::Frame(raw_grpc_frame)) => {
-                                if raw_grpc_frame.len() < 5 {
-                                    continue;
-                                }
-                                let Some(prepared) = scan_prepared_stream_message(raw_grpc_frame) else {
-                                    let _ = tx.send(SharedStreamEvent::Closed {
-                                        grpc_status: 13,
-                                        message: "upstream emitted malformed StreamServerMessage".into(),
-                                    });
-                                    break;
-                                };
-                                let subs = tx.receiver_count() as u64;
-                                if subs > 1 {
-                                    hub_bg.record_fanned_out(subs - 1);
-                                }
-                                let _ = tx.send(SharedStreamEvent::Message(Arc::new(prepared)));
-                            }
-                            Ok(GrpcFeedEvent::Closed { grpc_status, message }) => {
-                                let _ = tx.send(SharedStreamEvent::Closed { grpc_status, message });
-                                break;
-                            }
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                let _ = tx.send(SharedStreamEvent::Closed {
-                                    grpc_status: 8,
-                                    message: format!("upstream feed parser lagged by {skipped} frames"),
-                                });
-                                break;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                let _ = tx.send(SharedStreamEvent::Closed {
-                                    grpc_status: 14,
-                                    message: "upstream feed closed".into(),
-                                });
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = stop_tx_bg.send(true);
-            let mut map = state_bg
-                .shared_feeds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(cur) = map.get(&key_bg) {
-                if cur.id == entry_id {
-                    map.remove(&key_bg);
-                }
-            }
-        });
-
-        Ok(SharedFeedSubscription {
-            rx,
-            state: Arc::clone(self),
-            feed_key,
-            entry_id,
-            subscribers,
-            stop_tx,
-            _ip_guard: ip_guard,
         })
     }
 
@@ -2603,7 +2444,8 @@ pub async fn handle_stream_router_subscribe(
     };
     let route = route.clone();
 
-    // 5. Subscribe to 1-to-512 parse-once / compress-once shared upstream feed.
+    // 5. Subscribe directly to 1-to-512 single-hop `GrpcFanoutHub` (zero intermediate parser task,
+    //    zero-recompression zstd passthrough on shared feeds, lazy OnceLock parse-once demux).
     // For `geyser_filtered`, ALL filtered subscribers on this Pipe node share ONE canonical
     // firehose upstream subscription (`b"\0\0\0\0\0"`) and filter locally per subscriber!
     let is_filtered_geyser = feed_kind == "geyser_filtered";
@@ -2618,8 +2460,7 @@ pub async fn handle_stream_router_subscribe(
         max_feeds: 16,
         is_gateway: false,
     };
-    let mut shared_sub = match stream_router.subscribe_shared_feed(
-        &grpc_hub,
+    let mut upstream_sub = match grpc_hub.subscribe_with_limits(
         feed_key,
         route.clone(),
         upstream_path.clone(),
@@ -2630,6 +2471,7 @@ pub async fn handle_stream_router_subscribe(
         Ok(s) => s,
         Err(e) => return grpc_trailers_only_error(8, &e.to_string()),
     };
+    let _ip_guard = upstream_sub.take_ip_guard();
 
     let want_zstd = sub_req.want_zstd || header_accepts_zstd;
     let initial_filter = if is_filtered_geyser {
@@ -2640,18 +2482,19 @@ pub async fn handle_stream_router_subscribe(
         None
     };
 
-    // 6. Launch full-duplex bidi pump: zero-copy parse-once/compress-once fanout + O(tx_keys)
-    //    local Geyser demux + zero-delay burst coalescing + <0.1ms Ping/Pong + live FilterUpdate
-    //    + fraud-proof DeliveryReceipt enforcement.
+    // 6. Launch full-duplex bidi pump: single-hop zero-recompression fanout + O(tx_keys) local
+    //    Geyser demux + zero-delay burst coalescing + <0.1ms Ping/Pong + live FilterUpdate +
+    //    fraud-proof DeliveryReceipt enforcement.
     let (down_tx, down_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(
         DOWNSTREAM_CHANNEL_CAPACITY,
     );
     let node_pubkey_task = node_pubkey_hex.clone();
     tokio::spawn(async move {
         let session_guard = session_guard;
+        let _ip_guard = _ip_guard;
         let mut compiled_filter = initial_filter;
         let mut head_slot: u64 = 0;
-        let mut origin_lag_ms: i64 = 0;
+        let mut last_origin_ts_ms: i64 = 0;
         let mut sent_bytes: u64 = 0;
         let mut receipted_bytes: u64 = 0;
         let mut active_feed_id = format!("{}:{upstream_path}", route.route_id);
@@ -2676,6 +2519,11 @@ pub async fn handle_stream_router_subscribe(
                 match cmsg {
                     StreamClientMessage::Ping(ping) => {
                         let node_ts_ms = chrono::Utc::now().timestamp_millis();
+                        let origin_lag_ms = if last_origin_ts_ms > 0 {
+                            node_ts_ms.saturating_sub(last_origin_ts_ms).max(0)
+                        } else {
+                            0
+                        };
                         let pong = StreamServerMessage::Pong(PongMsg {
                             id: ping.id,
                             client_ts_ms: ping.client_ts_ms,
@@ -2744,7 +2592,7 @@ pub async fn handle_stream_router_subscribe(
                         break (16, "StreamSessionGrant expired".into());
                     }
                 }
-                ev = shared_sub.rx.recv() => {
+                ev = upstream_sub.rx.recv() => {
                     // Process this event and opportunistically coalesce any immediately queued
                     // burst frames into one <=64 KiB HTTP/2 DATA frame (0 delay when sparse!).
                     let mut first_chunk: Option<Bytes> = None;
@@ -2757,100 +2605,119 @@ pub async fn handle_stream_router_subscribe(
 
                     loop {
                         match current_ev {
-                            Ok(SharedStreamEvent::Message(prepared)) => {
-                                let wire_res = match prepared.as_ref() {
-                                    PreparedStreamMessage::Frame(sf) => {
-                                        if !sf.feed_id.is_empty() && active_feed_id != sf.feed_id {
-                                            active_feed_id = sf.feed_id.clone();
-                                        }
-                                        if sf.slot > head_slot {
-                                            head_slot = sf.slot;
-                                        }
-                                        origin_lag_ms = sf.origin_lag_ms;
-                                        if let Some(ref flt) = compiled_filter {
-                                            if !flt.matches_parsed(sf.geyser_meta()) {
-                                                None
-                                            } else {
-                                                Some(sf.wire_frame(true, want_zstd))
+                            Ok(GrpcFeedEvent::Frame(shared)) => {
+                                if shared.raw.len() >= 5 {
+                                    let Some(prepared) = shared.stream_prepared.get_or_init(|| {
+                                        scan_prepared_stream_message(
+                                            shared.raw.clone(),
+                                            shared.upstream_zstd.clone(),
+                                        )
+                                    }) else {
+                                        deferred_close = Some((
+                                            13,
+                                            "upstream emitted malformed StreamServerMessage".into(),
+                                        ));
+                                        break;
+                                    };
+                                    let wire_res = match prepared {
+                                        PreparedStreamMessage::Frame(sf) => {
+                                            let fid = sf.feed_id();
+                                            if !fid.is_empty() && active_feed_id != fid {
+                                                active_feed_id = fid.to_owned();
                                             }
-                                        } else {
-                                            Some(sf.wire_frame(false, want_zstd))
+                                            if sf.slot > head_slot {
+                                                head_slot = sf.slot;
+                                            }
+                                            if sf.origin_ts_ms > 0 {
+                                                last_origin_ts_ms = sf.origin_ts_ms;
+                                            }
+                                            if let Some(ref flt) = compiled_filter {
+                                                if !flt.matches_parsed(sf.geyser_meta()) {
+                                                    None
+                                                } else {
+                                                    Some(sf.wire_frame(true, want_zstd))
+                                                }
+                                            } else {
+                                                Some(sf.wire_frame(false, want_zstd))
+                                            }
                                         }
-                                    }
-                                    PreparedStreamMessage::SlotSummary {
-                                        raw_grpc_frame,
-                                        slot,
-                                        wire_zstd,
-                                    } => {
-                                        if *slot > head_slot {
-                                            head_slot = *slot;
+                                        PreparedStreamMessage::SlotSummary {
+                                            raw_grpc_frame,
+                                            slot,
+                                            wire_zstd,
+                                        } => {
+                                            if *slot > head_slot {
+                                                head_slot = *slot;
+                                            }
+                                            Some(PreparedStreamMessage::passthrough_wire_frame(
+                                                raw_grpc_frame,
+                                                wire_zstd,
+                                                want_zstd,
+                                            ))
                                         }
-                                        Some(PreparedStreamMessage::passthrough_wire_frame(
+                                        PreparedStreamMessage::Passthrough {
+                                            raw_grpc_frame,
+                                            wire_zstd,
+                                        } => Some(PreparedStreamMessage::passthrough_wire_frame(
                                             raw_grpc_frame,
                                             wire_zstd,
                                             want_zstd,
-                                        ))
-                                    }
-                                    PreparedStreamMessage::Passthrough {
-                                        raw_grpc_frame,
-                                        wire_zstd,
-                                    } => Some(PreparedStreamMessage::passthrough_wire_frame(
-                                        raw_grpc_frame,
-                                        wire_zstd,
-                                        want_zstd,
-                                    )),
-                                };
+                                        )),
+                                    };
 
-                                if let Some(res) = wire_res {
-                                    let wire_frame = match res {
-                                        Ok(w) => w,
-                                        Err(_) => {
-                                            deferred_close =
-                                                Some((13, "failed encoding downstream gRPC frame".into()));
+                                    if let Some(res) = wire_res {
+                                        let wire_frame = match res {
+                                            Ok(w) => w,
+                                            Err(_) => {
+                                                deferred_close = Some((
+                                                    13,
+                                                    "failed encoding downstream gRPC frame".into(),
+                                                ));
+                                                break;
+                                            }
+                                        };
+                                        let frame_bytes = wire_frame.len() as u64;
+                                        if !session_guard.try_add_bytes(frame_bytes, grant.max_bytes) {
+                                            deferred_fatal = Some((
+                                                8,
+                                                "StreamSessionGrant max_bytes quota exhausted".into(),
+                                                8,
+                                                "session byte quota exhausted".into(),
+                                            ));
                                             break;
                                         }
-                                    };
-                                    let frame_bytes = wire_frame.len() as u64;
-                                    if !session_guard.try_add_bytes(frame_bytes, grant.max_bytes) {
-                                        deferred_fatal = Some((
-                                            8,
-                                            "StreamSessionGrant max_bytes quota exhausted".into(),
-                                            8,
-                                            "session byte quota exhausted".into(),
-                                        ));
-                                        break;
-                                    }
-                                    let next_sent = sent_bytes.saturating_add(frame_bytes);
-                                    if next_sent.saturating_sub(receipted_bytes)
-                                        > UNRECEIPTED_GRACE_BYTES
-                                    {
-                                        deferred_fatal = Some((
-                                            7,
-                                            "missing client-countersigned DeliveryReceipt".into(),
-                                            7,
-                                            "missing DeliveryReceipt".into(),
-                                        ));
-                                        break;
-                                    }
-                                    sent_bytes = next_sent;
-                                    batch_bytes = batch_bytes.saturating_add(wire_frame.len());
-                                    batch_frames += 1;
+                                        let next_sent = sent_bytes.saturating_add(frame_bytes);
+                                        if next_sent.saturating_sub(receipted_bytes)
+                                            > UNRECEIPTED_GRACE_BYTES
+                                        {
+                                            deferred_fatal = Some((
+                                                7,
+                                                "missing client-countersigned DeliveryReceipt".into(),
+                                                7,
+                                                "missing DeliveryReceipt".into(),
+                                            ));
+                                            break;
+                                        }
+                                        sent_bytes = next_sent;
+                                        batch_bytes = batch_bytes.saturating_add(wire_frame.len());
+                                        batch_frames += 1;
 
-                                    if let Some(ref mut buf) = coalesced {
-                                        buf.extend_from_slice(&wire_frame);
-                                    } else if let Some(first) = first_chunk.take() {
-                                        let mut buf = BytesMut::with_capacity(
-                                            (first.len() + wire_frame.len()).max(4096),
-                                        );
-                                        buf.extend_from_slice(&first);
-                                        buf.extend_from_slice(&wire_frame);
-                                        coalesced = Some(buf);
-                                    } else {
-                                        first_chunk = Some(wire_frame);
+                                        if let Some(ref mut buf) = coalesced {
+                                            buf.extend_from_slice(&wire_frame);
+                                        } else if let Some(first) = first_chunk.take() {
+                                            let mut buf = BytesMut::with_capacity(
+                                                (first.len() + wire_frame.len()).max(4096),
+                                            );
+                                            buf.extend_from_slice(&first);
+                                            buf.extend_from_slice(&wire_frame);
+                                            coalesced = Some(buf);
+                                        } else {
+                                            first_chunk = Some(wire_frame);
+                                        }
                                     }
                                 }
                             }
-                            Ok(SharedStreamEvent::Closed {
+                            Ok(GrpcFeedEvent::Closed {
                                 grpc_status,
                                 message,
                             }) => {
@@ -2881,7 +2748,7 @@ pub async fn handle_stream_router_subscribe(
                         {
                             break;
                         }
-                        match shared_sub.rx.try_recv() {
+                        match upstream_sub.rx.try_recv() {
                             Ok(next) => current_ev = Ok(next),
                             Err(broadcast::error::TryRecvError::Empty) => break,
                             Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
@@ -2900,7 +2767,13 @@ pub async fn handle_stream_router_subscribe(
                         if !upload_limiter.try_acquire_now(batch_bytes) {
                             upload_limiter.acquire(batch_bytes).await;
                         }
-                        if down_tx.send(Ok(Frame::data(out_bytes))).await.is_err() {
+                        let frame_out = Ok(Frame::data(out_bytes));
+                        let sent = match down_tx.try_send(frame_out) {
+                            Ok(()) => true,
+                            Err(mpsc::error::TrySendError::Full(f)) => down_tx.send(f).await.is_ok(),
+                            Err(mpsc::error::TrySendError::Closed(_)) => false,
+                        };
+                        if !sent {
                             return;
                         }
                     }
@@ -3318,17 +3191,24 @@ mod tests {
                     origin_sig: vec![0xef; 64],
                     flags: init_flags,
                 };
-                let raw_grpc = encode_grpc_frame(&encode_stream_server_message(
-                    &StreamServerMessage::Frame(orig.clone()),
-                ));
-                let prepared = match scan_prepared_stream_message(raw_grpc.clone()).unwrap() {
-                    PreparedStreamMessage::Frame(f) => f,
-                    _ => panic!("expected PreparedStreamMessage::Frame"),
-                };
+                let encoded_pb =
+                    encode_stream_server_message(&StreamServerMessage::Frame(orig.clone()));
+                let raw_grpc = encode_grpc_frame(&encoded_pb);
+                let orig_zstd = encode_grpc_frame_maybe_zstd(&encoded_pb, true).unwrap();
+                let prepared =
+                    match scan_prepared_stream_message(raw_grpc.clone(), Some(orig_zstd.clone()))
+                        .unwrap()
+                    {
+                        PreparedStreamMessage::Frame(f) => f,
+                        _ => panic!("expected PreparedStreamMessage::Frame"),
+                    };
+                assert_eq!(prepared.feed_id(), orig.feed_id.as_str());
                 assert_eq!(prepared.payload(), orig.payload.as_slice());
 
                 // Unfiltered identity must be byte-for-byte identical to upstream canonical frame.
                 assert_eq!(prepared.wire_frame(false, false).unwrap(), raw_grpc);
+                // Unfiltered zstd must reuse upstream's exact compressed frame with zero re-compression!
+                assert_eq!(prepared.wire_frame(false, true).unwrap(), orig_zstd);
 
                 // Filtered identity must set FRAME_FLAG_FILTERED_SUBSET while keeping payload + sig identical.
                 let filtered_id = prepared.wire_frame(true, false).unwrap();

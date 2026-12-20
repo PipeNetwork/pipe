@@ -7,10 +7,12 @@
 //! - Live `update_filter(GeyserFilter)` without reconnecting
 //! - Automatic client-countersigned `DeliveryReceipt` reporting
 
-use crate::crypto::{EphemeralClientIdentity, OriginKeyCache};
+use crate::crypto::{
+    verify_server_message_slice_batched, CachedOriginKey, EphemeralClientIdentity, OriginKeyCache,
+};
 use crate::error::{Result, StreamError};
 use crate::proto::{
-    drain_grpc_server_messages_with_decompressor, encode_grpc_frame, encode_stream_client_message,
+    drain_grpc_server_messages_with_buffers, encode_grpc_frame, encode_stream_client_message,
     GeyserFilter, PingMsg, SignedFrame, SlotSummary, StreamClientMessage, StreamServerMessage,
     SubscribeRequest, HDR_STREAM_GRANT, STREAM_ROUTER_PATH,
 };
@@ -23,8 +25,8 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, RwLock};
@@ -32,6 +34,58 @@ use tokio_rustls::TlsConnector;
 
 const DEDUP_WINDOW_CAP: usize = 16_384;
 const INTERNAL_STREAM_CHANNEL_CAP: usize = 2048;
+const APP_EVENT_CHANNEL_CAP: usize = 4096;
+const PARALLEL_VERIFY_MIN_FRAMES: usize = 32;
+const PARALLEL_VERIFY_CHUNK_SIZE: usize = 32;
+const MAX_MERGED_VERIFY_BATCH: usize = 256;
+
+static ACTIVE_PARALLEL_VERIFY_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+fn parallel_verify_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(1))
+            .unwrap_or(0)
+            .min(7)
+    })
+}
+
+struct ParallelVerifyLease(usize);
+
+impl ParallelVerifyLease {
+    fn try_acquire(want: usize) -> Self {
+        let cap = parallel_verify_cap();
+        if want == 0 || cap == 0 {
+            return Self(0);
+        }
+        let mut cur = ACTIVE_PARALLEL_VERIFY_WORKERS.load(Ordering::Acquire);
+        loop {
+            let avail = cap.saturating_sub(cur);
+            if avail == 0 {
+                return Self(0);
+            }
+            let take = want.min(avail);
+            match ACTIVE_PARALLEL_VERIFY_WORKERS.compare_exchange_weak(
+                cur,
+                cur + take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Self(take),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ParallelVerifyLease {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            ACTIVE_PARALLEL_VERIFY_WORKERS.fetch_sub(self.0, Ordering::AcqRel);
+        }
+    }
+}
 const DEFAULT_RECEIPT_INTERVAL_BYTES: u64 = 1024 * 1024;
 const DEFAULT_RECEIPT_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -176,6 +230,7 @@ impl LiveNodeLink {
 
 enum NodeIncoming {
     Msg(StreamServerMessage, usize),
+    Batch(Vec<(StreamServerMessage, usize)>),
     Error(String),
     Closed(String),
 }
@@ -198,6 +253,30 @@ impl PipeStreamHandle {
     /// Receive the next cryptographically verified [`StreamEvent`] (`None` when stream ends).
     pub async fn next(&mut self) -> Option<StreamEvent> {
         self.rx.recv().await
+    }
+
+    /// Receive up to `max` cryptographically verified [`StreamEvent`]s: awaits the first event,
+    /// then drains up to `max - 1` immediately-ready queued events without blocking (zero added
+    /// latency on sparse frames, high throughput on leader shred bursts).
+    pub async fn next_batch(&mut self, out: &mut Vec<StreamEvent>, max: usize) -> usize {
+        if max == 0 {
+            return 0;
+        }
+        let Some(first) = self.rx.recv().await else {
+            return 0;
+        };
+        out.push(first);
+        let mut count = 1usize;
+        while count < max {
+            match self.rx.try_recv() {
+                Ok(ev) => {
+                    out.push(ev);
+                    count += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        count
     }
 
     /// Hot-update the edge-side local Yellowstone Geyser filter mid-stream with zero reconnect!
@@ -376,7 +455,7 @@ impl PipeSolanaStreamClient {
             dual_stream_active,
         ));
 
-        let (ev_tx, ev_rx) = mpsc::channel(INTERNAL_STREAM_CHANNEL_CAP);
+        let (ev_tx, ev_rx) = mpsc::channel(APP_EVENT_CHANNEL_CAP);
         let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
 
         let runner_cfg = self.cfg.clone();
@@ -536,20 +615,46 @@ async fn dial_and_probe_node(
         let mut buf = BytesMut::with_capacity(64 * 1024);
         let mut decoded = Vec::with_capacity(64);
         let mut zstd_dec: Option<zstd::bulk::Decompressor<'static>> = None;
+        let mut decomp_buf = Vec::with_capacity(16 * 1024);
         while let Some(frame_res) = resp_body.frame().await {
             match frame_res {
                 Ok(frame) => {
                     if let Some(data) = frame.data_ref() {
                         buf.extend_from_slice(data);
-                        match drain_grpc_server_messages_with_decompressor(
+                        match drain_grpc_server_messages_with_buffers(
                             &mut buf,
                             resp_zstd,
                             &mut zstd_dec,
+                            &mut decomp_buf,
                             &mut decoded,
                         ) {
                             Ok(()) => {
-                                for (m, wire_len) in decoded.drain(..) {
-                                    if msg_tx.send(NodeIncoming::Msg(m, wire_len)).await.is_err() {
+                                if decoded.len() == 1 {
+                                    let (m, wire_len) = decoded.pop().unwrap();
+                                    let ev = NodeIncoming::Msg(m, wire_len);
+                                    let sent = match msg_tx.try_send(ev) {
+                                        Ok(()) => true,
+                                        Err(mpsc::error::TrySendError::Full(ev)) => {
+                                            msg_tx.send(ev).await.is_ok()
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                                    };
+                                    if !sent {
+                                        conn_task.abort();
+                                        return;
+                                    }
+                                } else if !decoded.is_empty() {
+                                    let batch =
+                                        std::mem::replace(&mut decoded, Vec::with_capacity(64));
+                                    let ev = NodeIncoming::Batch(batch);
+                                    let sent = match msg_tx.try_send(ev) {
+                                        Ok(()) => true,
+                                        Err(mpsc::error::TrySendError::Full(ev)) => {
+                                            msg_tx.send(ev).await.is_ok()
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => false,
+                                    };
+                                    if !sent {
                                         conn_task.abort();
                                         return;
                                     }
@@ -607,6 +712,34 @@ async fn dial_and_probe_node(
                 head_slot = p.head_slot;
                 origin_lag_ms = p.origin_lag_ms.max(0) as u64;
                 break;
+            }
+            Ok(Some(NodeIncoming::Batch(items))) => {
+                let mut found_pong = false;
+                let mut remaining = Vec::with_capacity(items.len());
+                for (m, w) in items {
+                    match m {
+                        StreamServerMessage::Pong(p) if p.id == 1 && !found_pong => {
+                            edge_rtt_ms = ping_sent_at.elapsed().as_millis().max(1) as u64;
+                            head_slot = p.head_slot;
+                            origin_lag_ms = p.origin_lag_ms.max(0) as u64;
+                            found_pong = true;
+                        }
+                        StreamServerMessage::Frame(f) => {
+                            head_slot = head_slot.max(f.slot);
+                            remaining.push((StreamServerMessage::Frame(f), w));
+                        }
+                        other => remaining.push((other, w)),
+                    }
+                }
+                if !remaining.is_empty() {
+                    buffered_early.push(NodeIncoming::Batch(remaining));
+                }
+                if found_pong || buffered_early.len() >= 16 {
+                    if !found_pong {
+                        edge_rtt_ms = ping_sent_at.elapsed().as_millis().max(1) as u64;
+                    }
+                    break;
+                }
             }
             Ok(Some(NodeIncoming::Error(e))) => {
                 pump_task.abort();
@@ -893,7 +1026,57 @@ async fn run_stream_supervisor(
                                 }
                             }
                             Ok(false) => {
-                                // Downstream receiver dropped.
+                                primary.abort();
+                                if let Some(sb) = standby.take() { sb.abort(); }
+                                return;
+                            }
+                            Err(reason) => {
+                                failover_reason = Some(reason);
+                            }
+                        }
+                    }
+                    Some(NodeIncoming::Batch(mut batch)) => {
+                        let mut trailing_err: Option<String> = None;
+                        while batch.len() < MAX_MERGED_VERIFY_BATCH {
+                            match primary.rx_server.try_recv() {
+                                Ok(NodeIncoming::Msg(m, w)) => batch.push((m, w)),
+                                Ok(NodeIncoming::Batch(more)) => batch.extend(more),
+                                Ok(NodeIncoming::Error(e)) => {
+                                    trailing_err = Some(format!("primary error: {e}"));
+                                    break;
+                                }
+                                Ok(NodeIncoming::Closed(r)) => {
+                                    trailing_err = Some(format!("primary closed: {r}"));
+                                    break;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    trailing_err = Some("primary stream ended".into());
+                                    break;
+                                }
+                            }
+                        }
+                        match handle_node_batch(
+                            batch,
+                            &primary.node.node_pubkey,
+                            &mut primary_state,
+                            &mut key_cache,
+                            &mut sign_buf,
+                            canonical_monotonic,
+                            true,
+                            &mut dedup,
+                            &ev_tx,
+                            &stats,
+                        ).await {
+                            Ok(true) => {
+                                if send_receipt(&primary, &mut primary_state, &cached_session_id, false, false) {
+                                    stats.receipts_sent.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if let Some(err) = trailing_err {
+                                    failover_reason = Some(err);
+                                }
+                            }
+                            Ok(false) => {
                                 primary.abort();
                                 if let Some(sb) = standby.take() { sb.abort(); }
                                 return;
@@ -914,10 +1097,11 @@ async fn run_stream_supervisor(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(ref sb) = standby {
-                    match sb_item {
+                let mut drop_bad_standby = false;
+                if let Some(ref mut sb) = standby {
+                    let sb_res = match sb_item {
                         Some(NodeIncoming::Msg(msg, wire_len)) => {
-                            match handle_node_message(
+                            handle_node_message(
                                 msg,
                                 wire_len,
                                 &sb.node.node_pubkey,
@@ -929,46 +1113,73 @@ async fn run_stream_supervisor(
                                 &mut dedup,
                                 &ev_tx,
                                 &stats,
-                            ).await {
-                                Ok(true) => {
-                                    if send_receipt(sb, &mut standby_state, &cached_session_id, false, false) {
-                                        stats.receipts_sent.fetch_add(1, Ordering::Relaxed);
+                            ).await.map(|keep| (keep, false))
+                        }
+                        Some(NodeIncoming::Batch(mut batch)) => {
+                            let mut trailing_bad = false;
+                            while batch.len() < MAX_MERGED_VERIFY_BATCH {
+                                match sb.rx_server.try_recv() {
+                                    Ok(NodeIncoming::Msg(m, w)) => batch.push((m, w)),
+                                    Ok(NodeIncoming::Batch(more)) => batch.extend(more),
+                                    Ok(NodeIncoming::Error(_))
+                                    | Ok(NodeIncoming::Closed(_))
+                                    | Err(mpsc::error::TryRecvError::Disconnected) => {
+                                        trailing_bad = true;
+                                        break;
                                     }
-                                    // Anti-censorship / tip-freshness check: if standby's verified
-                                    // head_slot pulls significantly ahead of primary, promote standby!
-                                    if !dual_stream_active
-                                        && primary_state.head_slot > 0
-                                        && standby_state.head_slot
-                                            >= primary_state.head_slot.saturating_add(cfg.failover_lag_slots)
-                                    {
-                                        failover_reason = Some(format!(
-                                            "primary lagged behind standby (slot {} vs {})",
-                                            primary_state.head_slot, standby_state.head_slot
-                                        ));
-                                    }
-                                }
-                                Ok(false) => {
-                                    primary.abort();
-                                    if let Some(s) = standby.take() { s.abort(); }
-                                    return;
-                                }
-                                Err(_) => {
-                                    // Faulty standby: drop & penalize without disrupting primary!
-                                    if let Some(bad) = standby.take() {
-                                        penalized.insert(bad.node.node_pubkey.clone(), Instant::now());
-                                        bad.abort();
-                                        standby_state = NodeReceiptTracker::default();
-                                    }
+                                    Err(mpsc::error::TryRecvError::Empty) => break,
                                 }
                             }
+                            handle_node_batch(
+                                batch,
+                                &sb.node.node_pubkey,
+                                &mut standby_state,
+                                &mut key_cache,
+                                &mut sign_buf,
+                                canonical_monotonic,
+                                dual_stream_active,
+                                &mut dedup,
+                                &ev_tx,
+                                &stats,
+                            ).await.map(|keep| (keep, trailing_bad))
                         }
                         Some(NodeIncoming::Error(_)) | Some(NodeIncoming::Closed(_)) | None => {
-                            if let Some(bad) = standby.take() {
-                                penalized.insert(bad.node.node_pubkey.clone(), Instant::now());
-                                bad.abort();
-                                standby_state = NodeReceiptTracker::default();
+                            Err(String::new())
+                        }
+                    };
+                    match sb_res {
+                        Ok((true, trailing_bad)) => {
+                            if send_receipt(sb, &mut standby_state, &cached_session_id, false, false) {
+                                stats.receipts_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if !dual_stream_active
+                                && primary_state.head_slot > 0
+                                && standby_state.head_slot
+                                    >= primary_state.head_slot.saturating_add(cfg.failover_lag_slots)
+                            {
+                                failover_reason = Some(format!(
+                                    "primary lagged behind standby (slot {} vs {})",
+                                    primary_state.head_slot, standby_state.head_slot
+                                ));
+                            } else if trailing_bad {
+                                drop_bad_standby = true;
                             }
                         }
+                        Ok((false, _)) => {
+                            primary.abort();
+                            if let Some(s) = standby.take() { s.abort(); }
+                            return;
+                        }
+                        Err(_) => {
+                            drop_bad_standby = true;
+                        }
+                    }
+                }
+                if drop_bad_standby {
+                    if let Some(bad) = standby.take() {
+                        penalized.insert(bad.node.node_pubkey.clone(), Instant::now());
+                        bad.abort();
+                        standby_state = NodeReceiptTracker::default();
                     }
                 }
             }
@@ -1072,14 +1283,22 @@ async fn run_stream_supervisor(
     }
 }
 
+#[inline]
+async fn send_event_fast(ev_tx: &mpsc::Sender<StreamEvent>, event: StreamEvent) -> bool {
+    match ev_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(ev)) => ev_tx.send(ev).await.is_ok(),
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+/// Apply an ALREADY cryptographically verified message in strict sequence order.
 #[allow(clippy::too_many_arguments)]
-async fn handle_node_message(
+async fn apply_verified_message(
     msg: StreamServerMessage,
     wire_len: usize,
     node_pubkey: &str,
     node_state: &mut NodeReceiptTracker,
-    key_cache: &mut OriginKeyCache,
-    sign_buf: &mut Vec<u8>,
     canonical_monotonic: bool,
     emit_to_app: bool,
     dedup: &mut BoundedDedup,
@@ -1088,12 +1307,7 @@ async fn handle_node_message(
 ) -> std::result::Result<bool, String> {
     match msg {
         StreamServerMessage::Frame(frame) => {
-            // 1. Cryptographic origin Ed25519 signature verification (blocks rogue node tampering!).
-            key_cache
-                .verify_signed_frame(&frame, sign_buf)
-                .map_err(|e| format!("origin_sig verification failed: {e}"))?;
-
-            // 2. Strict monotonic `seq_no` censorship detection on shared canonical feeds!
+            // Strict monotonic `seq_no` censorship detection on shared canonical feeds!
             if canonical_monotonic {
                 if let Some(prev_seq) = node_state.last_canonical_seq {
                     if frame.seq_no != prev_seq.saturating_add(1) {
@@ -1121,29 +1335,28 @@ async fn handle_node_message(
                     .bytes_delivered
                     .fetch_add(wire_len as u64, Ordering::Relaxed);
                 stats.head_slot.fetch_max(frame.slot, Ordering::Relaxed);
-                return Ok(ev_tx
-                    .send(StreamEvent::Frame {
+                return Ok(send_event_fast(
+                    ev_tx,
+                    StreamEvent::Frame {
                         frame,
                         node_pubkey: node_pubkey.to_owned(),
-                    })
-                    .await
-                    .is_ok());
+                    },
+                )
+                .await);
             }
             Ok(true)
         }
         StreamServerMessage::SlotSummary(summary) => {
-            key_cache
-                .verify_slot_summary(&summary, sign_buf)
-                .map_err(|e| format!("SlotSummary origin_sig failed: {e}"))?;
             node_state.head_slot = node_state.head_slot.max(summary.slot);
             if emit_to_app {
-                return Ok(ev_tx
-                    .send(StreamEvent::SlotSummary {
+                return Ok(send_event_fast(
+                    ev_tx,
+                    StreamEvent::SlotSummary {
                         summary,
                         node_pubkey: node_pubkey.to_owned(),
-                    })
-                    .await
-                    .is_ok());
+                    },
+                )
+                .await);
             }
             Ok(true)
         }
@@ -1159,4 +1372,207 @@ async fn handle_node_message(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_node_message(
+    msg: StreamServerMessage,
+    wire_len: usize,
+    node_pubkey: &str,
+    node_state: &mut NodeReceiptTracker,
+    key_cache: &mut OriginKeyCache,
+    sign_buf: &mut Vec<u8>,
+    canonical_monotonic: bool,
+    emit_to_app: bool,
+    dedup: &mut BoundedDedup,
+    ev_tx: &mpsc::Sender<StreamEvent>,
+    stats: &Arc<StreamStatsInner>,
+) -> std::result::Result<bool, String> {
+    match &msg {
+        StreamServerMessage::Frame(frame) => {
+            key_cache
+                .verify_signed_frame(frame, sign_buf)
+                .map_err(|e| format!("origin_sig verification failed: {e}"))?;
+        }
+        StreamServerMessage::SlotSummary(summary) => {
+            key_cache
+                .verify_slot_summary(summary, sign_buf)
+                .map_err(|e| format!("SlotSummary origin_sig failed: {e}"))?;
+        }
+        StreamServerMessage::Pong(_) | StreamServerMessage::Error(_) => {}
+    }
+    apply_verified_message(
+        msg,
+        wire_len,
+        node_pubkey,
+        node_state,
+        canonical_monotonic,
+        emit_to_app,
+        dedup,
+        ev_tx,
+        stats,
+    )
+    .await
+}
+
+/// Process a batch of decoded server messages using single-key 128-bit randomized Ed25519
+/// multi-scalar batch verification (and adaptive multi-core chunking when spare CPU cores are
+/// available), strictly preserving original frame ordering and exact first-failing-frame failover.
+#[allow(clippy::too_many_arguments)]
+async fn handle_node_batch(
+    batch: Vec<(StreamServerMessage, usize)>,
+    node_pubkey: &str,
+    node_state: &mut NodeReceiptTracker,
+    key_cache: &mut OriginKeyCache,
+    sign_buf: &mut Vec<u8>,
+    canonical_monotonic: bool,
+    emit_to_app: bool,
+    dedup: &mut BoundedDedup,
+    ev_tx: &mpsc::Sender<StreamEvent>,
+    stats: &Arc<StreamStatsInner>,
+) -> std::result::Result<bool, String> {
+    let total = batch.len();
+    let verifiable = batch
+        .iter()
+        .filter(|(m, _)| {
+            matches!(
+                m,
+                StreamServerMessage::Frame(_) | StreamServerMessage::SlotSummary(_)
+            )
+        })
+        .count();
+
+    if verifiable < 4 {
+        for (msg, wire_len) in batch {
+            if !handle_node_message(
+                msg,
+                wire_len,
+                node_pubkey,
+                node_state,
+                key_cache,
+                sign_buf,
+                canonical_monotonic,
+                emit_to_app,
+                dedup,
+                ev_tx,
+                stats,
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    // Pre-resolve cached non-weak origin keys + Curve25519 points (~15 ns/frame).
+    let mut keys: Vec<Option<std::result::Result<CachedOriginKey, String>>> =
+        Vec::with_capacity(total);
+    for (msg, _) in &batch {
+        match msg {
+            StreamServerMessage::Frame(f) => {
+                keys.push(Some(
+                    key_cache
+                        .resolve_key(&f.origin_pubkey)
+                        .map_err(|e| e.to_string()),
+                ));
+            }
+            StreamServerMessage::SlotSummary(s) => {
+                keys.push(Some(
+                    key_cache
+                        .resolve_key(&s.origin_pubkey)
+                        .map_err(|e| e.to_string()),
+                ));
+            }
+            StreamServerMessage::Pong(_) | StreamServerMessage::Error(_) => keys.push(None),
+        }
+    }
+
+    let want_workers = if verifiable >= PARALLEL_VERIFY_MIN_FRAMES {
+        (verifiable / PARALLEL_VERIFY_CHUNK_SIZE).saturating_sub(1)
+    } else {
+        0
+    };
+    let lease = ParallelVerifyLease::try_acquire(want_workers);
+
+    let (owned_batch, first_err) = if lease.0 == 0 {
+        // Inline single-core multi-scalar batch verification (zero Arc / zero spawn!).
+        let err = verify_server_message_slice_batched(&batch, &keys, 0, total, sign_buf);
+        (batch, err)
+    } else {
+        let chunks = lease.0 + 1;
+        let chunk_size = total.div_ceil(chunks);
+        let batch_arc = Arc::new(batch);
+        let keys_arc = Arc::new(keys);
+
+        let mut handles = Vec::with_capacity(lease.0);
+        for c in 1..chunks {
+            let start = c * chunk_size;
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk_size).min(total);
+            let b = Arc::clone(&batch_arc);
+            let k = Arc::clone(&keys_arc);
+            handles.push(tokio::spawn(async move {
+                let mut local_buf = Vec::with_capacity(256);
+                verify_server_message_slice_batched(&b, &k, start, end, &mut local_buf)
+            }));
+        }
+
+        let mut err = verify_server_message_slice_batched(
+            &batch_arc,
+            &keys_arc,
+            0,
+            chunk_size.min(total),
+            sign_buf,
+        );
+        for h in handles {
+            match h.await {
+                Ok(Some((idx, reason))) => {
+                    if err.as_ref().is_none_or(|(cur, _)| idx < *cur) {
+                        err = Some((idx, reason));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let join_err = format!("parallel verification task panicked: {e}");
+                    if err.is_none() {
+                        err = Some((0, join_err));
+                    }
+                }
+            }
+        }
+        drop(lease);
+        drop(keys_arc);
+
+        let owned = match Arc::try_unwrap(batch_arc) {
+            Ok(b) => b,
+            Err(_) => unreachable!("all parallel verify workers joined before unwrap"),
+        };
+        (owned, err)
+    };
+
+    let valid_prefix = first_err.as_ref().map_or(total, |(idx, _)| *idx);
+    for (msg, wire_len) in owned_batch.into_iter().take(valid_prefix) {
+        if !apply_verified_message(
+            msg,
+            wire_len,
+            node_pubkey,
+            node_state,
+            canonical_monotonic,
+            emit_to_app,
+            dedup,
+            ev_tx,
+            stats,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
+    }
+    if let Some((_, reason)) = first_err {
+        return Err(reason);
+    }
+    Ok(true)
 }
