@@ -212,7 +212,7 @@ async fn spawn_signed_origin_server(
                             let mut prev_slot = 0u64;
                             let mut slot_count = 0u32;
                             // Loop continuously emitting payloads so late subscribers & live FilterUpdate see frames!
-                            for round in 0u64..40 {
+                            for round in 0u64..500 {
                                 for (slot_offset, body) in pls.iter() {
                                     let slot = 400_000_000 + round * 10 + *slot_offset;
                                     if prev_slot > 0 && slot > prev_slot && slot_count > 0 {
@@ -262,6 +262,53 @@ async fn spawn_signed_origin_server(
                 let _ = H2ServerBuilder::new(TokioExecutor::new())
                     .serve_connection(TokioIo::new(stream), svc)
                     .await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// Transparent TCP proxy adding deterministic synthetic RTT during the initial probe window
+/// so multi-node racing tests are 100% immune to CI VM scheduling jitter across OSes.
+async fn spawn_delayed_tcp_proxy(
+    target: SocketAddr,
+    rtt_delay: Duration,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await else {
+                    return;
+                };
+                let _ = inbound.set_nodelay(true);
+                let _ = outbound.set_nodelay(true);
+                let (mut ri, mut wi) = inbound.split();
+                let (mut ro, mut wo) = outbound.split();
+                let start = Instant::now();
+                let c2s = async {
+                    let mut buf = [0u8; 16 * 1024];
+                    while let Ok(n) = tokio::io::AsyncReadExt::read(&mut ri, &mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if start.elapsed() < Duration::from_millis(600) {
+                            tokio::time::sleep(rtt_delay).await;
+                        }
+                        if tokio::io::AsyncWriteExt::write_all(&mut wo, &buf[..n])
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                let s2c = tokio::io::copy(&mut ro, &mut wi);
+                tokio::select! {
+                    _ = c2s => {}
+                    _ = s2c => {}
+                }
             });
         }
     });
@@ -738,13 +785,14 @@ async fn spawn_rogue_edge_node(
                             std::result::Result<Frame<Bytes>, std::convert::Infallible>,
                         >(16);
                         tokio::spawn(async move {
-                            // Answer Ping immediately with 0ms lag so this rogue node wins startup race!
+                            // Answer Ping immediately with 0ms lag & high head_slot so this rogue
+                            // node deterministically wins the startup race!
                             let pong =
                                 StreamServerMessage::Pong(pipe_edge::stream_router::PongMsg {
                                     id: 1,
                                     client_ts_ms: chrono::Utc::now().timestamp_millis(),
                                     node_ts_ms: chrono::Utc::now().timestamp_millis(),
-                                    head_slot: 400_000_005,
+                                    head_slot: 999_000_000,
                                     origin_lag_ms: 0,
                                 });
                             let _ = tx
@@ -752,9 +800,11 @@ async fn spawn_rogue_edge_node(
                                     &encode_stream_server_message(&pong),
                                 ))))
                                 .await;
-                            // Drain first frame(s) briefly.
+                            // Wait briefly so the client completes its startup race with rogue as
+                            // primary and honest as warm standby before injecting the fault.
                             let _ =
-                                tokio::time::timeout(Duration::from_millis(40), body.frame()).await;
+                                tokio::time::timeout(Duration::from_millis(80), body.frame()).await;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
 
                             let feed_id =
                                 "solana-shreds:/shredstream.ShredstreamProxy/SubscribeEntries";
@@ -861,7 +911,9 @@ async fn e2e_rogue_tampered_frame_and_censored_seq_gap_trigger_instant_hot_failo
         }],
     )
     .await;
-    let honest_port = honest_node.local_addr().port();
+    let (honest_proxy_addr, _honest_proxy_task) =
+        spawn_delayed_tcp_proxy(honest_node.local_addr(), Duration::from_millis(80)).await;
+    let honest_port = honest_proxy_addr.port();
 
     for (case_name, tamper_sig) in [("tampered_origin_sig", true), ("censored_seq_gap", false)] {
         let rogue_key = SigningKey::from_bytes(if tamper_sig { &[0x44; 32] } else { &[0x45; 32] });
