@@ -256,11 +256,16 @@ mod tests {
     #[test]
     fn rejects_unreviewed_writes_and_unexpected_parameters() {
         assert!(build("createTopup", &[], &[]).is_err());
-        assert!(build("createComputeVm", &[], &[]).is_err());
-        assert!(build("listComputeVms", &[], &["limit=101".into()]).is_err());
-        assert!(build("listComputeVms", &[], &["url=https://evil.invalid".into()]).is_err());
-        assert!(build("getComputeVm", &["id=..".into()], &[]).is_err());
-        assert!(build("listComputeVms", &[], &["limit=10".into()]).is_ok());
+        assert!(build("createHostingSite", &[], &[]).is_err());
+        assert!(build("storageBucketsList", &[], &["limit=101".into()]).is_err());
+        assert!(build(
+            "storageBucketsList",
+            &[],
+            &["url=https://evil.invalid".into()]
+        )
+        .is_err());
+        assert!(build("storageBucketAudit", &["id=..".into()], &[]).is_err());
+        assert!(build("storageBucketsList", &[], &["limit=10".into()]).is_ok());
         for id in [
             "storage.auth",
             "storage.put_cache",

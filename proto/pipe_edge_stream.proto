@@ -56,6 +56,10 @@ message SubscribeRequest {
   bool want_zstd = 6;
   // 0 = primary stream, 1 = standby / active-active dual-stream secondary.
   uint32 stream_slot = 7;
+  // Optional customer sBPF program ID bound to this StreamSessionGrant.
+  string program_id = 8;
+  // Optional expected SHA-256 hex digest of the customer sBPF program ELF.
+  string program_sha256 = 9;
 }
 
 message FilterUpdate {
@@ -94,6 +98,12 @@ message DeliveryReceipt {
   int64 ts_ms = 7;
   // 64-byte Ed25519 signature by the ephemeral mTLS client private key.
   bytes client_sig = 8;
+  // Cumulative sBPF compute units consumed for this session (informational telemetry).
+  uint64 program_cu_used = 9;
+  // Cumulative source frames suppressed by the stream program (DROP verdict).
+  uint64 frames_dropped = 10;
+  // Cumulative custom ProgramFrames emitted by the stream program (EMIT verdict).
+  uint64 frames_emitted = 11;
 }
 
 message StreamServerMessage {
@@ -102,6 +112,8 @@ message StreamServerMessage {
     Pong pong = 2;
     SlotSummary slot_summary = 3;
     StreamError error = 4;
+    ProgramFrame program_frame = 5;
+    ProgramLogEvent program_log = 6;
   }
 }
 
@@ -146,4 +158,32 @@ message StreamError {
   uint32 code = 1;
   string message = 2;
   bool fatal = 3;
+}
+
+// Custom transformed frame emitted by a customer sBPF program (verdict = EMIT).
+// Distinctly signed by the executing Pipe Edge node (never conflated with origin_sig):
+//   "pipe-edge-program-frame-v1\n" || program_id || "\n" || program_sha256 || "\n" ||
+//   feed_id || "\n" || source_slot_be8 || source_seq_be8 || cu_used_be8 ||
+//   node_ts_ms_be8 || sha256(payload)
+message ProgramFrame {
+  string program_id = 1;
+  string program_sha256 = 2;
+  string feed_id = 3;
+  uint64 source_slot = 4;
+  uint64 source_seq_no = 5;
+  uint64 cu_used = 6;
+  int64 node_ts_ms = 7;
+  bytes payload = 8;
+  string node_pubkey = 9;
+  bytes node_sig = 10;
+}
+
+// Inline bounded log/diagnostic event from a customer sBPF stream program.
+message ProgramLogEvent {
+  string program_id = 1;
+  uint64 source_slot = 2;
+  uint64 cu_used = 3;
+  uint32 verdict = 4; // 0=PASS, 1=DROP, 2=EMIT, 3=ERROR
+  repeated string logs = 5;
+  string error = 6;
 }

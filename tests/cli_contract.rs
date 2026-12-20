@@ -267,7 +267,7 @@ async fn executable_browser_login_encrypts_secrets() {
         .and(header("content-type","application/x-www-form-urlencoded"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_code":"pcli_d_test","user_code":"BCDFG-HJKLM","verification_uri":"https://pipe.network/cli/authorize","verification_uri_complete":"https://pipe.network/cli/authorize?user_code=BCDFG-HJKLM","expires_in":600,"interval":5}))).expect(1).mount(&server).await;
     Mock::given(method("POST")).and(path("/v1/cli/auth/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token":format!("pcli_a_{}","a".repeat(64)),"refresh_token":format!("pcli_r_{}","b".repeat(128)),"token_type":"Bearer","scope":"account.read billing.read compute.read durable.read hosting.read kv.read org.read storage.read usage.read","account_id":null,"owner_wallet":"c".repeat(64),"session_id":Uuid::new_v4(),"expires_in":900,"refresh_expires_in":2592000}))).expect(1).mount(&server).await;
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token":format!("pcli_a_{}","a".repeat(64)),"refresh_token":format!("pcli_r_{}","b".repeat(128)),"token_type":"Bearer","scope":"account.read billing.read durable.read hosting.read kv.read org.read storage.read usage.read","account_id":null,"owner_wallet":"c".repeat(64),"session_id":Uuid::new_v4(),"expires_in":900,"refresh_expires_in":2592000}))).expect(1).mount(&server).await;
     let result = pipe(root.path(), &["auth", "login", "--no-browser"]);
     assert!(
         result.status.success(),
@@ -277,20 +277,36 @@ async fn executable_browser_login_encrypts_secrets() {
     assert!(!String::from_utf8_lossy(&result.stdout).contains("pcli_a_"));
     assert!(!String::from_utf8_lossy(&result.stderr).contains("pcli_r_"));
     Mock::given(method("GET"))
-        .and(path("/v1/compute/vms"))
+        .and(path("/v1/cli/context"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "principal": {
+                "owner_wallet": "c".repeat(64),
+                "account_id": null,
+                "credential_id": Uuid::nil(),
+                "credential_kind": "session",
+                "account_access": true,
+                "organizations": [],
+                "resources": [],
+                "scopes": ["hosting.read"]
+            },
+            "contexts": [],
+            "storage": { "endpoint": "https://gw-001.pipedev.network", "region": "us-east-1" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/hosting/sites"))
         .and(header(
             "authorization",
             format!("Bearer pcli_a_{}", "a".repeat(64)),
         ))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"vms":[],"next_cursor":null,"features":features()})),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sites":[]})))
         .expect(1)
         .mount(&server)
         .await;
     assert_eq!(
-        success(pipe(root.path(), &["compute", "vms", "list"]))["vms"],
+        success(pipe(root.path(), &["hosting", "sites", "list"]))["sites"],
         json!([])
     );
     let bytes = std::fs::read(root.path().join("state/secrets.json")).unwrap();
@@ -373,7 +389,7 @@ async fn executable_headless_login_uses_private_machine_key_without_password() {
             "access_token":format!("pcli_a_{}", "a".repeat(64)),
             "refresh_token":format!("pcli_r_{}", "b".repeat(128)),
             "token_type":"Bearer",
-            "scope":"account.read billing.read compute.read durable.read hosting.read kv.read org.read storage.read usage.read",
+            "scope":"account.read billing.read durable.read hosting.read kv.read org.read storage.read usage.read",
             "account_id":null,
             "owner_wallet":"c".repeat(64),
             "session_id":session_id,
@@ -491,7 +507,7 @@ async fn executable_headless_login_uses_private_machine_key_without_password() {
             "access_token":format!("pcli_a_{}", "d".repeat(64)),
             "refresh_token":format!("pcli_r_{}", "e".repeat(128)),
             "token_type":"Bearer",
-            "scope":"account.read billing.read compute.read durable.read hosting.read kv.read org.read storage.read usage.read",
+            "scope":"account.read billing.read durable.read hosting.read kv.read org.read storage.read usage.read",
             "account_id":null,
             "owner_wallet":"c".repeat(64),
             "session_id":session_id,
@@ -548,71 +564,6 @@ fn executable_output_and_unavailable_secret_store_fail_closed() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("PIPE_CLI_SECRET_PASSWORD"));
 }
 
-fn features() -> Value {
-    json!({"stage":"test","customer_launch_ready":false,"billing":"test","inference_mode":"external","hi_image_support":false,"disk_encryption":false,"tenant_network_isolation":false,"backups":false,"delete_destroys_disk":true})
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn executable_compute_confirmation_and_unknown_outcome_are_recoverable() {
-    let root = tempfile::tempdir().unwrap();
-    let server = MockServer::start().await;
-    success(pipe(
-        root.path(),
-        &[
-            "profile",
-            "create",
-            "fixture",
-            "--control-api-url",
-            &server.uri(),
-        ],
-    ));
-    success(pipe(root.path(), &["profile", "use", "fixture"]));
-    let vm = Uuid::new_v4().to_string();
-    let request = Uuid::new_v4().to_string();
-    Mock::given(path(format!("/v1/compute/vms/{vm}")))
-        .respond_with(ResponseTemplate::new(503))
-        .expect(0)
-        .mount(&server)
-        .await;
-    let denied = pipe(
-        root.path(),
-        &["compute", "vms", "delete", &vm, "--no-input"],
-    );
-    assert!(!denied.status.success());
-    Mock::given(path("/v1/cli/context")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"principal":{"owner_wallet":"owner","account_id":null,"credential_id":Uuid::nil(),"credential_kind":"session","account_access":true,"organizations":[],"resources":[],"scopes":["compute.write"]},"contexts":[],"storage":{"endpoint":"https://gw-001.pipedev.network","region":"us-east-1"}}))).mount(&server).await;
-    Mock::given(method("POST"))
-        .and(path(format!("/v1/compute/vms/{vm}/start")))
-        .and(header("idempotency-key", &request))
-        .respond_with(ResponseTemplate::new(503))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let unknown = pipe(
-        root.path(),
-        &[
-            "compute",
-            "vms",
-            "start",
-            &vm,
-            "--request-id",
-            &request,
-            "--no-input",
-            "--output",
-            "json",
-        ],
-    );
-    assert_eq!(unknown.status.code(), Some(8));
-    let document: Value = serde_json::from_slice(&unknown.stdout).unwrap();
-    assert_eq!(document["schema_version"], 1);
-    assert_eq!(document["result"]["error"]["code"], "unknown_outcome");
-    assert!(document["result"]["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains(&request));
-    let journal = success(pipe(root.path(), &["compute", "requests"]));
-    assert_eq!(journal["requests"][&request]["state"], "unknown");
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn executable_platform_wallet_validates_signature_and_grants() {
     let root = tempfile::tempdir().unwrap();
@@ -638,7 +589,7 @@ async fn executable_platform_wallet_validates_signature_and_grants() {
     .unwrap();
     let id = Uuid::new_v4();
     let now = chrono::Utc::now().timestamp();
-    let scope = "compute.read compute.write";
+    let scope = "hosting.read hosting.write";
     let message = format!("Pipe Platform authorization\ndomain: pipe-cli-v3\nmesh: {}\naction: wallet_login\nowner: {owner}\naccount: null\nscopes: {scope}\nclient: pipe-cli\ndevice: \"Pipe CLI\"\nnonce: {}\nissued_at: {now}\nexpires_at: {}\n",Uuid::new_v4(),"b".repeat(64),now+300);
     Mock::given(method("POST")).and(path("/v1/cli/auth/wallet/challenge"))
         .and(body_partial_json(json!({"wallet":owner,"scope":scope,"device_label":"Pipe CLI"})))

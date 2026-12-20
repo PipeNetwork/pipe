@@ -159,17 +159,17 @@ mod tests {
     #[test]
     fn signatures_bind_every_grant_and_cannot_cross_domains() {
         let now = chrono::Utc::now().timestamp() as u64;
-        let scope = "compute.read storage.read";
+        let scope = "hosting.read storage.read";
         let label = "test device";
         let owner = "a".repeat(64);
         let mut c = Challenge {challenge_id: Uuid::new_v4(), owner_wallet: owner.clone(), account_id: None,
             scope: scope.into(), message: format!("Pipe Platform authorization\ndomain: pipe-cli-v3\nmesh: {}\naction: wallet_login\nowner: {owner}\naccount: null\nscopes: {scope}\nclient: pipe-cli\ndevice: {}\nnonce: {}\nissued_at: {now}\nexpires_at: {}\n", Uuid::new_v4(), json!(label), "b".repeat(64), now+300), issued_at: now, expires_at: now+300};
-        validate(&c, &owner, "storage.read compute.read storage.read", label).unwrap();
+        validate(&c, &owner, "storage.read hosting.read storage.read", label).unwrap();
         let original = c.message.clone();
         for (from, to) in [
             ("pipe-cli-v3", "pipe-cli"),
             ("wallet_login", "transfer"),
-            ("compute.read", "compute.write"),
+            ("hosting.read", "hosting.write"),
             ("account: null", "account: \"other\""),
             ("client: pipe-cli", "client: website"),
         ] {
@@ -177,7 +177,7 @@ mod tests {
             assert!(validate(&c, &owner, scope, label).is_err(), "{from}");
         }
         c.message = original;
-        assert!(validate(&c, &owner, "compute.write", label).is_err());
+        assert!(validate(&c, &owner, "hosting.write", label).is_err());
         assert!(validate(&c, &owner, scope, "different device").is_err());
         c.expires_at += 1;
         assert!(validate(&c, &owner, scope, label).is_err());

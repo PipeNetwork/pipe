@@ -82,6 +82,18 @@ pub struct StreamSessionGrant {
     pub dual_stream: bool,
     pub issued_at_ms: i64,
     pub expires_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_max_cu: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_max_map_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_config_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_owner_scope: Option<String>,
     pub witness_id: String,
     pub public_key_hex: String,
     pub signature_hex: String,
@@ -91,7 +103,7 @@ pub struct StreamSessionGrant {
 
 impl StreamSessionGrant {
     pub fn canonical_signing_message(&self) -> String {
-        format!(
+        let base = format!(
             "{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
             STREAM_GRANT_SIGNING_DOMAIN,
             self.v,
@@ -104,6 +116,19 @@ impl StreamSessionGrant {
             self.dual_stream,
             self.issued_at_ms,
             self.expires_at_ms,
+        );
+        if self.program_id.is_none() && self.program_sha256.is_none() {
+            return base;
+        }
+        let cfg_raw = self.program_config_b64.as_deref().unwrap_or("");
+        let cfg_hash = hex::encode(Sha256::digest(cfg_raw.as_bytes()));
+        format!(
+            "{base}\nprog\n{}\n{}\n{}\n{}\n{}\n{cfg_hash}",
+            self.program_id.as_deref().unwrap_or(""),
+            self.program_sha256.as_deref().unwrap_or(""),
+            self.program_max_cu.unwrap_or(0),
+            self.program_max_map_bytes.unwrap_or(0),
+            self.program_owner_scope.as_deref().unwrap_or(""),
         )
     }
 
@@ -198,6 +223,43 @@ impl StreamSessionGrant {
             return Err(EdgeError::Rejected(
                 "StreamSessionGrant does not authorize this Pipe Edge node".into(),
             ));
+        }
+
+        if self.program_id.is_some() || self.program_sha256.is_some() {
+            let pid = self
+                .program_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .ok_or_else(|| {
+                    EdgeError::Rejected("StreamSessionGrant missing program_id".into())
+                })?;
+            let _ = pid;
+            let sha = self
+                .program_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    EdgeError::Rejected("StreamSessionGrant invalid program_sha256".into())
+                })?;
+            let _ = sha;
+            if let Some(ref cfg_b64) = self.program_config_b64 {
+                if !cfg_b64.is_empty() {
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(cfg_b64.trim())
+                        .map_err(|_| {
+                            EdgeError::Rejected(
+                                "StreamSessionGrant invalid program_config_b64".into(),
+                            )
+                        })?;
+                    if decoded.len() > pipe_sbpf::MAX_CONFIG_BYTES {
+                        return Err(EdgeError::Rejected(
+                            "StreamSessionGrant program config exceeds 8 KiB cap".into(),
+                        ));
+                    }
+                }
+            }
         }
 
         let pk_norm = self.public_key_hex.trim().to_ascii_lowercase();
@@ -372,6 +434,8 @@ pub struct SubscribeRequest {
     pub from_slot: u64,
     pub want_zstd: bool,
     pub stream_slot: u32,
+    pub program_id: String,
+    pub program_sha256: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -655,6 +719,8 @@ pub fn encode_stream_client_message(msg: &StreamClientMessage) -> Vec<u8> {
             pb_push_u64(&mut sub, 5, s.from_slot);
             pb_push_bool(&mut sub, 6, s.want_zstd);
             pb_push_u32(&mut sub, 7, s.stream_slot);
+            pb_push_bytes(&mut sub, 8, s.program_id.as_bytes());
+            pb_push_bytes(&mut sub, 9, s.program_sha256.as_bytes());
             pb_push_submsg(&mut out, 1, &sub);
         }
         StreamClientMessage::FilterUpdate(f) => {
@@ -726,6 +792,21 @@ pub fn decode_stream_client_message(data: &[u8]) -> Result<StreamClientMessage> 
                         (5, 0) => req.from_slot = pb_read_varint(sub, &mut sp)?,
                         (6, 0) => req.want_zstd = pb_read_varint(sub, &mut sp)? != 0,
                         (7, 0) => req.stream_slot = pb_read_varint(sub, &mut sp)? as u32,
+                        (8, 2) => {
+                            req.program_id = std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                .map_err(|_| {
+                                    EdgeError::Rejected("invalid UTF-8 program_id".into())
+                                })?
+                                .to_owned();
+                        }
+                        (9, 2) => {
+                            req.program_sha256 =
+                                std::str::from_utf8(pb_read_len_delim(sub, &mut sp)?)
+                                    .map_err(|_| {
+                                        EdgeError::Rejected("invalid UTF-8 program_sha256".into())
+                                    })?
+                                    .to_owned();
+                        }
                         _ => pb_skip_field(sub, &mut sp, swt)?,
                     }
                 }
@@ -1596,7 +1677,9 @@ pub(crate) struct PreparedSignedFrame {
     feed_id_start: usize,
     feed_id_end: usize,
     slot: u64,
+    seq_no: u64,
     origin_ts_ms: i64,
+    payload_kind: u32,
     existing_flags: u32,
     /// Byte offsets within `raw_grpc_frame` of outer field 1 (`SignedFrame`) and its payload.
     field1_start: usize,
@@ -1778,7 +1861,9 @@ pub(crate) fn scan_prepared_stream_message(
             feed_id_start: usize,
             feed_id_end: usize,
             slot: u64,
+            seq_no: u64,
             origin_ts_ms: i64,
+            payload_kind: u32,
             existing_flags: u32,
             field1_start: usize,
             sub_start: usize,
@@ -1809,7 +1894,9 @@ pub(crate) fn scan_prepared_stream_message(
                 let mut feed_id_start = 5 + sub_start_pb;
                 let mut feed_id_end = 5 + sub_start_pb;
                 let mut slot = 0u64;
+                let mut seq_no = 0u64;
                 let mut origin_ts_ms = 0i64;
+                let mut payload_kind = 0u32;
                 let mut existing_flags = 0u32;
                 let mut payload_start = 5 + sub_start_pb;
                 let mut payload_end = 5 + sub_start_pb;
@@ -1828,13 +1915,9 @@ pub(crate) fn scan_prepared_stream_message(
                             feed_id_end = 5 + sub_start_pb + fend;
                         }
                         (2, 0) => slot = pb_read_varint(sub, &mut sp).ok()?,
-                        (3, 0) => {
-                            let _ = pb_read_varint(sub, &mut sp).ok()?;
-                        }
+                        (3, 0) => seq_no = pb_read_varint(sub, &mut sp).ok()?,
                         (4, 0) => origin_ts_ms = pb_read_varint(sub, &mut sp).ok()? as i64,
-                        (5, 0) => {
-                            let _ = pb_read_varint(sub, &mut sp).ok()?;
-                        }
+                        (5, 0) => payload_kind = pb_read_varint(sub, &mut sp).ok()? as u32,
                         (6, 2) => {
                             let plen = pb_read_varint(sub, &mut sp).ok()? as usize;
                             let pstart = sp;
@@ -1858,7 +1941,9 @@ pub(crate) fn scan_prepared_stream_message(
                     feed_id_start,
                     feed_id_end,
                     slot,
+                    seq_no,
                     origin_ts_ms,
+                    payload_kind,
                     existing_flags,
                     field1_start: 5 + field_start,
                     sub_start: 5 + sub_start_pb,
@@ -1923,7 +2008,9 @@ pub(crate) fn scan_prepared_stream_message(
             feed_id_start,
             feed_id_end,
             slot,
+            seq_no,
             origin_ts_ms,
+            payload_kind,
             existing_flags,
             field1_start,
             sub_start,
@@ -1935,7 +2022,9 @@ pub(crate) fn scan_prepared_stream_message(
             feed_id_start,
             feed_id_end,
             slot,
+            seq_no,
             origin_ts_ms,
+            payload_kind,
             existing_flags,
             field1_start,
             sub_start,
@@ -1973,6 +2062,16 @@ pub struct VerifiedReceiptDto {
     pub bytes_received: u64,
     pub ts_ms: i64,
     pub client_sig_hex: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub program_cu_used: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub frames_dropped: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub frames_emitted: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Default)]
@@ -1980,7 +2079,12 @@ struct SessionUsage {
     active_streams: u32,
     bytes_sent: Arc<AtomicU64>,
     expires_at_ms: i64,
+    program_cu_used: Arc<AtomicU64>,
+    frames_dropped: Arc<AtomicU64>,
+    frames_emitted: Arc<AtomicU64>,
 }
+
+pub type EdgeSbpfHandle = (Arc<pipe_sbpf::SbpfRuntime>, Arc<pipe_sbpf::LazyElfLoader>);
 
 pub struct StreamRouterState {
     sessions: Mutex<HashMap<String, SessionUsage>>,
@@ -1992,6 +2096,7 @@ pub struct StreamRouterState {
     node_key: Arc<SigningKey>,
     http: reqwest::Client,
     flush_notify: tokio::sync::Notify,
+    sbpf: Mutex<Option<EdgeSbpfHandle>>,
 }
 
 impl StreamRouterState {
@@ -2025,6 +2130,7 @@ impl StreamRouterState {
             node_key,
             http,
             flush_notify: tokio::sync::Notify::new(),
+            sbpf: Mutex::new(None),
         });
         if !state.api_url.is_empty() {
             let bg = Arc::clone(&state);
@@ -2048,6 +2154,56 @@ impl StreamRouterState {
             });
         }
         state
+    }
+
+    pub fn set_sbpf(
+        &self,
+        runtime: Arc<pipe_sbpf::SbpfRuntime>,
+        loader: Arc<pipe_sbpf::LazyElfLoader>,
+    ) {
+        let mut guard = self.sbpf.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((runtime, loader));
+    }
+
+    pub fn sbpf(&self) -> Option<EdgeSbpfHandle> {
+        self.sbpf.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn node_key(&self) -> Arc<SigningKey> {
+        self.node_key.clone()
+    }
+
+    pub fn record_session_program_counters(
+        &self,
+        session_id: &str,
+        cu_used: u64,
+        dropped: u64,
+        emitted: u64,
+    ) {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = map.get(session_id) {
+            if cu_used > 0 {
+                u.program_cu_used.fetch_add(cu_used, Ordering::Relaxed);
+            }
+            if dropped > 0 {
+                u.frames_dropped.fetch_add(dropped, Ordering::Relaxed);
+            }
+            if emitted > 0 {
+                u.frames_emitted.fetch_add(emitted, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn session_program_counters(&self, session_id: &str) -> (u64, u64, u64) {
+        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get(session_id) {
+            Some(u) => (
+                u.program_cu_used.load(Ordering::Relaxed),
+                u.frames_dropped.load(Ordering::Relaxed),
+                u.frames_emitted.load(Ordering::Relaxed),
+            ),
+            None => (0, 0, 0),
+        }
     }
 
     pub fn active_stream_count(&self) -> u64 {
@@ -2079,6 +2235,9 @@ impl StreamRouterState {
                 active_streams: 0,
                 bytes_sent: Arc::new(AtomicU64::new(0)),
                 expires_at_ms,
+                program_cu_used: Arc::new(AtomicU64::new(0)),
+                frames_dropped: Arc::new(AtomicU64::new(0)),
+                frames_emitted: Arc::new(AtomicU64::new(0)),
             });
         entry.expires_at_ms = entry.expires_at_ms.max(expires_at_ms);
         if entry.active_streams >= max_streams {
@@ -2434,6 +2593,75 @@ pub async fn handle_stream_router_subscribe(
             &format!("feed_kind '{feed_kind}' is not permitted by StreamSessionGrant"),
         );
     }
+
+    // Optional customer sBPF stream filter/transform program bound by the Witness-signed grant.
+    let active_program = if let Some(pid) = grant.program_id.as_deref() {
+        let sha = grant
+            .program_sha256
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !sub_req.program_id.is_empty() && sub_req.program_id != pid {
+            return grpc_trailers_only_error(
+                7,
+                "SubscribeRequest.program_id does not match StreamSessionGrant",
+            );
+        }
+        if !sub_req.program_sha256.is_empty() && !sub_req.program_sha256.eq_ignore_ascii_case(&sha)
+        {
+            return grpc_trailers_only_error(
+                7,
+                "SubscribeRequest.program_sha256 does not match StreamSessionGrant",
+            );
+        }
+        let Some((sbpf_rt, sbpf_loader)) = stream_router.sbpf() else {
+            return grpc_trailers_only_error(
+                12,
+                "sBPF stream runtime is not enabled on this Pipe Edge node",
+            );
+        };
+        if let Err(e) = sbpf_loader.ensure_loaded(&sha).await {
+            return grpc_trailers_only_error(
+                14,
+                &format!("failed loading sBPF program {sha}: {e}"),
+            );
+        }
+        let config_bytes = match grant.program_config_b64.as_deref() {
+            Some(b64) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let max_cu = grant
+            .program_max_cu
+            .unwrap_or(pipe_sbpf::DEFAULT_STREAM_FRAME_CU)
+            .clamp(1, pipe_sbpf::MAX_STREAM_FRAME_CU);
+        let max_map_bytes = grant
+            .program_max_map_bytes
+            .unwrap_or(0)
+            .min(pipe_sbpf::MAX_PROGRAM_MAP_BYTES);
+        let scope_key = format!(
+            "{}:{}",
+            grant.program_owner_scope.as_deref().unwrap_or("anon"),
+            pid
+        );
+        Some(ActiveStreamProgram {
+            runtime: sbpf_rt,
+            program_id: pid.to_owned(),
+            program_sha256: sha,
+            scope_key,
+            config: config_bytes,
+            limits: pipe_sbpf::SbpfLimits::for_stream(max_cu, max_map_bytes, true),
+        })
+    } else {
+        if !sub_req.program_id.is_empty() || !sub_req.program_sha256.is_empty() {
+            return grpc_trailers_only_error(
+                7,
+                "SubscribeRequest requested a program not authorized by StreamSessionGrant",
+            );
+        }
+        None
+    };
     let Some((route, upstream_path)) =
         resolve_stream_route(&policy, &feed_kind, &sub_req.upstream_path)
     else {
@@ -2631,14 +2859,40 @@ pub async fn handle_stream_router_subscribe(
                                             if sf.origin_ts_ms > 0 {
                                                 last_origin_ts_ms = sf.origin_ts_ms;
                                             }
-                                            if let Some(ref flt) = compiled_filter {
-                                                if !flt.matches_parsed(sf.geyser_meta()) {
-                                                    None
-                                                } else {
-                                                    Some(sf.wire_frame(true, want_zstd))
+                                            let filtered_match = if let Some(ref flt) = compiled_filter {
+                                                flt.matches_parsed(sf.geyser_meta())
+                                            } else {
+                                                true
+                                            };
+                                            if !filtered_match {
+                                                None
+                                            } else if let Some(ref prog) = active_program {
+                                                let outcome = run_active_stream_program(
+                                                    prog,
+                                                    &stream_router.node_key(),
+                                                    &node_pubkey_task,
+                                                    fid,
+                                                    sf,
+                                                    want_zstd,
+                                                );
+                                                stream_router.record_session_program_counters(
+                                                    &grant.session_id,
+                                                    outcome.cu_used,
+                                                    outcome.dropped,
+                                                    outcome.emitted,
+                                                );
+                                                if let Some(log_frame) = outcome.log_frame {
+                                                    let _ = down_tx.try_send(Ok(Frame::data(log_frame)));
+                                                }
+                                                match outcome.frame_action {
+                                                    ProgramFrameAction::Pass => {
+                                                        Some(sf.wire_frame(compiled_filter.is_some(), want_zstd))
+                                                    }
+                                                    ProgramFrameAction::Drop => None,
+                                                    ProgramFrameAction::Emit(wire) => Some(Ok(wire)),
                                                 }
                                             } else {
-                                                Some(sf.wire_frame(false, want_zstd))
+                                                Some(sf.wire_frame(compiled_filter.is_some(), want_zstd))
                                             }
                                         }
                                         PreparedStreamMessage::SlotSummary {
@@ -2854,6 +3108,8 @@ fn verify_and_record_receipt(
     if verify_ed25519_strict_bytes(tls_client_pubkey, &sig_arr, msg.as_bytes()).is_err() {
         return false;
     }
+    let (program_cu_used, frames_dropped, frames_emitted) =
+        state.session_program_counters(&r.session_id.to_ascii_lowercase());
     state.record_verified_receipt(VerifiedReceiptDto {
         session_id: r.session_id.to_ascii_lowercase(),
         node_pubkey: r.node_pubkey.to_ascii_lowercase(),
@@ -2863,6 +3119,9 @@ fn verify_and_record_receipt(
         bytes_received: r.bytes_received,
         ts_ms: r.ts_ms,
         client_sig_hex: hex::encode(&r.client_sig),
+        program_cu_used,
+        frames_dropped,
+        frames_emitted,
     });
     true
 }
@@ -2929,6 +3188,159 @@ async fn read_next_client_message(
     }
 }
 
+struct ActiveStreamProgram {
+    runtime: Arc<pipe_sbpf::SbpfRuntime>,
+    program_id: String,
+    program_sha256: String,
+    scope_key: String,
+    config: Vec<u8>,
+    limits: pipe_sbpf::SbpfLimits,
+}
+
+enum ProgramFrameAction {
+    Pass,
+    Drop,
+    Emit(Bytes),
+}
+
+struct StreamProgramOutcome {
+    frame_action: ProgramFrameAction,
+    log_frame: Option<Bytes>,
+    cu_used: u64,
+    dropped: u64,
+    emitted: u64,
+}
+
+fn run_active_stream_program(
+    prog: &ActiveStreamProgram,
+    node_key: &SigningKey,
+    node_pubkey_hex: &str,
+    feed_id: &str,
+    sf: &PreparedSignedFrame,
+    want_zstd: bool,
+) -> StreamProgramOutcome {
+    let meta = pipe_sbpf::StreamInputMeta {
+        slot: sf.slot,
+        seq_no: sf.seq_no,
+        origin_ts_ms: sf.origin_ts_ms,
+        payload_kind: sf.payload_kind,
+        frame_flags: sf.existing_flags,
+        feed_id,
+    };
+    let res = prog.runtime.execute_stream_frame_sync(
+        &prog.program_sha256,
+        &prog.scope_key,
+        &prog.config,
+        &meta,
+        sf.payload(),
+        &prog.limits,
+    );
+    match res {
+        Ok(exec) => {
+            let (verdict_code, action, dropped, emitted, err_msg) = match exec.verdict {
+                pipe_sbpf::StreamVerdict::Pass => {
+                    (0u32, ProgramFrameAction::Pass, 0, 0, String::new())
+                }
+                pipe_sbpf::StreamVerdict::Drop => {
+                    (1u32, ProgramFrameAction::Drop, 1, 0, String::new())
+                }
+                pipe_sbpf::StreamVerdict::Emit(bytes) => {
+                    let node_ts_ms = chrono::Utc::now().timestamp_millis();
+                    let payload = bytes.to_vec();
+                    let sig_msg = pipe_solana_grpc::crypto::stream_program_frame_signing_bytes(
+                        &prog.program_id,
+                        &prog.program_sha256,
+                        feed_id,
+                        sf.slot,
+                        sf.seq_no,
+                        exec.cu_used,
+                        node_ts_ms,
+                        &payload,
+                    );
+                    use ed25519_dalek::Signer as _;
+                    let node_sig = node_key.sign(&sig_msg).to_bytes().to_vec();
+                    let pf = pipe_solana_grpc::proto::ProgramFrame {
+                        program_id: prog.program_id.clone(),
+                        program_sha256: prog.program_sha256.clone(),
+                        feed_id: feed_id.to_owned(),
+                        source_slot: sf.slot,
+                        source_seq_no: sf.seq_no,
+                        cu_used: exec.cu_used,
+                        node_ts_ms,
+                        payload,
+                        node_pubkey: node_pubkey_hex.to_owned(),
+                        node_sig,
+                    };
+                    let encoded = pipe_solana_grpc::proto::encode_stream_server_message(
+                        &pipe_solana_grpc::proto::StreamServerMessage::ProgramFrame(pf),
+                    );
+                    match encode_grpc_frame_maybe_zstd(&encoded, want_zstd) {
+                        Ok(wire) => (2u32, ProgramFrameAction::Emit(wire), 0, 1, String::new()),
+                        Err(e) => (
+                            3u32,
+                            ProgramFrameAction::Drop,
+                            1,
+                            0,
+                            format!("encode ProgramFrame failed: {e}"),
+                        ),
+                    }
+                }
+                pipe_sbpf::StreamVerdict::Error(code) => (
+                    3u32,
+                    ProgramFrameAction::Drop,
+                    1,
+                    0,
+                    format!("program exited with error code {code}"),
+                ),
+            };
+            let log_frame = if !exec.logs.is_empty() || !err_msg.is_empty() {
+                let ev = pipe_solana_grpc::proto::ProgramLogEvent {
+                    program_id: prog.program_id.clone(),
+                    source_slot: sf.slot,
+                    cu_used: exec.cu_used,
+                    verdict: verdict_code,
+                    logs: exec.logs,
+                    error: err_msg,
+                };
+                let encoded = pipe_solana_grpc::proto::encode_stream_server_message(
+                    &pipe_solana_grpc::proto::StreamServerMessage::ProgramLog(ev),
+                );
+                encode_grpc_frame_maybe_zstd(&encoded, want_zstd).ok()
+            } else {
+                None
+            };
+            StreamProgramOutcome {
+                frame_action: action,
+                log_frame,
+                cu_used: exec.cu_used,
+                dropped,
+                emitted,
+            }
+        }
+        Err(e) => {
+            let ev = pipe_solana_grpc::proto::ProgramLogEvent {
+                program_id: prog.program_id.clone(),
+                source_slot: sf.slot,
+                cu_used: 0,
+                verdict: 3,
+                logs: Vec::new(),
+                error: e.to_string(),
+            };
+            let encoded = pipe_solana_grpc::proto::encode_stream_server_message(
+                &pipe_solana_grpc::proto::StreamServerMessage::ProgramLog(ev),
+            );
+            let log_frame = encode_grpc_frame_maybe_zstd(&encoded, want_zstd).ok();
+            StreamProgramOutcome {
+                frame_action: ProgramFrameAction::Drop,
+                log_frame,
+                cu_used: 0,
+                dropped: 1,
+                emitted: 0,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2958,6 +3370,12 @@ mod tests {
             dual_stream: true,
             issued_at_ms,
             expires_at_ms,
+            program_id: None,
+            program_sha256: None,
+            program_max_cu: None,
+            program_max_map_bytes: None,
+            program_config_b64: None,
+            program_owner_scope: None,
             witness_id: "w-1".into(),
             public_key_hex: hex::encode(witness_key.verifying_key().to_bytes()),
             signature_hex: String::new(),
@@ -3136,6 +3554,8 @@ mod tests {
             from_slot: 400_123_456,
             want_zstd: true,
             stream_slot: 1,
+            program_id: String::new(),
+            program_sha256: String::new(),
         });
         assert_eq!(
             decode_stream_client_message(&encode_stream_client_message(&sub)).unwrap(),
@@ -3275,5 +3695,162 @@ mod tests {
             ..Default::default()
         });
         assert!(!miss.matches_parsed(&parsed));
+    }
+
+    #[test]
+    fn stream_grant_backward_compat_and_program_binding_tamper_rejection() {
+        use ed25519_dalek::Signer as _;
+        let witness = SigningKey::from_bytes(&[0x11; 32]);
+        let witness_pk = hex::encode(witness.verifying_key().to_bytes());
+        let client_pk = hex::encode(
+            SigningKey::from_bytes(&[0x22; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let node_pk = hex::encode(
+            SigningKey::from_bytes(&[0x33; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        let mut g = StreamSessionGrant {
+            v: 1,
+            session_id: "sess_abc123".into(),
+            client_pubkey: client_pk.clone(),
+            allowed_nodes: vec![node_pk.clone()],
+            allowed_feeds: vec!["shredstream".into()],
+            max_streams: 2,
+            max_bytes: 1024 * 1024,
+            dual_stream: false,
+            issued_at_ms: now_ms - 1000,
+            expires_at_ms: now_ms + 60_000,
+            program_id: None,
+            program_sha256: None,
+            program_max_cu: None,
+            program_max_map_bytes: None,
+            program_config_b64: None,
+            program_owner_scope: None,
+            witness_id: "w1".into(),
+            public_key_hex: witness_pk.clone(),
+            signature_hex: String::new(),
+            pq_signature: None,
+        };
+        let legacy_expected = format!(
+            "{}1\nsess_abc123\n{client_pk}\n{node_pk}\nshredstream\n2\n1048576\nfalse\n{}\n{}",
+            STREAM_GRANT_SIGNING_DOMAIN, g.issued_at_ms, g.expires_at_ms
+        );
+        assert_eq!(g.canonical_signing_message(), legacy_expected);
+
+        g.program_id = Some("prog-1".into());
+        g.program_sha256 = Some("ab".repeat(32));
+        g.program_max_cu = Some(500_000);
+        g.program_max_map_bytes = Some(1024);
+        g.program_config_b64 = Some(base64::engine::general_purpose::STANDARD.encode(b"cfg"));
+        g.program_owner_scope = Some("cd".repeat(32));
+        let msg = g.canonical_signing_message();
+        assert_ne!(msg, legacy_expected);
+        g.signature_hex = hex::encode(witness.sign(msg.as_bytes()).to_bytes());
+        let ks = TrustedWitnessKeySet::explicit(&[witness_pk]);
+        g.verify_offline(&client_pk, &node_pk, &ks, &[], false, now_ms)
+            .expect("program-bound grant must verify");
+
+        let mut tampered_cu = g.clone();
+        tampered_cu.program_max_cu = Some(1_000_000);
+        assert!(tampered_cu
+            .verify_offline(&client_pk, &node_pk, &ks, &[], false, now_ms)
+            .is_err());
+
+        let mut tampered_cfg = g;
+        tampered_cfg.program_config_b64 =
+            Some(base64::engine::general_purpose::STANDARD.encode(b"evil"));
+        assert!(tampered_cfg
+            .verify_offline(&client_pk, &node_pk, &ks, &[], false, now_ms)
+            .is_err());
+    }
+
+    #[test]
+    fn stream_sbpf_pass_drop_and_emit_node_sig_roundtrip() {
+        let elf = include_bytes!("../../pipe-sbpf/tests/fixtures/stream_filter.so");
+        let rt =
+            Arc::new(pipe_sbpf::SbpfRuntime::new(pipe_sbpf::NodeSbpfBudget::default()).unwrap());
+        let sha = rt.load_module(elf).unwrap();
+        let node_key = SigningKey::from_bytes(&[0x77; 32]);
+        let node_pk = hex::encode(node_key.verifying_key().to_bytes());
+
+        let prog = ActiveStreamProgram {
+            runtime: rt,
+            program_id: "stream-filter-test".into(),
+            program_sha256: sha,
+            scope_key: "owner:stream-filter-test".into(),
+            config: Vec::new(),
+            limits: pipe_sbpf::SbpfLimits::for_stream(500_000, 0, true),
+        };
+
+        let make_frame = |feed_id: &str, payload: &[u8]| {
+            let encoded = pipe_solana_grpc::proto::encode_stream_server_message(
+                &pipe_solana_grpc::proto::StreamServerMessage::Frame(
+                    pipe_solana_grpc::proto::SignedFrame {
+                        feed_id: feed_id.into(),
+                        slot: 123,
+                        seq_no: 7,
+                        origin_ts_ms: 9999,
+                        payload_kind: PAYLOAD_KIND_SHRED,
+                        payload: payload.to_vec(),
+                        origin_pubkey: "aa".repeat(32),
+                        origin_sig: vec![0x42; 64],
+                        flags: 0,
+                    },
+                ),
+            );
+            let raw = encode_grpc_frame(&encoded);
+            match scan_prepared_stream_message(raw, None).unwrap() {
+                PreparedStreamMessage::Frame(f) => f,
+                _ => panic!("expected frame"),
+            }
+        };
+
+        // Golden Lean `stream_filter.so` expects 4-byte feed_id "feed":
+        // 'd' -> DROP, 'e' -> EMIT "lean-emit", anything else -> PASS (origin_sig untouched).
+        let sf_pass = make_frame("feed", b"pass-payload");
+        let out_pass =
+            run_active_stream_program(&prog, &node_key, &node_pk, "feed", &sf_pass, false);
+        assert!(matches!(out_pass.frame_action, ProgramFrameAction::Pass));
+        assert!(out_pass.cu_used > 0);
+        assert_eq!(out_pass.dropped, 0);
+        assert_eq!(out_pass.emitted, 0);
+
+        let sf_drop = make_frame("feed", b"drop-payload");
+        let out_drop =
+            run_active_stream_program(&prog, &node_key, &node_pk, "feed", &sf_drop, false);
+        assert!(matches!(out_drop.frame_action, ProgramFrameAction::Drop));
+        assert_eq!(out_drop.dropped, 1);
+
+        let sf_emit = make_frame("feed", b"emit-payload");
+        let out_emit =
+            run_active_stream_program(&prog, &node_key, &node_pk, "feed", &sf_emit, false);
+        assert_eq!(out_emit.emitted, 1);
+        match out_emit.frame_action {
+            ProgramFrameAction::Emit(wire) => {
+                assert!(wire.len() > 5);
+                let decoded =
+                    pipe_solana_grpc::proto::decode_stream_server_message(&wire[5..]).unwrap();
+                match decoded {
+                    pipe_solana_grpc::proto::StreamServerMessage::ProgramFrame(mut pf) => {
+                        assert_eq!(pf.payload, b"lean-emit");
+                        assert_eq!(pf.program_id, prog.program_id);
+                        pipe_solana_grpc::crypto::verify_program_frame_node_sig(&pf, &node_pk)
+                            .expect("emitted ProgramFrame node signature must verify");
+                        pf.payload.push(0xff);
+                        assert!(pipe_solana_grpc::crypto::verify_program_frame_node_sig(
+                            &pf, &node_pk
+                        )
+                        .is_err());
+                    }
+                    other => panic!("expected ProgramFrame, got {other:?}"),
+                }
+            }
+            _ => panic!("expected Emit verdict"),
+        }
     }
 }

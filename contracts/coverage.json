@@ -584,42 +584,6 @@
     {
       "advanced_access": false,
       "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms create",
-      "conditional_cli_scopes": {
-        "paidPlan": [
-          "billing.write"
-        ]
-      },
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "POST",
-      "operation_id": "createComputeVm",
-      "path": "/v1/compute/vms",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.write"
-      ],
-      "retry_policy": "resume-exact-idempotency-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": false,
-      "allowed_cli_credential_kinds": [],
       "command": "pipe durable credentials create",
       "conditional_cli_scopes": {},
       "credentials": [
@@ -935,38 +899,6 @@
     {
       "advanced_access": false,
       "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms delete",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "DELETE",
-      "operation_id": "deleteComputeVm",
-      "path": "/v1/compute/vms/{id}",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.write"
-      ],
-      "retry_policy": "resume-exact-idempotency-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": false,
-      "allowed_cli_credential_kinds": [],
       "command": "pipe hosting domains delete",
       "conditional_cli_scopes": {},
       "credentials": [
@@ -1163,134 +1095,6 @@
       "retry_policy": "resume-exact-idempotency-only",
       "service": "control-plane",
       "verification_fixture": "durable::tests::platform_cli_real_storage_workflow; CLI durable_tests; scripts/test-customer-durable.py"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute operations",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "getComputeOperation",
-      "path": "/v1/compute/operations/{id}",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute pricing",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "getComputePricing",
-      "path": "/v1/compute/pricing",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute usage",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "getComputeUsage",
-      "path": "/v1/compute/vms/{id}/usage",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms get",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "getComputeVm",
-      "path": "/v1/compute/vms/{id}",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
     },
     {
       "advanced_access": true,
@@ -1780,134 +1584,6 @@
       "retry_policy": "managed-billing-journal-recovery",
       "service": "control-plane",
       "verification_fixture": "pipenetwork::billing::tests::platform_cli_billing_hosted_replay_and_sandbox_settlement; CLI billing_workflows tests"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute flavors",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "listComputeFlavors",
-      "path": "/v1/compute/flavors",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute images",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "listComputeImages",
-      "path": "/v1/compute/images",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute projects",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "listComputeProjects",
-      "path": "/v1/compute/projects",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": true,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms list",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "GET",
-      "operation_id": "listComputeVms",
-      "path": "/v1/compute/vms",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.read"
-      ],
-      "retry_policy": "read-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
     },
     {
       "advanced_access": true,
@@ -4349,38 +4025,6 @@
     {
       "advanced_access": false,
       "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms reboot",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "POST",
-      "operation_id": "rebootComputeVm",
-      "path": "/v1/compute/vms/{id}/reboot",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.write"
-      ],
-      "retry_policy": "resume-exact-idempotency-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": false,
-      "allowed_cli_credential_kinds": [],
       "command": "pipe hosting account register",
       "conditional_cli_scopes": {},
       "credentials": [
@@ -4540,70 +4184,6 @@
       "retry_policy": "resume-exact-idempotency-only",
       "service": "control-plane",
       "verification_fixture": "kv::tests::platform_cli_executable_kv_management_recovery; scripts/test-kv-workflow.py; pipe-transports tests/kv.rs"
-    },
-    {
-      "advanced_access": false,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms start",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "POST",
-      "operation_id": "startComputeVm",
-      "path": "/v1/compute/vms/{id}/start",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.write"
-      ],
-      "retry_policy": "resume-exact-idempotency-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
-    },
-    {
-      "advanced_access": false,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms stop",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "POST",
-      "operation_id": "stopComputeVm",
-      "path": "/v1/compute/vms/{id}/stop",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.write"
-      ],
-      "retry_policy": "resume-exact-idempotency-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
     },
     {
       "advanced_access": true,
@@ -5198,39 +4778,6 @@
       "retry_policy": "managed-workflow-only",
       "service": "control-plane",
       "verification_fixture": "baseline cargo test"
-    },
-    {
-      "advanced_access": false,
-      "allowed_cli_credential_kinds": [],
-      "command": "pipe compute vms billing",
-      "conditional_cli_scopes": {},
-      "credentials": [
-        {
-          "customerSession": [],
-          "websiteBff": []
-        },
-        {
-          "platformCliBearer": []
-        }
-      ],
-      "disposition": "dedicated",
-      "feature_conditions": {
-        "admission": "Healthy admitted host and enabled image required for provisioning",
-        "schema": "pipe_compute",
-        "unavailableStatus": 503
-      },
-      "implementation_status": "implemented",
-      "method": "POST",
-      "operation_id": "updateComputeBilling",
-      "path": "/v1/compute/vms/{id}/billing",
-      "reason": "Typed requests, contract validation, account-bound durable idempotency, bounded pagination and operation waiting.",
-      "required_cli_scopes": [
-        "compute.write",
-        "billing.write"
-      ],
-      "retry_policy": "resume-exact-idempotency-only",
-      "service": "control-plane",
-      "verification_fixture": "compute::tests::platform_cli_executable_wallet_and_vm_lifecycle; CLI compute_tests; pipe-transports openssh fixture"
     },
     {
       "advanced_access": false,
@@ -6852,7 +6399,7 @@
   ],
   "release_ready": true,
   "specifications": {
-    "control-plane": "48fb67f745821973d52da02fe0d08413d5d6aec9315eaf70b8011e628493dcd6",
+    "control-plane": "27f88fe46ca10fee114066d04f4dd283bc580cf239173d54950412f973112f76",
     "s3": "1d53803829ef98b34eb77d17c7500dd8319c5761e9d1d9e4e7491bfb5b6421d2",
     "storage": "2ff1f9b9e2914e91023eef77214da7d3c4769fb0d4065cb9a56998bf0f95c1e9"
   },

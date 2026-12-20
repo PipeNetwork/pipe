@@ -99,12 +99,12 @@ pub async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Resu
 /// Stable process statuses: usage=2, authentication=3, authorization=4,
 /// unavailable=5, conflict=6, transport=7, other=1.
 #[derive(Debug, thiserror::Error)]
-#[error("outcome unknown for request {request_id}; run pipe compute resume {request_id} --yes; do not create a replacement request")]
+#[error("outcome unknown for request {request_id}; resume it with --yes; do not create a replacement request")]
 pub struct UnknownOutcome {
     pub request_id: uuid::Uuid,
 }
 #[derive(Debug, thiserror::Error)]
-#[error("deadline reached for operation {operation_id}; server work may continue; inspect pipe compute operations {operation_id}")]
+#[error("deadline reached for operation {operation_id}; server work may continue")]
 pub struct WaitTimeout {
     pub operation_id: uuid::Uuid,
 }

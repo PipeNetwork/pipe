@@ -1,0 +1,26 @@
+[package]
+name = "pipe-sbpf"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Isolated userspace sBPF (solana-sbpf) runtime for paid customer HTTP and Solana stream programs on Pipe nodes"
+
+[dependencies]
+blake3 = "1"
+bytes = "1"
+ed25519-dalek = "2"
+hex = "0.4"
+pipe-bittorrent = { path = "../pipe-bittorrent" }
+pipe-pq = { path = "../pipe-pq" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+solana-sbpf = { version = "=0.32.0", default-features = false }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"

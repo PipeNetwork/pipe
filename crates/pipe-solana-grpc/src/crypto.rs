@@ -3,7 +3,9 @@
 //! Ed25519 signature verification.
 
 use crate::error::{Result, StreamError};
-use crate::proto::{DeliveryReceiptMsg, SignedFrame, SlotSummary, StreamServerMessage};
+use crate::proto::{
+    DeliveryReceiptMsg, ProgramFrame, SignedFrame, SlotSummary, StreamServerMessage,
+};
 use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
@@ -21,6 +23,7 @@ pub const STREAM_POP_SIGNING_DOMAIN: &str = "pipe-solana-stream-pop-v1\n";
 pub const STREAM_RECEIPT_SIGNING_DOMAIN: &str = "pipe-edge-stream-receipt-v1\n";
 pub const STREAM_FRAME_SIGNING_DOMAIN: &str = "pipe-edge-stream-frame-v1\n";
 pub const STREAM_SLOT_SUMMARY_SIGNING_DOMAIN: &str = "pipe-edge-stream-slot-v1\n";
+pub const STREAM_PROGRAM_FRAME_SIGNING_DOMAIN: &str = "pipe-edge-program-frame-v1\n";
 
 /// Ephemeral in-memory Ed25519 keypair + self-signed TLS 1.3 mTLS client certificate.
 ///
@@ -103,6 +106,9 @@ impl EphemeralClientIdentity {
             bytes_received,
             ts_ms,
             client_sig: sig,
+            program_cu_used: 0,
+            frames_dropped: 0,
+            frames_emitted: 0,
         }
     }
 
@@ -207,6 +213,64 @@ pub fn stream_slot_summary_signing_bytes_into(
     out.extend_from_slice(&last_seq_no.to_be_bytes());
     out.extend_from_slice(&total_items.to_be_bytes());
     out.extend_from_slice(items_root);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_program_frame_signing_bytes(
+    program_id: &str,
+    program_sha256: &str,
+    feed_id: &str,
+    source_slot: u64,
+    source_seq_no: u64,
+    cu_used: u64,
+    node_ts_ms: i64,
+    payload: &[u8],
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let hash: [u8; 32] = Sha256::digest(payload).into();
+    let mut out = Vec::with_capacity(128 + program_id.len() + program_sha256.len() + feed_id.len());
+    out.extend_from_slice(STREAM_PROGRAM_FRAME_SIGNING_DOMAIN.as_bytes());
+    out.extend_from_slice(program_id.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(program_sha256.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(feed_id.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(&source_slot.to_be_bytes());
+    out.extend_from_slice(&source_seq_no.to_be_bytes());
+    out.extend_from_slice(&cu_used.to_be_bytes());
+    out.extend_from_slice(&node_ts_ms.to_be_bytes());
+    out.extend_from_slice(&hash);
+    out
+}
+
+pub fn verify_program_frame_node_sig(
+    pf: &ProgramFrame,
+    expected_node_pubkey_hex: &str,
+) -> Result<()> {
+    let expected = expected_node_pubkey_hex.trim().to_ascii_lowercase();
+    if pf.node_pubkey.trim().to_ascii_lowercase() != expected {
+        return Err(StreamError::Integrity(
+            "ProgramFrame node_pubkey mismatch".into(),
+        ));
+    }
+    let pk = parse_hex32(&expected)?;
+    let sig: [u8; 64] = pf
+        .node_sig
+        .as_slice()
+        .try_into()
+        .map_err(|_| StreamError::Integrity("ProgramFrame node_sig must be 64 bytes".into()))?;
+    let msg = stream_program_frame_signing_bytes(
+        &pf.program_id,
+        &pf.program_sha256,
+        &pf.feed_id,
+        pf.source_slot,
+        pf.source_seq_no,
+        pf.cu_used,
+        pf.node_ts_ms,
+        &pf.payload,
+    );
+    verify_ed25519_strict(&pk, &sig, &msg)
 }
 
 pub fn stream_slot_summary_signing_bytes(
@@ -410,7 +474,10 @@ pub fn verify_server_message_slice_batched(
                     return Some((idx, format!("SlotSummary origin_sig failed: {e}")));
                 }
             }
-            StreamServerMessage::Pong(_) | StreamServerMessage::Error(_) => {}
+            StreamServerMessage::Pong(_)
+            | StreamServerMessage::Error(_)
+            | StreamServerMessage::ProgramFrame(_)
+            | StreamServerMessage::ProgramLog(_) => {}
         }
     }
     None
@@ -469,7 +536,13 @@ fn try_verify_slice_multiscalar(
                 );
                 (summary.origin_sig.as_slice(), k)
             }
-            (StreamServerMessage::Pong(_) | StreamServerMessage::Error(_), _) => continue,
+            (
+                StreamServerMessage::Pong(_)
+                | StreamServerMessage::Error(_)
+                | StreamServerMessage::ProgramFrame(_)
+                | StreamServerMessage::ProgramLog(_),
+                _,
+            ) => continue,
             _ => return false,
         };
 

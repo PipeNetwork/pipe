@@ -21,16 +21,17 @@ pub use client::{
     PipeSolanaStreamClient, PipeSolanaStreamConfig, PipeStreamHandle, StreamEvent, StreamStats,
 };
 pub use crypto::{
-    stream_frame_signing_bytes, stream_receipt_signing_message, stream_slot_summary_signing_bytes,
-    verify_ed25519_strict, verify_signed_frame_origin_sig, verify_slot_summary_origin_sig,
-    verify_solana_shred_signature, EphemeralClientIdentity,
+    stream_frame_signing_bytes, stream_program_frame_signing_bytes, stream_receipt_signing_message,
+    stream_slot_summary_signing_bytes, verify_ed25519_strict, verify_program_frame_node_sig,
+    verify_signed_frame_origin_sig, verify_slot_summary_origin_sig, verify_solana_shred_signature,
+    EphemeralClientIdentity,
 };
 pub use error::{Result, StreamError};
 pub use proto::{
-    DeliveryReceiptMsg, GeyserFilter, PingMsg, PongMsg, SignedFrame, SlotSummary,
-    StreamClientMessage, StreamErrorMsg, StreamServerMessage, SubscribeRequest,
-    FRAME_FLAG_FILTERED_SUBSET, FRAME_FLAG_LEADER_SIGNED_SHRED, PAYLOAD_KIND_GEYSER_UPDATE,
-    PAYLOAD_KIND_SHRED, PAYLOAD_KIND_TRADER_SIGNAL,
+    DeliveryReceiptMsg, GeyserFilter, PingMsg, PongMsg, ProgramFrame, ProgramLogEvent, SignedFrame,
+    SlotSummary, StreamClientMessage, StreamErrorMsg, StreamServerMessage, SubscribeRequest,
+    FRAME_FLAG_FILTERED_SUBSET, FRAME_FLAG_LEADER_SIGNED_SHRED, FRAME_FLAG_PROGRAM_EMIT,
+    PAYLOAD_KIND_GEYSER_UPDATE, PAYLOAD_KIND_SHRED, PAYLOAD_KIND_TRADER_SIGNAL,
 };
 pub use session::{
     enroll_stream_session, EdgeNodeCandidate, SessionEnrollmentResponse, StreamSessionGrant,
@@ -119,6 +120,55 @@ mod tests {
         assert!(
             verify_solana_shred_signature(&raw_shred, &leader.verifying_key().to_bytes()).is_err()
         );
+
+        // 4. ProgramFrame roundtrip + node_sig verification + tamper rejection
+        let node = SigningKey::from_bytes(&[0x44; 32]);
+        let node_pk = hex::encode(node.verifying_key().to_bytes());
+        let pf_payload = br#"{"swap":"SOL->USDC","amount":123}"#;
+        let pf_msg = stream_program_frame_signing_bytes(
+            "prog_01",
+            &"ab".repeat(32),
+            "solana-geyser:/geyser.Geyser/Subscribe",
+            400_123_456,
+            99,
+            12_345,
+            1_760_000_002_000,
+            pf_payload,
+        );
+        let pf = ProgramFrame {
+            program_id: "prog_01".into(),
+            program_sha256: "ab".repeat(32),
+            feed_id: "solana-geyser:/geyser.Geyser/Subscribe".into(),
+            source_slot: 400_123_456,
+            source_seq_no: 99,
+            cu_used: 12_345,
+            node_ts_ms: 1_760_000_002_000,
+            payload: pf_payload.to_vec(),
+            node_pubkey: node_pk.clone(),
+            node_sig: node.sign(&pf_msg).to_bytes().to_vec(),
+        };
+        let encoded_pf =
+            proto::encode_stream_server_message(&StreamServerMessage::ProgramFrame(pf.clone()));
+        let decoded_pf = proto::decode_stream_server_message(&encoded_pf).unwrap();
+        assert_eq!(decoded_pf, StreamServerMessage::ProgramFrame(pf.clone()));
+        verify_program_frame_node_sig(&pf, &node_pk).unwrap();
+        let mut tampered_pf = pf.clone();
+        tampered_pf.payload[0] ^= 0x01;
+        assert!(verify_program_frame_node_sig(&tampered_pf, &node_pk).is_err());
+
+        // 5. ProgramLogEvent roundtrip
+        let pl = ProgramLogEvent {
+            program_id: "prog_01".into(),
+            source_slot: 400_123_456,
+            cu_used: 12_345,
+            verdict: 2,
+            logs: vec!["matched swap".into()],
+            error: String::new(),
+        };
+        let encoded_pl =
+            proto::encode_stream_server_message(&StreamServerMessage::ProgramLog(pl.clone()));
+        let decoded_pl = proto::decode_stream_server_message(&encoded_pl).unwrap();
+        assert_eq!(decoded_pl, StreamServerMessage::ProgramLog(pl));
 
         // 4. Proto3 wire roundtrip for Subscribe + Frame
         let sub_wire = proto::encode_stream_client_message(&StreamClientMessage::Subscribe(

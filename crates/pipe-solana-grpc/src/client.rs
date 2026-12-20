@@ -151,6 +151,16 @@ pub enum StreamEvent {
         summary: SlotSummary,
         node_pubkey: String,
     },
+    /// Custom transformed frame emitted by a customer sBPF stream program (`node_sig` verified).
+    ProgramFrame {
+        frame: crate::proto::ProgramFrame,
+        node_pubkey: String,
+    },
+    /// Inline bounded diagnostic/log event from a customer sBPF stream program.
+    ProgramLog {
+        event: crate::proto::ProgramLogEvent,
+        node_pubkey: String,
+    },
     /// Automatic hot failover occurred (e.g. primary disconnected, tampered frame, or dropped seq_no).
     Failover {
         from_node: String,
@@ -1371,6 +1381,34 @@ async fn apply_verified_message(
                 Ok(true)
             }
         }
+        StreamServerMessage::ProgramFrame(frame) => {
+            node_state.head_slot = node_state.head_slot.max(frame.source_slot);
+            node_state.bytes_received = node_state.bytes_received.saturating_add(wire_len as u64);
+            if emit_to_app {
+                return Ok(send_event_fast(
+                    ev_tx,
+                    StreamEvent::ProgramFrame {
+                        frame,
+                        node_pubkey: node_pubkey.to_owned(),
+                    },
+                )
+                .await);
+            }
+            Ok(true)
+        }
+        StreamServerMessage::ProgramLog(event) => {
+            if emit_to_app {
+                return Ok(send_event_fast(
+                    ev_tx,
+                    StreamEvent::ProgramLog {
+                        event,
+                        node_pubkey: node_pubkey.to_owned(),
+                    },
+                )
+                .await);
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -1399,7 +1437,13 @@ async fn handle_node_message(
                 .verify_slot_summary(summary, sign_buf)
                 .map_err(|e| format!("SlotSummary origin_sig failed: {e}"))?;
         }
-        StreamServerMessage::Pong(_) | StreamServerMessage::Error(_) => {}
+        StreamServerMessage::ProgramFrame(ref pf) => {
+            crate::crypto::verify_program_frame_node_sig(pf, node_pubkey)
+                .map_err(|e| format!("ProgramFrame node_sig failed: {e}"))?;
+        }
+        StreamServerMessage::Pong(_)
+        | StreamServerMessage::Error(_)
+        | StreamServerMessage::ProgramLog(_) => {}
     }
     apply_verified_message(
         msg,
@@ -1484,7 +1528,10 @@ async fn handle_node_batch(
                         .map_err(|e| e.to_string()),
                 ));
             }
-            StreamServerMessage::Pong(_) | StreamServerMessage::Error(_) => keys.push(None),
+            StreamServerMessage::Pong(_)
+            | StreamServerMessage::Error(_)
+            | StreamServerMessage::ProgramFrame(_)
+            | StreamServerMessage::ProgramLog(_) => keys.push(None),
         }
     }
 

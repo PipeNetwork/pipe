@@ -548,6 +548,8 @@ pub struct EdgeServerStatus {
     pub routes_count: usize,
     pub cache: EdgeCacheStats,
     pub grpc: GrpcFanoutStats,
+    #[serde(default)]
+    pub sbpf_v1: bool,
 }
 
 struct EdgeIpConnGuard {
@@ -2239,6 +2241,7 @@ struct EdgeRuntime {
     cache: Arc<EdgeCache>,
     grpc_hub: Arc<GrpcFanoutHub>,
     stream_router: Arc<crate::stream_router::StreamRouterState>,
+    sbpf: Option<crate::stream_router::EdgeSbpfHandle>,
     origin_http: reqwest::Client,
     ip_limiter: IpRateLimiter,
     origin_fill_limiter: OriginFillLimiter,
@@ -3176,6 +3179,7 @@ impl EdgeRuntime {
             routes_count: pol.as_ref().map_or(0, |p| p.document.origins.len()),
             cache: self.cache.stats(),
             grpc: self.grpc_hub.stats(),
+            sbpf_v1: self.sbpf.is_some(),
         }
     }
 }
@@ -3295,6 +3299,33 @@ impl EdgeServerHandle {
             opts.allow_loopback_origins,
             shutdown_tx.subscribe(),
         );
+        let sbpf_enabled = !matches!(
+            std::env::var("PIPE_EDGE_ENABLE_SBPF")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "no" | "NO")
+        );
+        let sbpf = if sbpf_enabled {
+            let rt = Arc::new(
+                pipe_sbpf::SbpfRuntime::new(pipe_sbpf::NodeSbpfBudget::default())
+                    .map_err(|e| EdgeError::Rejected(format!("init pipe-sbpf runtime: {e}")))?,
+            );
+            let mut loader_opts = pipe_sbpf::LazyElfLoaderOptions::new(
+                opts.api_url.clone(),
+                opts.cache_dir.join("sbpf"),
+                opts.node_key.clone(),
+            );
+            loader_opts.allow_loopback = opts.allow_loopback_origins;
+            let loader = Arc::new(
+                pipe_sbpf::LazyElfLoader::new(loader_opts, rt.clone())
+                    .map_err(|e| EdgeError::Rejected(format!("init pipe-sbpf loader: {e}")))?,
+            );
+            stream_router.set_sbpf(rt.clone(), loader.clone());
+            Some((rt, loader))
+        } else {
+            None
+        };
         let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
         let node_pubkey_hex = hex::encode(opts.node_key.verifying_key().to_bytes());
         let runtime = Arc::new(EdgeRuntime {
@@ -3319,6 +3350,7 @@ impl EdgeServerHandle {
             cache,
             grpc_hub: grpc_hub.clone(),
             stream_router,
+            sbpf,
             origin_http,
             ip_limiter: IpRateLimiter::new(),
             origin_fill_limiter: OriginFillLimiter::new(),
@@ -4267,6 +4299,22 @@ async fn handle_edge_request_as(
         return resp.map(|body| GuardedResponseBody::wrap(body, req_guard, upload_bps));
     }
 
+    // 1c. Gateway-only customer sBPF HTTP program execution (`/_pipe/edge/program/{id}[/{*rest}]`).
+    if let Some(after) = path.strip_prefix("/_pipe/edge/program/") {
+        let resp = if !matches!(caller, ClientKey::Gateway(_)) {
+            json_response(
+                StatusCode::FORBIDDEN,
+                json!({
+                    "error": "gateway_auth_required",
+                    "message": "Edge program execution requires an authenticated Pipe gateway",
+                }),
+            )
+        } else {
+            handle_edge_program_request(&rt, after, query.as_deref(), req).await
+        };
+        return resp.map(|body| GuardedResponseBody::wrap(body, req_guard, upload_bps));
+    }
+
     let Some(policy) = rt.current_policy() else {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4429,6 +4477,7 @@ async fn handle_health_probe(rt: &EdgeRuntime, query: Option<&str>) -> Response<
         "rollout_mode": st.rollout_mode,
         "cache": st.cache,
         "grpc": st.grpc,
+        "sbpf_v1": st.sbpf_v1,
     });
     if let Some((pq_pk, pq_sig)) = pq {
         doc["pq_algorithm"] = json!(pipe_pq::mldsa::ML_DSA_65_ALG);
@@ -4436,6 +4485,190 @@ async fn handle_health_probe(rt: &EdgeRuntime, query: Option<&str>) -> Response<
         doc["pq_signature_hex"] = json!(pq_sig);
     }
     json_response(StatusCode::OK, doc)
+}
+
+async fn handle_edge_program_request(
+    rt: &EdgeRuntime,
+    after_prefix: &str,
+    query: Option<&str>,
+    req: Request<Incoming>,
+) -> Response<BoxBody> {
+    let Some((sbpf_rt, sbpf_loader)) = rt.sbpf.clone() else {
+        return json_response(
+            StatusCode::NOT_IMPLEMENTED,
+            json!({"error": "sbpf_disabled", "message": "sBPF runtime is disabled on this node"}),
+        );
+    };
+    let (program_id, rest_path) = match after_prefix.split_once('/') {
+        Some((pid, rest)) => (pid.to_owned(), format!("/{rest}")),
+        None => (after_prefix.to_owned(), "/".to_owned()),
+    };
+    if program_id.is_empty()
+        || program_id.len() > 128
+        || !program_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid_program_id"}),
+        );
+    }
+
+    let hdr_str = |name: &str| {
+        req.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .map(ToOwned::to_owned)
+    };
+    let Some(sha256) = hdr_str("x-pipe-program-sha256")
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid_program_sha256"}),
+        );
+    };
+    let Some(owner_scope) =
+        hdr_str("x-pipe-program-owner-scope").filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing_program_owner_scope"}),
+        );
+    };
+    let max_cu = hdr_str("x-pipe-program-max-cu")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1_000_000)
+        .clamp(1, pipe_sbpf::MAX_HTTP_CU);
+    let max_map_bytes = hdr_str("x-pipe-program-max-map-bytes")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(pipe_sbpf::MAX_PROGRAM_MAP_BYTES);
+    let debug_logs = hdr_str("x-pipe-debug").as_deref() == Some("1");
+    let config_bytes = match hdr_str("x-pipe-program-config-b64") {
+        Some(raw) if !raw.is_empty() => {
+            use base64::Engine as _;
+            match base64::engine::general_purpose::STANDARD.decode(&raw) {
+                Ok(b) if b.len() <= pipe_sbpf::MAX_CONFIG_BYTES => b,
+                _ => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "invalid_program_config"}),
+                    )
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    let method = req.method().as_str().to_owned();
+    let req_headers: Vec<(String, String)> = req
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            let kn = k.as_str().to_ascii_lowercase();
+            if kn == "authorization"
+                || kn == "x-token"
+                || kn == "cookie"
+                || kn.starts_with("x-pipe-")
+            {
+                return None;
+            }
+            v.to_str().ok().map(|vs| (kn, vs.to_owned()))
+        })
+        .collect();
+
+    let (_, incoming) = req.into_parts();
+    let body_bytes = match tokio::time::timeout(
+        EDGE_BODY_READ_TIMEOUT,
+        http_body_util::Limited::new(incoming, pipe_sbpf::MAX_HTTP_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => collected.to_bytes().to_vec(),
+        Ok(Err(_)) => {
+            return json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error": "body_too_large", "message": "Request body exceeds 1 MiB limit"}),
+            )
+        }
+        Err(_) => {
+            return json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "body_read_timeout"}),
+            )
+        }
+    };
+
+    if let Err(e) = sbpf_loader.ensure_loaded(&sha256).await {
+        return json_response(
+            StatusCode::BAD_GATEWAY,
+            json!({"error": "program_load_failed", "message": e.to_string()}),
+        );
+    }
+
+    let scope_key = format!("{owner_scope}:{program_id}");
+    let limits = pipe_sbpf::SbpfLimits::for_http(max_cu, max_map_bytes, debug_logs);
+    match sbpf_rt
+        .execute_http(
+            sha256,
+            scope_key,
+            config_bytes,
+            method,
+            rest_path,
+            query.unwrap_or("").to_owned(),
+            req_headers,
+            body_bytes,
+            limits,
+        )
+        .await
+    {
+        Ok(exec) => {
+            let status = StatusCode::from_u16(exec.output.status).unwrap_or(StatusCode::OK);
+            let prog_status = if exec.return_code == 0 { "ok" } else { "error" };
+            let mut builder = Response::builder()
+                .status(status)
+                .header("x-pipe-program-cu", exec.cu_used.to_string())
+                .header("x-pipe-program-status", prog_status);
+            for (k, v) in pipe_sbpf::sanitize_response_headers(exec.output.headers) {
+                builder = builder.header(k, v);
+            }
+            if debug_logs && !exec.logs.is_empty() {
+                use base64::Engine as _;
+                if let Ok(logs_json) = serde_json::to_vec(&exec.logs) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(logs_json);
+                    builder = builder.header("x-pipe-program-logs", b64);
+                }
+            }
+            builder
+                .body(full_body(exec.output.body))
+                .unwrap_or_else(|_| {
+                    json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "build_response_failed"}),
+                    )
+                })
+        }
+        Err(err) => {
+            let (st, label) = match err {
+                pipe_sbpf::SbpfError::CuLimitExceeded { .. } => {
+                    (StatusCode::UNPROCESSABLE_ENTITY, "cu_exhausted")
+                }
+                pipe_sbpf::SbpfError::Timeout { .. } => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
+                pipe_sbpf::SbpfError::Overloaded { .. } => {
+                    (StatusCode::TOO_MANY_REQUESTS, "overloaded")
+                }
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
+            };
+            let mut resp = json_response(st, json!({"error": label, "message": err.to_string()}));
+            resp.headers_mut()
+                .insert("x-pipe-program-status", HeaderValue::from_static(label));
+            resp
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9519,6 +9752,115 @@ mod tests {
             Some("origin")
         );
         origin_task.abort();
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn edge_program_endpoint_requires_gateway_and_runs_lean_http_hello() {
+        use crate::gateway_auth::sign_gateway_request;
+
+        let witness_key = SigningKey::from_bytes(&[81u8; 32]);
+        let witness_pk = hex::encode(witness_key.verifying_key().to_bytes());
+        let node_key = Arc::new(SigningKey::from_bytes(&[82u8; 32]));
+        let node_pk = hex::encode(node_key.verifying_key().to_bytes());
+        let tmp = tempfile::tempdir().unwrap();
+        let handle = EdgeServerHandle::start(EdgeServerOptions {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            cache_dir: tmp.path().join("edge-cache"),
+            api_url: String::new(),
+            witness_keys: vec![witness_pk],
+            node_key,
+            upload_limiter: Arc::new(RateLimiter::new(0)),
+            total_storage_budget_bytes: 100 * 1024 * 1024,
+            disk_cache_override_bytes: None,
+            ram_cache_bytes: 8 * 1024 * 1024,
+            initial_policy: None,
+            allow_loopback_origins: true,
+            tls_server_config: None,
+            verbose: false,
+        })
+        .await
+        .unwrap();
+
+        let (sbpf_rt, _) = handle
+            .runtime
+            .sbpf
+            .clone()
+            .expect("sbpf_v1 must be enabled");
+        let elf = include_bytes!("../../pipe-sbpf/tests/fixtures/http_hello.so");
+        let sha = sbpf_rt.load_module(elf).unwrap();
+
+        let base = format!("http://{}", handle.local_addr());
+        let client = reqwest::Client::new();
+        let url = format!("{base}/_pipe/edge/program/prog-test-1/hello");
+
+        // 1. Health probe advertises sbpf_v1 = true.
+        let health: serde_json::Value = client
+            .get(format!("{base}/_pipe/edge/health?nonce=sbpfcheck"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["sbpf_v1"], true);
+
+        // 2. Direct unauthenticated call MUST be rejected (403).
+        let unauth = client
+            .get(&url)
+            .header("x-pipe-program-sha256", &sha)
+            .header("x-pipe-program-owner-scope", "tenant-a")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Authenticated gateway call executes Lean-compiled `http_hello.so`.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let gw_session = SigningKey::from_bytes(&[83u8; 32]);
+        let cred = GatewayCredential::sign(
+            &gw_session.verifying_key().to_bytes(),
+            now_ms - 1000,
+            now_ms + 600_000,
+            "w1",
+            &witness_key,
+        )
+        .unwrap();
+        handle
+            .runtime
+            .accept_gateway_credential("127.0.0.1".parse().unwrap(), &cred, now_ms)
+            .unwrap();
+        let gw_auth = sign_gateway_request(&gw_session, &node_pk, now_ms);
+
+        let ok = client
+            .get(&url)
+            .header(HDR_GATEWAY_AUTH, &gw_auth)
+            .header("x-pipe-program-sha256", &sha)
+            .header("x-pipe-program-owner-scope", "tenant-a")
+            .header("x-pipe-program-max-cu", "500000")
+            .header("x-pipe-debug", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get("x-pipe-program-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("ok")
+        );
+        let cu: u64 = ok
+            .headers()
+            .get("x-pipe-program-cu")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(cu > 0);
+        assert!(ok.headers().get("x-pipe-program-logs").is_some());
+        let body = ok.text().await.unwrap();
+        assert_eq!(body, r#"{"ok":true,"runtime":"pipe-lean-sbpf"}"#);
+
         handle.shutdown();
     }
 }
