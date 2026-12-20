@@ -135,10 +135,18 @@ impl NodeSbpfBudget {
     }
 
     pub(crate) fn release_map_bytes(&self, bytes: usize) {
-        let _ = self
-            .map_used_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(bytes))
-            });
+        let mut cur = self.map_used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.map_used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
