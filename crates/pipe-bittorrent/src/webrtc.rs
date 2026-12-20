@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use str0m::change::{SdpAnswer, SdpOffer};
@@ -63,10 +64,142 @@ pub const NAT_POS_SIGNING_DOMAIN: &str = "pipe-bt-nat-pos-v1\n";
 pub const MSG_CHUNK_REQ: u8 = 0x01;
 pub const MSG_CHUNK_OK: u8 = 0x02;
 pub const MSG_CHUNK_ERR: u8 = 0x03;
+/// In-band control frame (`[0x10][json]`) exchanged only between native `pipe` nodes over an
+/// open `pipe-bt-v1` WebRTC channel to upgrade NAT-to-NAT transfers directly to line-rate
+/// BitTorrent TCP (PQ TLS 1.3) or simultaneous uTP hole-punching. Browsers never send `0x10`
+/// and are completely unaffected.
+pub const MSG_DIRECT_UPGRADE: u8 = 0x10;
+const MAX_DIRECT_UPGRADE_FRAME_BYTES: usize = 512;
+const MAX_DIRECT_UPGRADE_ADDRS: usize = 4;
 
 pub const ERR_INVALID_RANGE: u8 = 1;
 pub const ERR_PIECE_UNAVAILABLE: u8 = 2;
 pub const ERR_BUSY: u8 = 3;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DirectUpgradePayload {
+    pub v: u8,
+    #[serde(default)]
+    pub tcp: Vec<SocketAddr>,
+    #[serde(default)]
+    pub utp: Vec<SocketAddr>,
+}
+
+pub fn encode_direct_upgrade(payload: &DirectUpgradePayload) -> Option<Vec<u8>> {
+    let json = serde_json::to_vec(payload).ok()?;
+    if 1 + json.len() > MAX_DIRECT_UPGRADE_FRAME_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(1 + json.len());
+    out.push(MSG_DIRECT_UPGRADE);
+    out.extend_from_slice(&json);
+    Some(out)
+}
+
+pub fn decode_direct_upgrade(buf: &[u8]) -> Option<DirectUpgradePayload> {
+    if buf.len() < 2 || buf.len() > MAX_DIRECT_UPGRADE_FRAME_BYTES || buf[0] != MSG_DIRECT_UPGRADE {
+        return None;
+    }
+    let mut parsed: DirectUpgradePayload = serde_json::from_slice(&buf[1..]).ok()?;
+    if parsed.v != 1 {
+        return None;
+    }
+    parsed.tcp.truncate(MAX_DIRECT_UPGRADE_ADDRS);
+    parsed.utp.truncate(MAX_DIRECT_UPGRADE_ADDRS);
+    Some(parsed)
+}
+
+/// Strictly filter peer-advertised direct TCP/uTP upgrade candidates against SSRF:
+/// allows only public IPs, loopback when `allow_loopback`, or same-`/24` RFC 1918 LAN IPs
+/// strictly when the peer's verified WebRTC UDP traffic already originated on that same `/24`,
+/// and always blocks privileged ports `< 1024`, cloud metadata (`169.254.0.0/16`), and CGNAT.
+pub(crate) fn filter_direct_upgrade_addrs(
+    addrs: &[SocketAddr],
+    local_ip: IpAddr,
+    allow_same_lan: bool,
+    allow_loopback: bool,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(addrs.len().min(MAX_DIRECT_UPGRADE_ADDRS));
+    let mut seen = HashSet::new();
+    for &raw in addrs {
+        let addr = crate::udp_mux::canonicalize_udp_addr(raw);
+        let ip = addr.ip();
+        let port_ok =
+            addr.port() >= 1024 || (allow_loopback && ip.is_loopback() && addr.port() != 0);
+        if !port_ok {
+            continue;
+        }
+        let ip_ok = (allow_loopback && ip.is_loopback())
+            || !is_non_public_ip(ip)
+            || (allow_same_lan && is_same_rfc1918_lan(ip, local_ip));
+        if ip_ok && seen.insert(addr) {
+            out.push(addr);
+            if out.len() >= MAX_DIRECT_UPGRADE_ADDRS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn build_direct_upgrade_payload(
+    swarm: &Swarm,
+    local_ip: IpAddr,
+    udp_srflx: Option<SocketAddr>,
+    allow_loopback: bool,
+) -> DirectUpgradePayload {
+    let mut tcp = Vec::new();
+    let mut utp = Vec::new();
+    if let Some(srflx) = udp_srflx {
+        let srflx = crate::udp_mux::canonicalize_udp_addr(srflx);
+        if srflx.port() >= 1024 && (allow_loopback || !is_non_public_ip(srflx.ip())) {
+            utp.push(srflx);
+            let adv_tcp = swarm.advertised_tcp_port();
+            if adv_tcp >= 1024 {
+                tcp.push(SocketAddr::new(srflx.ip(), adv_tcp));
+            }
+        }
+    }
+    let mux_local = swarm.udp_mux().local_addr();
+    let host_ip = if mux_local.ip().is_unspecified() {
+        local_ip
+    } else {
+        mux_local.ip()
+    };
+    let local_tcp_port = swarm.local_tcp_port();
+    if local_tcp_port >= 1024 || (allow_loopback && host_ip.is_loopback() && local_tcp_port != 0) {
+        let addr = SocketAddr::new(host_ip, local_tcp_port);
+        if !tcp.contains(&addr) {
+            tcp.push(addr);
+        }
+    }
+    let local_udp_port = mux_local.port();
+    if local_udp_port >= 1024 || (allow_loopback && host_ip.is_loopback() && local_udp_port != 0) {
+        let addr = SocketAddr::new(host_ip, local_udp_port);
+        if !utp.contains(&addr) {
+            utp.push(addr);
+        }
+    }
+    tcp.truncate(MAX_DIRECT_UPGRADE_ADDRS);
+    utp.truncate(MAX_DIRECT_UPGRADE_ADDRS);
+    DirectUpgradePayload { v: 1, tcp, utp }
+}
+
+async fn discover_swarm_udp_srflx(
+    swarm: &Swarm,
+    stun_servers: &[SocketAddr],
+) -> Option<SocketAddr> {
+    let mux = swarm.udp_mux();
+    for &stun_addr in stun_servers.iter().take(2) {
+        if let Some(srflx) = mux
+            .discover_stun_reflexive(stun_addr, Duration::from_millis(600))
+            .await
+        {
+            return Some(srflx);
+        }
+    }
+    None
+}
 
 /// Parsed browser chunk request (`[0x01][file_index: u32][offset: u64][length: u32]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +347,7 @@ pub struct PreparedWebRtcSession {
     socket: UdpSocket,
     local_addr: SocketAddr,
     allow_loopback: bool,
+    udp_srflx: Option<SocketAddr>,
 }
 
 /// Bind a UDP socket with large OS send/receive buffers (4 MiB best-effort) so DTLS/SCTP bursts
@@ -307,6 +441,7 @@ pub async fn prepare_answer_session(
             socket,
             local_addr,
             allow_loopback,
+            udp_srflx: None,
         },
     ))
 }
@@ -325,6 +460,7 @@ pub async fn run_webrtc_session(
     let mut connected = false;
     let mut active_channel: Option<ChannelId> = None;
     let mut outbound_queue: VecDeque<(ChannelId, Vec<u8>)> = VecDeque::new();
+    let mut direct_upgrade_replied = false;
     // Bounded set of same-LAN RFC 1918 peers that initiated ICE inbound to our ephemeral UDP
     // socket (never populated from untrusted SDP candidates, preserving strict SSRF defense).
     let mut inbound_lan_peers: HashSet<SocketAddr> = HashSet::new();
@@ -365,6 +501,7 @@ pub async fn run_webrtc_session(
         // Drain all pending str0m outputs until the next timeout deadline.
         let mut next_timeout = Instant::now() + Duration::from_millis(250);
         let mut pending_requests: Vec<(ChannelId, ChunkRequest)> = Vec::new();
+        let mut queued_upgrade_reply = false;
         let mut should_exit = false;
 
         loop {
@@ -395,7 +532,47 @@ pub async fn run_webrtc_session(
                     Event::ChannelData(data) => {
                         last_activity = Instant::now();
                         if active_channel == Some(data.id) && data.binary {
-                            if let Some(req) = decode_chunk_request(&data.data) {
+                            if data.data.first() == Some(&MSG_DIRECT_UPGRADE)
+                                && !direct_upgrade_replied
+                            {
+                                direct_upgrade_replied = true;
+                                if let Some(peer_upgrade) = decode_direct_upgrade(&data.data) {
+                                    let allow_same_lan = !inbound_lan_peers.is_empty();
+                                    let local_payload = build_direct_upgrade_payload(
+                                        &swarm,
+                                        sess.local_addr.ip(),
+                                        sess.udp_srflx,
+                                        sess.allow_loopback,
+                                    );
+                                    if let Some(reply_frame) = encode_direct_upgrade(&local_payload)
+                                    {
+                                        outbound_queue.push_front((data.id, reply_frame));
+                                        queued_upgrade_reply = true;
+                                    }
+                                    // Synchronized 50ms delay before simultaneous uTP hole-punch:
+                                    // if the puller already connected over Direct TCP PQ TLS 1.3,
+                                    // skip uTP so TCP gets 100% uncontended bandwidth (~8–10 Gbps);
+                                    // if TCP is firewalled behind dual cone NAT, punch uTP together!
+                                    let peer_utp = filter_direct_upgrade_addrs(
+                                        &peer_upgrade.utp,
+                                        sess.local_addr.ip(),
+                                        allow_same_lan,
+                                        sess.allow_loopback,
+                                    );
+                                    if !peer_utp.is_empty() {
+                                        let sw_punch = swarm.clone();
+                                        let peers_before = sw_punch.connected_peer_count();
+                                        tokio::spawn(async move {
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                            if sw_punch.connected_peer_count() <= peers_before {
+                                                for utp_addr in peer_utp {
+                                                    sw_punch.dial_utp_holepunch_addr(utp_addr);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            } else if let Some(req) = decode_chunk_request(&data.data) {
                                 pending_requests.push((data.id, req));
                             }
                         }
@@ -475,7 +652,7 @@ pub async fn run_webrtc_session(
             }
             continue;
         }
-        if flushed_any && !outbound_queue.is_empty() {
+        if queued_upgrade_reply || (flushed_any && !outbound_queue.is_empty()) {
             continue;
         }
 
@@ -687,6 +864,7 @@ pub async fn run_webrtc_signaling_worker(
 
     let session_slots = Arc::new(Semaphore::new(MAX_WEBRTC_SESSIONS));
     let mut cached_stuns: Vec<SocketAddr> = Vec::new();
+    let mut cached_udp_srflx: Option<SocketAddr> = None;
     let mut last_stun_refresh = Instant::now() - Duration::from_secs(300);
 
     loop {
@@ -723,6 +901,17 @@ pub async fn run_webrtc_signaling_worker(
                             allow_loopback,
                         )
                         .await;
+                        cached_udp_srflx = None;
+                        for &stun_addr in cached_stuns.iter().take(2) {
+                            if let Some(srflx) = node
+                                .udp_mux()
+                                .discover_stun_reflexive(stun_addr, Duration::from_millis(600))
+                                .await
+                            {
+                                cached_udp_srflx = Some(srflx);
+                                break;
+                            }
+                        }
                         last_stun_refresh = Instant::now();
                     }
                 }
@@ -778,15 +967,17 @@ pub async fn run_webrtc_signaling_worker(
         let base_c = base.clone();
         let key_c = node_key.clone();
         let stuns_c = cached_stuns.clone();
+        let udp_srflx_c = cached_udp_srflx;
         let node_c = node.clone();
         let shut_c = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let Ok((answer_sdp, prepared)) =
+            let Ok((answer_sdp, mut prepared)) =
                 prepare_answer_session(&offer.offer_sdp, &stuns_c, allow_loopback).await
             else {
                 return;
             };
+            prepared.udp_srflx = udp_srflx_c;
             let ans_hdrs = sign_node_origin_headers(&key_c, "swarm-webrtc-answer", &offer.offer_id);
             let ans_url = format!("{base_c}/v1/models/swarm/webrtc/answers/{}", offer.offer_id);
             let ans_ok = http_c
@@ -902,6 +1093,7 @@ async fn run_webrtc_pull_worker(
     work_notify: Arc<Notify>,
     done_tx: Arc<watch::Sender<bool>>,
     mut done_rx: watch::Receiver<bool>,
+    local_upgrade_frame: Option<Vec<u8>>,
     allow_loopback: bool,
 ) -> Result<()> {
     let PreparedClientOffer {
@@ -971,6 +1163,9 @@ async fn run_webrtc_pull_worker(
     let mut write_tasks: JoinSet<(PieceWork, Result<bool>)> = JoinSet::new();
 
     let mut channel_open = false;
+    let mut sent_direct_upgrade = false;
+    let mut handled_direct_upgrade = false;
+    let mut peer_seen_same_lan = false;
     let started = Instant::now();
     let mut last_activity = started;
     let mut recv_buf = vec![0u8; 65_536];
@@ -1051,6 +1246,17 @@ async fn run_webrtc_pull_worker(
 
         // Claim pieces from the shared queue to keep our 4 MiB SCTP window saturated.
         if channel_open {
+            if !sent_direct_upgrade {
+                if let Some(ref upgrade_frame) = local_upgrade_frame {
+                    if let Some(mut ch) = rtc.channel(client_cid) {
+                        if let Ok(true) = ch.write(true, upgrade_frame) {
+                            sent_direct_upgrade = true;
+                        }
+                    }
+                } else {
+                    sent_direct_upgrade = true;
+                }
+            }
             while active_pieces.len() < CLIENT_MAX_ACTIVE_PIECES
                 && pending_chunks.len() < CLIENT_MAX_INFLIGHT_CHUNKS
             {
@@ -1174,6 +1380,27 @@ async fn run_webrtc_pull_worker(
                                     }
                                 }
                             }
+                        } else if data.data.first() == Some(&MSG_DIRECT_UPGRADE)
+                            && !handled_direct_upgrade
+                        {
+                            handled_direct_upgrade = true;
+                            if let Some(peer_upgrade) = decode_direct_upgrade(&data.data) {
+                                let peer_tcp = filter_direct_upgrade_addrs(
+                                    &peer_upgrade.tcp,
+                                    local_addr.ip(),
+                                    peer_seen_same_lan,
+                                    allow_loopback,
+                                );
+                                let peer_utp = filter_direct_upgrade_addrs(
+                                    &peer_upgrade.utp,
+                                    local_addr.ip(),
+                                    peer_seen_same_lan,
+                                    allow_loopback,
+                                );
+                                if !peer_tcp.is_empty() || !peer_utp.is_empty() {
+                                    swarm.dial_direct_nat_upgrade(peer_tcp, peer_utp);
+                                }
+                            }
                         } else if data.data.len() >= 14 && data.data[0] == MSG_CHUNK_ERR {
                             peer_ok = false;
                             break;
@@ -1252,6 +1479,9 @@ async fn run_webrtc_pull_worker(
                 Ok((n, source)) => {
                     drained_any = true;
                     if addr_allowed(source.ip()) {
+                        if is_same_rfc1918_lan(source.ip(), local_addr.ip()) {
+                            peer_seen_same_lan = true;
+                        }
                         if let Ok(rx) =
                             Receive::new(Protocol::Udp, source, local_addr, &recv_buf[..n])
                         {
@@ -1283,6 +1513,9 @@ async fn run_webrtc_pull_worker(
                         break;
                     };
                     if addr_allowed(source.ip()) {
+                        if is_same_rfc1918_lan(source.ip(), local_addr.ip()) {
+                            peer_seen_same_lan = true;
+                        }
                         if let Ok(rx) = Receive::new(Protocol::Udp, source, local_addr, &recv_buf[..n]) {
                             let _ = rtc.handle_input(Input::Receive(now_rx, rx));
                         }
@@ -1396,8 +1629,14 @@ pub async fn pull_swarm_via_webrtc(
         }
     }
 
-    // 2. Prepare up to `CLIENT_MAX_PARALLEL_SESSIONS` (4) tuned UDP sockets & SDP offers in parallel.
+    // 2. Prepare up to `CLIENT_MAX_PARALLEL_SESSIONS` (4) tuned UDP sockets & SDP offers in
+    //    parallel with STUN discovery on `SwarmNode`'s live `UdpMux` (for simultaneous uTP punch).
     let num_sessions = missing.len().clamp(1, CLIENT_MAX_PARALLEL_SESSIONS);
+    let srflx_task = {
+        let sw_c = swarm.clone();
+        let stuns_c = stun_addrs.clone();
+        tokio::spawn(async move { discover_swarm_udp_srflx(&sw_c, &stuns_c).await })
+    };
     let mut prep_set = JoinSet::new();
     for idx in 0..num_sessions {
         let stuns = stun_addrs.clone();
@@ -1415,8 +1654,17 @@ pub async fn pull_swarm_via_webrtc(
     }
     let prepared: Vec<PreparedClientOffer> = prepared_slots.into_iter().flatten().collect();
     if prepared.is_empty() {
+        srflx_task.abort();
         return Ok(false);
     }
+    let local_udp_srflx = srflx_task.await.ok().flatten();
+    let local_ip = prepared[0].local_addr.ip();
+    let local_upgrade_frame = encode_direct_upgrade(&build_direct_upgrade_payload(
+        &swarm,
+        local_ip,
+        local_udp_srflx,
+        allow_loopback,
+    ));
 
     // 3. Submit all offers in a single Lattice signaling rendezvous request.
     let offer_payloads: Vec<serde_json::Value> = prepared
@@ -1456,12 +1704,41 @@ pub async fn pull_swarm_via_webrtc(
     let work_notify = Arc::new(Notify::new());
     let (done_tx_raw, done_rx) = watch::channel(false);
     let done_tx = Arc::new(done_tx_raw);
+    let initial_direct_pieces = swarm.direct_bt_pieces_verified();
+    let upgraded_to_direct = Arc::new(AtomicBool::new(false));
 
     let shut_fwd = {
         let done_tx_c = done_tx.clone();
+        let sw_c = swarm.clone();
+        let upgraded_c = upgraded_to_direct.clone();
+        let mut shut_watch = shutdown.clone();
         tokio::spawn(async move {
-            if *shutdown.borrow() || shutdown.changed().await.is_ok() {
-                let _ = done_tx_c.send(true);
+            let mut tick = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tokio::select! {
+                    _ = shut_watch.changed() => {
+                        if *shut_watch.borrow() {
+                            let _ = done_tx_c.send(true);
+                            break;
+                        }
+                    }
+                    _ = tick.tick() => {
+                        if !sw_c.has_uncompleted_wanted().await {
+                            let _ = done_tx_c.send(true);
+                            break;
+                        }
+                        // Once the in-band `0x10` direct TCP (PQ TLS 1.3) or simultaneous uTP
+                        // upgrade connects AND verifies its first piece, yield WebRTC workers so
+                        // the line-rate direct transport gets 100% of CPU and disk bandwidth.
+                        if sw_c.connected_peer_count() > 0
+                            && sw_c.direct_bt_pieces_verified() > initial_direct_pieces
+                        {
+                            upgraded_c.store(true, Ordering::Release);
+                            let _ = done_tx_c.send(true);
+                            break;
+                        }
+                    }
+                }
             }
         })
     };
@@ -1478,6 +1755,7 @@ pub async fn pull_swarm_via_webrtc(
             work_notify.clone(),
             done_tx.clone(),
             done_rx.clone(),
+            local_upgrade_frame.clone(),
             allow_loopback,
         ));
     }
@@ -1493,6 +1771,39 @@ pub async fn pull_swarm_via_webrtc(
     shut_fwd.abort();
     if let Some(err) = first_err {
         return Err(err);
+    }
+
+    // If WebRTC yielded to a verified line-rate direct TCP/uTP connection, wait cleanly while
+    // direct BitTorrent finishes (returning early if direct peers disconnect or stall so the
+    // caller can immediately fall back to WebRTC).
+    if upgraded_to_direct.load(Ordering::Acquire) && swarm.has_uncompleted_wanted().await {
+        let mut last_verified = swarm.stats().await.bytes_verified;
+        let mut last_progress = Instant::now();
+        let mut check_tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = swarm.wait_complete() => break,
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = check_tick.tick() => {
+                    let st = swarm.stats().await;
+                    if st.complete {
+                        break;
+                    }
+                    if st.bytes_verified > last_verified {
+                        last_verified = st.bytes_verified;
+                        last_progress = Instant::now();
+                    } else if st.connected_peers == 0
+                        || last_progress.elapsed() >= Duration::from_secs(3)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
     }
     Ok(!swarm.has_uncompleted_wanted().await)
 }
@@ -2232,5 +2543,141 @@ mod tests {
         srv_task.abort();
         node_b.shutdown().await;
         node_a.shutdown().await;
+    }
+
+    #[test]
+    fn direct_upgrade_framing_and_ssrf_filter() {
+        let payload = DirectUpgradePayload {
+            v: 1,
+            tcp: vec![
+                "198.51.100.7:6881".parse().unwrap(),
+                "192.168.1.50:16955".parse().unwrap(),
+            ],
+            utp: vec!["203.0.113.9:51820".parse().unwrap()],
+        };
+        let frame = encode_direct_upgrade(&payload).expect("frame must fit");
+        assert_eq!(frame[0], MSG_DIRECT_UPGRADE);
+        assert_eq!(decode_direct_upgrade(&frame), Some(payload));
+        assert_eq!(decode_direct_upgrade(&[MSG_DIRECT_UPGRADE]), None);
+        assert_eq!(
+            decode_direct_upgrade(b"\x10{\"v\":2,\"tcp\":[],\"utp\":[]}"),
+            None
+        );
+
+        let local: IpAddr = "192.168.1.42".parse().unwrap();
+        let candidates: Vec<SocketAddr> = vec![
+            "169.254.169.254:8080".parse().unwrap(), // cloud metadata -> blocked
+            "100.64.0.10:6881".parse().unwrap(),     // CGNAT -> blocked
+            "10.0.0.5:6881".parse().unwrap(),        // foreign RFC1918 -> blocked
+            "192.168.1.50:22".parse().unwrap(),      // privileged port < 1024 -> blocked
+            "192.168.1.50:16955".parse().unwrap(),   // same-/24 LAN -> allowed only if same_lan
+            "127.0.0.1:6881".parse().unwrap(),       // loopback -> allowed only if allow_loopback
+            "198.51.100.7:6881".parse().unwrap(),    // public -> always allowed
+        ];
+        // Remote WAN peer (allow_same_lan=false, allow_loopback=false): only public allowed
+        assert_eq!(
+            filter_direct_upgrade_addrs(&candidates, local, false, false),
+            vec!["198.51.100.7:6881".parse::<SocketAddr>().unwrap()]
+        );
+        // Same-LAN peer (allow_same_lan=true, allow_loopback=false): same-/24 + public allowed,
+        // privileged port 22, metadata, CGNAT, foreign RFC1918, and loopback still blocked.
+        assert_eq!(
+            filter_direct_upgrade_addrs(&candidates, local, true, false),
+            vec![
+                "192.168.1.50:16955".parse::<SocketAddr>().unwrap(),
+                "198.51.100.7:6881".parse::<SocketAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_mux_discover_stun_reflexive_roundtrip() {
+        let server = SwarmNode::bind("127.0.0.1:0".parse().unwrap(), 0, 0)
+            .await
+            .unwrap()
+            .node;
+        let client = SwarmNode::bind("127.0.0.1:0".parse().unwrap(), 0, 0)
+            .await
+            .unwrap()
+            .node;
+        let discovered = client
+            .udp_mux()
+            .discover_stun_reflexive(server.udp_addr(), Duration::from_secs(2))
+            .await
+            .expect("UdpMux STUN discovery must receive Binding Success from peer's UdpMux");
+        assert_eq!(discovered, client.udp_addr());
+        client.shutdown().await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn direct_nat_upgrade_falls_back_to_utp_when_tcp_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let payload: Vec<u8> = (0..128 * 1024usize)
+            .map(|i| ((i * 37 + 13) % 251) as u8)
+            .collect();
+        std::fs::write(src_dir.join("model.gguf"), &payload).unwrap();
+
+        let packed = pack_path(
+            &src_dir,
+            &PackOptions {
+                namespace: "natlab".into(),
+                name: "utp-upgrade-fallback".into(),
+                override_piece_length: Some(65_536),
+                ..PackOptions::default()
+            },
+        )
+        .unwrap();
+
+        let seeder = SwarmNode::bind("127.0.0.1:0".parse().unwrap(), 0, 0)
+            .await
+            .unwrap()
+            .node;
+        let leecher = SwarmNode::bind("127.0.0.1:0".parse().unwrap(), 0, 0)
+            .await
+            .unwrap()
+            .node;
+        let seed_swarm = seeder
+            .add_torrent(
+                packed.meta.clone(),
+                &src_dir,
+                &[],
+                SwarmConfig {
+                    read_only_seed: true,
+                    ..SwarmConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        let leech_swarm = leecher
+            .add_torrent(
+                packed.meta.clone(),
+                &dst_dir,
+                &[],
+                SwarmConfig {
+                    allow_webseed: false,
+                    ..SwarmConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // Simulate dual cone NAT where TCP is blocked (empty TCP list) and only simultaneous uTP
+        // hole-punching is available between both nodes' live `UdpMux` sockets.
+        seed_swarm.dial_utp_holepunch_addr(leecher.udp_addr());
+        leech_swarm.dial_direct_nat_upgrade(Vec::new(), vec![seeder.udp_addr()]);
+
+        tokio::time::timeout(Duration::from_secs(10), leech_swarm.wait_complete())
+            .await
+            .expect("uTP fallback upgrade must complete BEP-52 download");
+        assert!(leech_swarm.direct_bt_pieces_verified() >= 2);
+        assert_eq!(std::fs::read(dst_dir.join("model.gguf")).unwrap(), payload);
+
+        leecher.shutdown().await;
+        seeder.shutdown().await;
     }
 }

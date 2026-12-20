@@ -4654,15 +4654,20 @@ async fn pull_archive_inner(
             let allow_lb = opts.allow_insecure_loopback_webseed;
             let shut_w = webrtc_shut_rx;
             let has_direct_peers = !seed_peers.is_empty();
+            let enable_lpd = opts.enable_lpd;
             Some(tokio::spawn(async move {
                 let mut prev_verified = sw_w.stats().await.bytes_verified;
                 let mut delay = if has_direct_peers {
                     Duration::from_millis(750)
+                } else if enable_lpd {
+                    Duration::from_millis(200)
                 } else {
-                    Duration::from_millis(300)
+                    Duration::ZERO
                 };
                 loop {
-                    tokio::time::sleep(delay).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     let st = sw_w.stats().await;
                     if st.complete {
                         break;

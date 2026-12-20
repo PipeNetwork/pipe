@@ -30,14 +30,14 @@ const EXT_SACK: u8 = 1;
 
 const HEADER_LEN: usize = 20;
 const MAX_PAYLOAD: usize = 1380;
-const INITIAL_CWND: u32 = 64 * 1024;
+const INITIAL_CWND: u32 = 128 * 1024;
 const MIN_CWND: u32 = 3_000;
 const MAX_CWND: u32 = 8 * 1024 * 1024;
-const RECV_WINDOW: u32 = 2 * 1024 * 1024;
-const UTP_DUPLEX_BUF_BYTES: usize = 512 * 1024;
-const UTP_PKT_CHANNEL_CAP: usize = 2048;
-const MAX_IN_FLIGHT_PACKETS: usize = 2048;
-const SEND_BURST_PACKETS: usize = 32;
+const RECV_WINDOW: u32 = 4 * 1024 * 1024;
+const UTP_DUPLEX_BUF_BYTES: usize = 2 * 1024 * 1024;
+const UTP_PKT_CHANNEL_CAP: usize = 4096;
+const MAX_IN_FLIGHT_PACKETS: usize = 4096;
+const SEND_BURST_PACKETS: usize = 64;
 const TARGET_DELAY_US: i64 = 100_000; // 100 ms LEDBAT target queuing delay
 const LEDBAT_BASE_DELAY_WINDOW: Duration = Duration::from_secs(120);
 const MAX_RETRIES: u32 = 8;
@@ -52,7 +52,7 @@ const HALF_OPEN_TTL: Duration = Duration::from_secs(4);
 const MAX_SYN_PER_IP_PER_SEC: u32 = 16;
 const MAX_GLOBAL_SYNS_PER_SEC: u32 = 512;
 const MAX_SYN_RATE_ENTRIES: usize = 8_192;
-const MAX_RECV_BUF_PACKETS: usize = 2048;
+const MAX_RECV_BUF_PACKETS: usize = 4096;
 /// Out-of-order bytes held across every connection of the process, beyond each connection's
 /// own `OUT_OF_ORDER_FLOOR_BYTES`. Each connection may hold about `RECV_WINDOW` past a gap, and
 /// a peer can leave the gap open until the idle timeout: without this, `MAX_ACTIVE_CONNS` such

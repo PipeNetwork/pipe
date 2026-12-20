@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 /// Drop unsolicited UDP datagrams above this size before parsing (anti-amplification / DoS guard).
 pub const MAX_UDP_DATAGRAM: usize = 2048;
 const MAX_PENDING_TRACKERS: usize = 1024;
+const MAX_PENDING_STUN: usize = 64;
 const MAX_UNMATCHED_UDP_IPS: usize = 4096;
 const MAX_UNMATCHED_UDP_PER_IP_PER_SEC: u32 = 256;
 const MAX_GLOBAL_UNMATCHED_UDP_PER_SEC: u32 = 4096;
@@ -81,6 +82,7 @@ impl UnmatchedUdpRateLimiter {
 }
 
 type PendingTrackerMap = HashMap<(SocketAddr, u32), oneshot::Sender<Vec<u8>>>;
+type PendingStunMap = HashMap<(SocketAddr, [u8; 12]), oneshot::Sender<Vec<u8>>>;
 
 struct PendingTrackerGuard {
     map: Arc<std::sync::Mutex<PendingTrackerMap>>,
@@ -89,6 +91,20 @@ struct PendingTrackerGuard {
 }
 
 impl Drop for PendingTrackerGuard {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+        self.count.store(map.len(), Ordering::Release);
+    }
+}
+
+struct PendingStunGuard {
+    map: Arc<std::sync::Mutex<PendingStunMap>>,
+    count: Arc<AtomicUsize>,
+    key: (SocketAddr, [u8; 12]),
+}
+
+impl Drop for PendingStunGuard {
     fn drop(&mut self) {
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&self.key);
@@ -115,6 +131,8 @@ pub struct UdpMux {
     dual_stack_v6: bool,
     pending_trackers: Arc<std::sync::Mutex<PendingTrackerMap>>,
     pending_tracker_count: Arc<AtomicUsize>,
+    pending_stun: Arc<std::sync::Mutex<PendingStunMap>>,
+    pending_stun_count: Arc<AtomicUsize>,
     /// Outbound DHT RPCs in flight. A reply passes the reserved lane only if it carries the
     /// transaction id of one of them: the source address alone is forgeable, and a spoofed
     /// flood of reply-shaped junk "from" a queried node would otherwise spend the budget before
@@ -179,6 +197,9 @@ impl UdpMux {
         let pending_trackers: Arc<std::sync::Mutex<PendingTrackerMap>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let pending_tracker_count = Arc::new(AtomicUsize::new(0));
+        let pending_stun: Arc<std::sync::Mutex<PendingStunMap>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending_stun_count = Arc::new(AtomicUsize::new(0));
         let active_dht_peers: Arc<std::sync::Mutex<PendingDhtRpcs>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
         let active_dht_count = Arc::new(AtomicUsize::new(0));
@@ -192,6 +213,8 @@ impl UdpMux {
         let sock_clone = socket.clone();
         let pending_clone = pending_trackers.clone();
         let pending_count_clone = pending_tracker_count.clone();
+        let pending_stun_clone = pending_stun.clone();
+        let pending_stun_count_clone = pending_stun_count.clone();
         let dht_peers_clone = active_dht_peers.clone();
         let dht_count_clone = active_dht_count.clone();
         let utp_conns_clone = active_utp_conns.clone();
@@ -252,6 +275,30 @@ impl UdpMux {
                         let found = map.remove(&(from, tx_id));
                         if found.is_some() {
                             pending_count_clone.store(map.len(), Ordering::Release);
+                        }
+                        found
+                    };
+                    if let Some(tx) = maybe_sender {
+                        let _ = tx.send(pkt.to_vec());
+                        return;
+                    }
+                }
+
+                // 2.4. Outbound RFC 5389 STUN Binding Success response routed to matching
+                //      `discover_stun_reflexive` caller (zero mutex overhead when idle).
+                if n >= 20
+                    && pending_stun_count_clone.load(Ordering::Acquire) > 0
+                    && pkt[0] == 0x01
+                    && pkt[1] == 0x01
+                    && pkt[4..8] == crate::stun::STUN_MAGIC_COOKIE
+                {
+                    let mut tx_id = [0u8; 12];
+                    tx_id.copy_from_slice(&pkt[8..20]);
+                    let maybe_sender = {
+                        let mut map = pending_stun_clone.lock().unwrap_or_else(|e| e.into_inner());
+                        let found = map.remove(&(from, tx_id));
+                        if found.is_some() {
+                            pending_stun_count_clone.store(map.len(), Ordering::Release);
                         }
                         found
                     };
@@ -349,6 +396,14 @@ impl UdpMux {
                         }
                     };
                     demux_one(&buf[..n], raw_from);
+                    // Drain up to 31 immediately buffered datagrams per wakeup (matching Linux
+                    // `recvmmsg` batching) to cut async wakeup overhead on gigabit uTP transfers.
+                    for _ in 0..31 {
+                        match sock_clone.try_recv_from(&mut buf) {
+                            Ok((bn, bfrom)) => demux_one(&buf[..bn], bfrom),
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
         });
@@ -359,6 +414,8 @@ impl UdpMux {
             dual_stack_v6,
             pending_trackers,
             pending_tracker_count,
+            pending_stun,
+            pending_stun_count,
             active_dht_peers,
             active_dht_count,
             active_utp_conns,
@@ -443,7 +500,25 @@ impl UdpMux {
         {
             let mut total_bytes = 0usize;
             for pkt in packets {
-                total_bytes += self.socket.send_to(pkt, wire_target).await?;
+                for attempt in 0..4 {
+                    match self.socket.try_send_to(pkt, wire_target) {
+                        Ok(n) => {
+                            total_bytes += n;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            total_bytes += self.socket.send_to(pkt, wire_target).await?;
+                            break;
+                        }
+                        // macOS/BSD ENOBUFS (55) or Linux ENOBUFS (105): yield briefly and retry.
+                        Err(e)
+                            if matches!(e.raw_os_error(), Some(55) | Some(105)) && attempt < 3 =>
+                        {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
             }
             Ok(total_bytes)
         }
@@ -540,6 +615,44 @@ impl UdpMux {
                 "UDP tracker {canonical} timed out"
             ))),
         }
+    }
+
+    /// Discover this `UdpMux` socket's external NAT-mapped `SocketAddr` by sending an RFC 5389
+    /// STUN Binding Request directly from the shared uTP/DHT UDP port. Enables simultaneous
+    /// NAT-to-NAT uTP hole-punching using the exact port mapping owned by `UtpSocket`.
+    pub async fn discover_stun_reflexive(
+        &self,
+        server: SocketAddr,
+        timeout: std::time::Duration,
+    ) -> Option<SocketAddr> {
+        let canonical = canonicalize_udp_addr(server);
+        let wire_target = self.socket_target(canonical);
+        let mut tx_id = [0u8; 12];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut tx_id);
+        let (tx, rx) = oneshot::channel();
+        let key = (canonical, tx_id);
+        {
+            let mut map = self.pending_stun.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PENDING_STUN {
+                map.retain(|_, sender| !sender.is_closed());
+                if map.len() >= MAX_PENDING_STUN {
+                    return None;
+                }
+            }
+            map.insert(key, tx);
+            self.pending_stun_count.store(map.len(), Ordering::Release);
+        }
+        let _guard = PendingStunGuard {
+            map: self.pending_stun.clone(),
+            count: self.pending_stun_count.clone(),
+            key,
+        };
+        let req = crate::stun::build_binding_request(tx_id);
+        if self.socket.send_to(&req, wire_target).await.is_err() {
+            return None;
+        }
+        let reply = tokio::time::timeout(timeout, rx).await.ok()?.ok()?;
+        crate::stun::parse_binding_response(&reply, &tx_id)
     }
 
     pub async fn shutdown(&self) {

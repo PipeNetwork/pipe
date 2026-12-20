@@ -2538,6 +2538,7 @@ pub struct Swarm {
     storage: Arc<Mutex<TorrentStorage>>,
     picker: Arc<Mutex<PickerState>>,
     peer_id: [u8; 20],
+    local_tcp_port: u16,
     advertised_port: Arc<std::sync::atomic::AtomicU16>,
     upload_limiter: Arc<RateLimiter>,
     download_limiter: Arc<RateLimiter>,
@@ -2569,6 +2570,7 @@ pub struct Swarm {
     piece_write_sem: Arc<Semaphore>,
     bytes_uploaded: Arc<AtomicU64>,
     bytes_downloaded: Arc<AtomicU64>,
+    direct_bt_pieces_verified: Arc<AtomicU64>,
     has_leaf_verified_pieces: Arc<AtomicBool>,
     webseed_rate_limited: Arc<AtomicBool>,
     webseed_disabled_urls: Arc<std::sync::Mutex<HashMap<String, u32>>>,
@@ -3324,6 +3326,270 @@ impl Swarm {
                 swarm.active_peer_addrs.lock().await.remove(&peer_addr);
             });
         })
+    }
+
+    pub(crate) fn local_tcp_port(&self) -> u16 {
+        self.local_tcp_port
+    }
+
+    pub(crate) fn advertised_tcp_port(&self) -> u16 {
+        let p = self.advertised_port.load(Ordering::Relaxed);
+        if p != 0 {
+            p
+        } else {
+            self.local_tcp_port
+        }
+    }
+
+    pub(crate) fn udp_mux(&self) -> &Arc<UdpMux> {
+        &self.udp_mux
+    }
+
+    pub(crate) fn connected_peer_count(&self) -> usize {
+        self.connected_peers.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn direct_bt_pieces_verified(&self) -> u64 {
+        self.direct_bt_pieces_verified.load(Ordering::Acquire)
+    }
+
+    /// Initiate a direct simultaneous uTP hole-punch dial (e.g. triggered by in-band `0x10`
+    /// WebRTC direct-upgrade coordination so NATed Pipe nodes punch UDP pinholes simultaneously).
+    pub(crate) fn dial_utp_holepunch_addr(self: &Arc<Self>, raw_peer_addr: SocketAddr) {
+        let swarm = self.clone();
+        tokio::spawn(async move {
+            swarm.dial_utp_holepunch(raw_peer_addr).await;
+        });
+    }
+
+    /// Happy-Eyeballs direct NAT upgrade coordinated over an open `pipe-bt-v1` WebRTC channel:
+    /// races Direct TCP (PQ TLS 1.3, ~8–10 Gbps) and simultaneous uTP NAT hole-punching in
+    /// parallel so uTP `ST_SYN` opens NAT UDP pinholes at `t=0ms` while preferring TCP whenever
+    /// reachable (same-LAN, UPnP/NAT-PMP/PCP, or public IP).
+    pub(crate) fn dial_direct_nat_upgrade(
+        self: &Arc<Self>,
+        raw_tcp_addrs: Vec<SocketAddr>,
+        raw_utp_addrs: Vec<SocketAddr>,
+    ) {
+        let swarm = self.clone();
+        tokio::spawn(async move {
+            if *swarm.shutdown_tx.borrow()
+                || swarm.connected_peers.load(Ordering::Acquire) >= swarm.config.max_peers_per_swarm
+            {
+                return;
+            }
+            let tcp_addrs: Vec<SocketAddr> = raw_tcp_addrs
+                .into_iter()
+                .map(crate::udp_mux::canonicalize_udp_addr)
+                .filter(|a| a.port() != 0 && !swarm.is_ip_banned(a.ip()))
+                .collect();
+            let utp_addrs: Vec<SocketAddr> = if swarm.requires_encrypted_peers() {
+                Vec::new()
+            } else {
+                raw_utp_addrs
+                    .into_iter()
+                    .map(crate::udp_mux::canonicalize_udp_addr)
+                    .filter(|a| a.port() != 0 && !swarm.is_ip_banned(a.ip()))
+                    .collect()
+            };
+            let Some(&guard_addr) = tcp_addrs.first().or_else(|| utp_addrs.first()) else {
+                return;
+            };
+            let Ok(dial_permit) = swarm.dial_sem.clone().try_acquire_owned() else {
+                return;
+            };
+            {
+                let mut active = swarm.active_peer_addrs.lock().await;
+                if active.len() >= swarm.config.max_peers_per_swarm
+                    || tcp_addrs.iter().any(|a| active.contains(a))
+                    || utp_addrs.iter().any(|a| active.contains(a))
+                {
+                    return;
+                }
+                if !guard_addr.ip().is_loopback() {
+                    let bucket = rate_bucket(guard_addr.ip());
+                    let prefix = capped_prefix(guard_addr.ip());
+                    let mut same_ip = 0usize;
+                    let mut same_prefix = 0usize;
+                    for existing in active.iter() {
+                        if bucket.is_some() && rate_bucket(existing.ip()) == bucket {
+                            same_ip += 1;
+                        }
+                        if prefix.is_some() && capped_prefix(existing.ip()) == prefix {
+                            same_prefix += 1;
+                        }
+                    }
+                    if same_ip >= MAX_PEERS_PER_IP_PER_SWARM
+                        || same_prefix >= MAX_PEERS_PER_PREFIX_PER_SWARM
+                    {
+                        return;
+                    }
+                }
+                active.insert(guard_addr);
+            }
+
+            enum DirectWin {
+                Tls(SocketAddr, Box<tokio_rustls::client::TlsStream<TcpStream>>),
+                PlainTcp(SocketAddr, TcpStream),
+                Utp(SocketAddr, crate::utp::UtpStream),
+            }
+
+            let mut tcp_set: tokio::task::JoinSet<Option<DirectWin>> = tokio::task::JoinSet::new();
+            for addr in tcp_addrs {
+                let sw_c = swarm.clone();
+                tcp_set.spawn(async move {
+                    if sw_c.config.peer_encryption != PeerEncryptionMode::Plaintext {
+                        if let Ok(tls) = connect_tcp_pq_tls_with_material(
+                            addr,
+                            Duration::from_millis(2500),
+                            &sw_c.node_tls,
+                            &sw_c.config.allowed_peer_pubkeys,
+                        )
+                        .await
+                        {
+                            return Some(DirectWin::Tls(addr, Box::new(tls)));
+                        }
+                        if sw_c.requires_encrypted_peers() {
+                            return None;
+                        }
+                    }
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(Duration::from_millis(2000), TcpStream::connect(addr))
+                            .await
+                    {
+                        configure_peer_tcp_stream(&stream);
+                        return Some(DirectWin::PlainTcp(addr, stream));
+                    }
+                    None
+                });
+            }
+
+            let mut utp_set: tokio::task::JoinSet<Option<DirectWin>> = tokio::task::JoinSet::new();
+            let mut utp_pending = Some(utp_addrs);
+            // Give Direct TCP (PQ TLS 1.3, ~8–10 Gbps) a brief 50ms head start synchronized with
+            // the seeder before launching simultaneous uTP hole-punching, so reachable TCP peers
+            // get a clean uncontended TCP stream while firewalled dual-NAT peers punch uTP together.
+            let mut utp_launch_at = if tcp_set.is_empty() {
+                None
+            } else {
+                Some(tokio::time::Instant::now() + Duration::from_millis(50))
+            };
+            if utp_launch_at.is_none() {
+                if let Some(addrs) = utp_pending.take() {
+                    for addr in addrs {
+                        let utp_c = swarm.utp.clone();
+                        utp_set.spawn(async move {
+                            utp_c
+                                .connect(addr, Duration::from_secs(4))
+                                .await
+                                .ok()
+                                .map(|s| DirectWin::Utp(addr, s))
+                        });
+                    }
+                }
+            }
+
+            let mut winner: Option<DirectWin> = None;
+            let mut utp_fallback: Option<DirectWin> = None;
+            let mut tcp_grace_deadline: Option<tokio::time::Instant> = None;
+
+            loop {
+                if tcp_set.is_empty() && utp_set.is_empty() && utp_pending.is_none() {
+                    break;
+                }
+                let utp_start_sleep = async {
+                    if let Some(d) = utp_launch_at {
+                        tokio::time::sleep_until(d).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let grace_sleep = async {
+                    if let Some(d) = tcp_grace_deadline {
+                        tokio::time::sleep_until(d).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    Some(res) = tcp_set.join_next(), if !tcp_set.is_empty() => {
+                        if let Ok(Some(win)) = res {
+                            winner = Some(win);
+                            break;
+                        }
+                        if tcp_set.is_empty() {
+                            if utp_fallback.is_some() {
+                                winner = utp_fallback.take();
+                                break;
+                            }
+                            // TCP failed fast (e.g. ECONNREFUSED): punch uTP immediately!
+                            utp_launch_at = None;
+                            if let Some(addrs) = utp_pending.take() {
+                                for addr in addrs {
+                                    let utp_c = swarm.utp.clone();
+                                    utp_set.spawn(async move {
+                                        utp_c
+                                            .connect(addr, Duration::from_secs(4))
+                                            .await
+                                            .ok()
+                                            .map(|s| DirectWin::Utp(addr, s))
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ = utp_start_sleep => {
+                        utp_launch_at = None;
+                        if let Some(addrs) = utp_pending.take() {
+                            for addr in addrs {
+                                let utp_c = swarm.utp.clone();
+                                utp_set.spawn(async move {
+                                    utp_c
+                                        .connect(addr, Duration::from_secs(4))
+                                        .await
+                                        .ok()
+                                        .map(|s| DirectWin::Utp(addr, s))
+                                });
+                            }
+                        }
+                    }
+                    Some(res) = utp_set.join_next(), if !utp_set.is_empty() && utp_fallback.is_none() => {
+                        if let Ok(Some(win)) = res {
+                            if tcp_set.is_empty() {
+                                winner = Some(win);
+                                break;
+                            }
+                            // Give in-flight TCP PQ TLS 1.3 a brief 80ms grace window so TCP
+                            // still wins whenever reachable; otherwise switch to uTP immediately.
+                            utp_fallback = Some(win);
+                            tcp_grace_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(80));
+                        }
+                    }
+                    _ = grace_sleep => {
+                        winner = utp_fallback.take();
+                        break;
+                    }
+                }
+            }
+            tcp_set.abort_all();
+            utp_set.abort_all();
+            drop(dial_permit);
+
+            if let Some(win) = winner {
+                let _ = match win {
+                    DirectWin::Tls(addr, stream) => {
+                        swarm.run_outbound_stream(*stream, addr, true).await
+                    }
+                    DirectWin::PlainTcp(addr, stream) => {
+                        swarm.run_outbound_stream(stream, addr, false).await
+                    }
+                    DirectWin::Utp(addr, stream) => {
+                        swarm.run_outbound_stream(stream, addr, false).await
+                    }
+                };
+            }
+            swarm.active_peer_addrs.lock().await.remove(&guard_addr);
+        });
     }
 
     /// Best-effort automatic BEP-55 fallback when a PEX-learned peer fails direct TCP+uTP connect.
@@ -6093,6 +6359,11 @@ impl Swarm {
                                                     };
                                                 (was_new, done, resume_job)
                                             };
+                                            if was_new {
+                                                swarm_bg
+                                                    .direct_bt_pieces_verified
+                                                    .fetch_add(1, Ordering::Release);
+                                            }
                                             if let Some(job) = resume_job {
                                                 let resume_io_guard = IoJobGuard::enter(
                                                     swarm_bg.active_io_jobs.clone(),
@@ -7565,6 +7836,7 @@ impl SwarmNode {
             storage: Arc::new(Mutex::new(storage)),
             picker: Arc::new(Mutex::new(PickerState::new(piece_count))),
             peer_id: self.peer_id,
+            local_tcp_port: self.tcp_addr.port(),
             advertised_port: Arc::clone(&self.advertised_port),
             upload_limiter: self.upload_limiter.clone(),
             download_limiter: self.download_limiter.clone(),
@@ -7598,6 +7870,7 @@ impl SwarmNode {
             piece_write_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PIECE_WRITES)),
             bytes_uploaded: Arc::new(AtomicU64::new(0)),
             bytes_downloaded: Arc::new(AtomicU64::new(0)),
+            direct_bt_pieces_verified: Arc::new(AtomicU64::new(0)),
             has_leaf_verified_pieces: Arc::new(AtomicBool::new(false)),
             webseed_rate_limited: Arc::new(AtomicBool::new(false)),
             webseed_disabled_urls: Arc::new(std::sync::Mutex::new(HashMap::new())),
