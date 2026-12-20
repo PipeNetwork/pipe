@@ -2503,6 +2503,8 @@ mod receipt_tests {
         let active_bg = active_puts.clone();
         let peak_bg = peak_puts.clone();
         let complete_bg = complete_xml.clone();
+        let reached_peak = Arc::new(tokio::sync::Notify::new());
+        let reached_peak_bg = reached_peak.clone();
         let srv = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             loop {
@@ -2512,6 +2514,7 @@ mod receipt_tests {
                 let active_c = active_bg.clone();
                 let peak_c = peak_bg.clone();
                 let complete_c = complete_bg.clone();
+                let reached_c = reached_peak_bg.clone();
                 tokio::spawn(async move {
                     let mut hdr = Vec::new();
                     let mut b = [0u8; 1];
@@ -2544,7 +2547,10 @@ mod receipt_tests {
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(0);
                         let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak_c.fetch_max(cur, Ordering::SeqCst);
+                        let prev_peak = peak_c.fetch_max(cur, Ordering::SeqCst);
+                        if cur >= 3 && prev_peak < 3 {
+                            reached_c.notify_waiters();
+                        }
                         let mut rem = content_len;
                         let mut sink = vec![0u8; 64 * 1024];
                         while rem > 0 {
@@ -2554,7 +2560,16 @@ mod receipt_tests {
                                 Ok(r) => rem -= r,
                             }
                         }
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        // Hold PUT handlers open until 3 concurrent PUTs overlap (up to 5s),
+                        // eliminating timing flakes on busy CI runners while still failing if
+                        // the uploader does not issue >= 3 concurrent part PUTs.
+                        if peak_c.load(Ordering::SeqCst) < 3 {
+                            let notified = reached_c.notified();
+                            if peak_c.load(Ordering::SeqCst) < 3 {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(5), notified).await;
+                            }
+                        }
                         active_c.fetch_sub(1, Ordering::SeqCst);
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nETag: \"p-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
