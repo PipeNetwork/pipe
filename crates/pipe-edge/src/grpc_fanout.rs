@@ -93,10 +93,52 @@ fn normalize_subscriber_ip(ip: IpAddr, is_gateway: bool) -> IpAddr {
     }
 }
 
+/// Supported wire encodings for streaming gRPC frames (`identity` or bounded `zstd`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcStreamEncoding {
+    Identity,
+    Zstd,
+}
+
+/// Strictly parse `grpc-encoding` response headers for streaming feeds, failing closed on
+/// multi-header smuggling or unsupported encodings (`gzip`, `deflate`, etc.).
+pub fn parse_stream_grpc_encoding(headers: &HeaderMap) -> Result<GrpcStreamEncoding> {
+    let mut resolved: Option<GrpcStreamEncoding> = None;
+    for val in headers.get_all("grpc-encoding") {
+        let raw = val
+            .to_str()
+            .map_err(|_| EdgeError::Upstream("non-UTF-8 grpc-encoding header".into()))?
+            .trim();
+        let enc = if raw.is_empty() || raw.eq_ignore_ascii_case("identity") {
+            GrpcStreamEncoding::Identity
+        } else if raw.eq_ignore_ascii_case("zstd") {
+            GrpcStreamEncoding::Zstd
+        } else {
+            return Err(EdgeError::Upstream(format!(
+                "unsupported grpc-encoding '{raw}' (only identity or zstd permitted)"
+            )));
+        };
+        if let Some(prev) = resolved {
+            if prev != enc {
+                return Err(EdgeError::Upstream(
+                    "conflicting multi-value grpc-encoding headers rejected".into(),
+                ));
+            }
+        }
+        resolved = Some(enc);
+    }
+    Ok(resolved.unwrap_or(GrpcStreamEncoding::Identity))
+}
+
 /// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
-/// from `buf`, invoking `on_frame` for each complete frame without intermediate `Vec` allocation
-/// and leaving any trailing partial frame in `buf`.
-pub fn drain_grpc_frames_each<F>(buf: &mut BytesMut, mut on_frame: F) -> Result<()>
+/// from `buf`, decompressing bounded `zstd` frames (capped at [`MAX_GRPC_FRAME_BYTES`] against
+/// zip-bomb DoS) into canonical uncompressed 5-byte gRPC frames (`compressed == 0`), and invoking
+/// `on_frame` for each complete frame.
+pub fn drain_grpc_frames_each_encoded<F>(
+    buf: &mut BytesMut,
+    encoding: GrpcStreamEncoding,
+    mut on_frame: F,
+) -> Result<()>
 where
     F: FnMut(Bytes),
 {
@@ -106,10 +148,16 @@ where
             break;
         }
         let compressed = buf[0];
-        if compressed != 0 {
+        if compressed > 1 {
             return Err(EdgeError::Upstream(format!(
-                "unsupported compressed gRPC frame flag {compressed} (only identity encoding permitted)"
+                "invalid gRPC frame compression flag {compressed}"
             )));
+        }
+        if compressed == 1 && encoding != GrpcStreamEncoding::Zstd {
+            return Err(EdgeError::Upstream(
+                "unsupported compressed gRPC frame flag 1 (only identity encoding permitted)"
+                    .into(),
+            ));
         }
         let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
         if msg_len > MAX_GRPC_FRAME_BYTES {
@@ -121,11 +169,20 @@ where
         if buf.len() < total {
             break;
         }
-        // SECURITY/MEMORY: Always copy-detach frames <= DETACH_SLAB_MIN_CAPACITY instead of
-        // `split_to().freeze()`. `BytesMut::capacity()` reports only remaining suffix capacity
-        // (shrinking after each `split_to`/`advance`), so inspecting `buf.capacity()` cannot tell
-        // whether `buf` points into a promoted 16-32 MiB `KIND_ARC` slab.
-        let frame = if total <= DETACH_SLAB_MIN_CAPACITY {
+        let frame = if compressed == 1 {
+            let decompressed = zstd::bulk::decompress(&buf[5..total], MAX_GRPC_FRAME_BYTES)
+                .map_err(|e| {
+                    EdgeError::Upstream(format!("zstd gRPC frame decompress failed: {e}"))
+                })?;
+            if decompressed.len() > MAX_GRPC_FRAME_BYTES {
+                return Err(EdgeError::Upstream(format!(
+                    "decompressed zstd gRPC frame {} exceeds {MAX_GRPC_FRAME_BYTES} byte cap",
+                    decompressed.len()
+                )));
+            }
+            buf.advance(total);
+            encode_grpc_frame(&decompressed)
+        } else if total <= DETACH_SLAB_MIN_CAPACITY {
             let detached = Bytes::copy_from_slice(&buf[..total]);
             buf.advance(total);
             detached
@@ -145,6 +202,16 @@ where
         *buf = fresh;
     }
     Ok(())
+}
+
+/// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
+/// from `buf`, invoking `on_frame` for each complete frame without intermediate `Vec` allocation
+/// and leaving any trailing partial frame in `buf`.
+pub fn drain_grpc_frames_each<F>(buf: &mut BytesMut, on_frame: F) -> Result<()>
+where
+    F: FnMut(Bytes),
+{
+    drain_grpc_frames_each_encoded(buf, GrpcStreamEncoding::Identity, on_frame)
 }
 
 /// Parse all complete 5-byte length-prefixed gRPC frames (`[compressed:1][len:4][payload:len]`)
@@ -229,6 +296,23 @@ pub fn encode_grpc_frame(payload: &[u8]) -> Bytes {
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
     out.freeze()
+}
+
+/// Encode a raw protobuf payload into a zstd-compressed (or uncompressed when `want_zstd == false`
+/// or payload is tiny) 5-byte length-prefixed gRPC frame.
+pub fn encode_grpc_frame_maybe_zstd(payload: &[u8], want_zstd: bool) -> Result<Bytes> {
+    if want_zstd && payload.len() >= 64 {
+        let compressed = zstd::bulk::compress(payload, 1)
+            .map_err(|e| EdgeError::Upstream(format!("zstd gRPC frame compress failed: {e}")))?;
+        if compressed.len() < payload.len() {
+            let mut out = BytesMut::with_capacity(5 + compressed.len());
+            out.extend_from_slice(&[1u8]);
+            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+            out.extend_from_slice(&compressed);
+            return Ok(out.freeze());
+        }
+    }
+    Ok(encode_grpc_frame(payload))
 }
 
 /// Live telemetry for the gRPC streaming fan-out hub.
@@ -746,7 +830,7 @@ impl GrpcFanoutHub {
             .method("POST")
             .uri(&uri)
             .header("content-type", "application/grpc")
-            .header("grpc-accept-encoding", "identity")
+            .header("grpc-accept-encoding", "zstd,identity")
             .header("te", "trailers")
             .header(HDR_NODE_PUBKEY, node_pk)
             .header(HDR_NODE_TS, node_ts)
@@ -829,16 +913,8 @@ impl GrpcFanoutHub {
             return Err((err, grpc_code, frames_sent));
         }
 
-        if !headers_have_only_identity_grpc_encoding(resp.headers()) {
-            return Err((
-                EdgeError::Upstream(
-                    "upstream gRPC stream used unsupported grpc-encoding (only identity permitted)"
-                        .into(),
-                ),
-                None,
-                frames_sent,
-            ));
-        }
+        let stream_encoding =
+            parse_stream_grpc_encoding(resp.headers()).map_err(|e| (e, None, frames_sent))?;
 
         // Check standard gRPC Trailers-Only errors carried directly in initial HEADERS.
         let mut saw_grpc_status = resp.headers().contains_key("grpc-status");
@@ -896,7 +972,7 @@ impl GrpcFanoutHub {
                             ));
                         }
                         buf.extend_from_slice(data);
-                        drain_grpc_frames_each(&mut buf, |complete| {
+                        drain_grpc_frames_each_encoded(&mut buf, stream_encoding, |complete| {
                             frames_sent = frames_sent.saturating_add(1);
                             let subs = tx.receiver_count() as u64;
                             if subs > 0 {

@@ -13,6 +13,7 @@ pub mod gateway_auth;
 pub mod grpc_fanout;
 pub mod policy;
 pub mod server;
+pub mod stream_router;
 
 pub use error::{EdgeError, Result};
 pub use server::{

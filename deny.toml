@@ -35,7 +35,8 @@ ignore = [
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception", # cranelift / wasmtime
-    "BSD-3-Clause",                   # curve25519-dalek, ed25519-dalek, subtle, instant, aws-lc-sys
+    "BSD-2-Clause",                   # zstd-sys (libzstd)
+    "BSD-3-Clause",                   # curve25519-dalek, ed25519-dalek, subtle, instant, aws-lc-sys, zstd-sys
     "CDLA-Permissive-2.0",            # webpki-roots (Mozilla CA bundle data)
     "ISC",                            # ring, rustls-webpki, untrusted, aws-lc-rs / aws-lc-sys
     "MIT",

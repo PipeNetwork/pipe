@@ -1,0 +1,149 @@
+// Canonical Pipe Network Solana gRPC Edge Streaming Protocol (v1).
+//
+// Served by public-IP verified Pipe Edge nodes on port 6882 over mutual PQ TLS 1.3
+// (`X25519MLKEM768` + `h2`) with optional `grpc-encoding: zstd` frame compression.
+//
+// Security properties:
+// - Customer `psol_` API keys NEVER leave Lattice or touch any Pipe Edge node.
+// - Clients present an ephemeral in-memory Ed25519 mTLS client cert bound cryptographically
+//   via TLS 1.3 `CertificateVerify` to a short-lived Witness-signed `StreamSessionGrant`
+//   (Ed25519 + ML-DSA-65) in header `x-pipe-stream-grant`.
+// - Every downstream `SignedFrame` carries an origin Ed25519 signature over
+//   `"pipe-edge-stream-frame-v1\n" || feed_id || "\n" || slot_be8 || seq_no_be8 ||
+//    origin_ts_ms_be8 || payload_kind_be4 || sha256(payload)` so untrusted community
+//   nodes cannot forge, modify, or silently reorder Solana data.
+// - Shared canonical feeds carry strictly monotonic `seq_no` for instant censorship
+//   detection; filtered Geyser feeds preserve `origin_sig` untouched and emit per-slot
+//   signed `SlotSummary` messages for tip freshness checks against warm standby nodes.
+// - Clients periodically countersign `DeliveryReceipt` messages over
+//   `"pipe-edge-stream-receipt-v1\n{session_id}\n{node_pubkey}\n{feed_id}\n"
+//    "{seq_high_water}\n{frames_received}\n{bytes_received}\n{ts_ms}"`
+//   so neither rogue nodes nor abusive clients can forge billing or payout metrics.
+
+syntax = "proto3";
+
+package pipe.edge.v1;
+
+option go_package = "github.com/PipeNetwork/pipe/sdks/solana-grpc/go/pipegrpc/proto;proto";
+
+service StreamRouter {
+  rpc Subscribe(stream StreamClientMessage) returns (stream StreamServerMessage);
+}
+
+message StreamClientMessage {
+  oneof body {
+    SubscribeRequest subscribe = 1;
+    FilterUpdate filter_update = 2;
+    Ping ping = 3;
+    DeliveryReceipt receipt = 4;
+  }
+}
+
+message SubscribeRequest {
+  // Canonical feed kind: "shredstream", "trader_signals", "geyser_shared", or "geyser_filtered".
+  string feed_kind = 1;
+  // Upstream gRPC method path (e.g. "/geyser.Geyser/Subscribe",
+  // "/shredstream.ShredstreamProxy/SubscribeEntries",
+  // "/pipe.trader.v1.PipeTraderSignals/Subscribe").
+  string upstream_path = 2;
+  // Optional raw upstream subscribe payload for shared canonical feeds.
+  bytes initial_subscribe_payload = 3;
+  // Optional dynamic local filter when feed_kind == "geyser_filtered".
+  GeyserFilter filter = 4;
+  // Optional Solana slot to resume from (0 = tip).
+  uint64 from_slot = 5;
+  // Prefer zstd-compressed gRPC response frames.
+  bool want_zstd = 6;
+  // 0 = primary stream, 1 = standby / active-active dual-stream secondary.
+  uint32 stream_slot = 7;
+}
+
+message FilterUpdate {
+  GeyserFilter filter = 1;
+}
+
+message GeyserFilter {
+  // Base58 Solana account pubkeys to match.
+  repeated string accounts = 1;
+  // Base58 Solana program IDs to match.
+  repeated string programs = 2;
+  // Base58 account owner pubkeys to match.
+  repeated string owners = 3;
+  bool slots = 4;
+  bool transactions = 5;
+  bool account_updates = 6;
+  bool blocks = 7;
+  bool include_votes = 8;
+  bool include_failed = 9;
+  // "processed", "confirmed", or "finalized".
+  string commitment = 10;
+}
+
+message Ping {
+  int64 id = 1;
+  int64 client_ts_ms = 2;
+}
+
+message DeliveryReceipt {
+  string session_id = 1;
+  string node_pubkey = 2;
+  string feed_id = 3;
+  uint64 seq_high_water = 4;
+  uint64 frames_received = 5;
+  uint64 bytes_received = 6;
+  int64 ts_ms = 7;
+  // 64-byte Ed25519 signature by the ephemeral mTLS client private key.
+  bytes client_sig = 8;
+}
+
+message StreamServerMessage {
+  oneof body {
+    SignedFrame frame = 1;
+    Pong pong = 2;
+    SlotSummary slot_summary = 3;
+    StreamError error = 4;
+  }
+}
+
+message SignedFrame {
+  string feed_id = 1;
+  uint64 slot = 2;
+  uint64 seq_no = 3;
+  int64 origin_ts_ms = 4;
+  // 1 = shred, 2 = trader_signal, 3 = geyser_update.
+  uint32 payload_kind = 5;
+  // Raw native protobuf (or JSON) payload bytes, preserved untouched for signature verification.
+  bytes payload = 6;
+  // 64-char lowercase hex Ed25519 public key of the Pipe origin signer.
+  string origin_pubkey = 7;
+  // 64-byte Ed25519 signature by origin_pubkey.
+  bytes origin_sig = 8;
+  // Bit 0 (0x01): filtered_subset (intentional seq_no gaps permitted on local Geyser demux).
+  // Bit 1 (0x02): leader_signed_shred (payload carries Solana leader Ed25519 signature).
+  uint32 flags = 9;
+}
+
+message Pong {
+  int64 id = 1;
+  int64 client_ts_ms = 2;
+  int64 node_ts_ms = 3;
+  uint64 head_slot = 4;
+  int64 origin_lag_ms = 5;
+}
+
+message SlotSummary {
+  string feed_id = 1;
+  uint64 slot = 2;
+  uint64 last_seq_no = 3;
+  uint32 total_items = 4;
+  // 32-byte SHA-256 chain digest over all frame hashes in this slot.
+  bytes items_root = 5;
+  string origin_pubkey = 6;
+  bytes origin_sig = 7;
+}
+
+message StreamError {
+  uint32 code = 1;
+  string message = 2;
+  bool fatal = 3;
+}

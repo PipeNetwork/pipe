@@ -6,6 +6,8 @@ publish = false
 description = "Zero-config Pipe Edge CDN plane for REST API caching, Solana JSON-RPC read caching, and HTTP/2 h2c unary & server-streaming gRPC fan-out"
 
 [dependencies]
+base64 = "0.22"
+bs58 = "0.5"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
@@ -27,6 +29,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "sync", "time"] }
 url = "2"
 webpki-roots = "1"
+zstd = "0.13"
 
 [dev-dependencies]
 pipe-pq = { path = "../pipe-pq", features = ["test-certs"] }

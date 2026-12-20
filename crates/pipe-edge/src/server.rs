@@ -221,6 +221,96 @@ pub fn require_edge_tls() -> bool {
     )
 }
 
+/// Optional TLS 1.3 Ed25519 mTLS client certificate verifier for Pipe Edge servers.
+///
+/// Sets `client_auth_mandatory() == false` so existing HTTPS/HTTP2 callers (`/_pipe/edge/health`,
+/// regional gateways, REST/RPC readers) without client certificates continue working identically,
+/// while `/pipe.edge.v1.StreamRouter/Subscribe` strictly verifies the negotiated Ed25519 client
+/// leaf SPKI against the Witness-signed `StreamSessionGrant.client_pubkey`.
+#[derive(Debug)]
+struct OptionalEd25519ClientCertVerifier;
+
+impl rustls::server::danger::ClientCertVerifier for OptionalEd25519ClientCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let pk_bytes = pipe_pq::tls::extract_ed25519_spki_pubkey(end_entity.as_ref()).ok_or(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
+        )?;
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        if vk.is_weak() {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme != rustls::SignatureScheme::ED25519 {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadSignature,
+            ));
+        }
+        let pk_bytes = pipe_pq::tls::extract_ed25519_spki_pubkey(cert.as_ref()).ok_or(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding),
+        )?;
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        if vk.is_weak() {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        let sig_arr: [u8; 64] = dss.signature().try_into().map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+        })?;
+        let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+        vk.verify_strict(message, &sig).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature)
+        })?;
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        vec![rustls::SignatureScheme::ED25519]
+    }
+}
+
 /// Build a post-quantum hybrid (`X25519MLKEM768` preferred), 256-bit-only `rustls::ServerConfig`
 /// advertising HTTP/2 (`h2`) and HTTP/1.1 ALPN for encrypted gateway-to-node edge links.
 /// When `PIPE_TLS_REQUIRE_PQ=1` is set, strictly enforces TLS 1.3 + ML-KEM hybrid KEX only.
@@ -237,10 +327,11 @@ pub fn build_pq_tls_server_config(
     };
     let mut cfg = builder
         .map_err(|e| EdgeError::Tls(format!("PQ TLS version config failed: {e}")))?
-        .with_no_client_auth()
+        .with_client_cert_verifier(Arc::new(OptionalEd25519ClientCertVerifier))
         .with_single_cert(certs, key)
         .map_err(|e| EdgeError::Tls(format!("PQ TLS server certificate invalid: {e}")))?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.send_tls13_tickets = 0;
     Ok(Arc::new(cfg))
 }
 
@@ -256,10 +347,11 @@ pub fn build_auto_node_pq_tls_server_config(
         rustls::ServerConfig::builder_with_provider(pipe_pq::tls::arc_strict_pq_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| EdgeError::Tls(format!("auto PQ TLS version config failed: {e}")))?
-            .with_no_client_auth()
+            .with_client_cert_verifier(Arc::new(OptionalEd25519ClientCertVerifier))
             .with_single_cert(certs, key)
             .map_err(|e| EdgeError::Tls(format!("auto PQ TLS cert invalid: {e}")))?;
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.send_tls13_tickets = 0;
     Ok(Arc::new(cfg))
 }
 
@@ -317,12 +409,13 @@ pub fn build_pq_tls_server_config_with_node_fallback(
     };
     let mut cfg = builder
         .map_err(|e| EdgeError::Tls(format!("PQ TLS version config failed: {e}")))?
-        .with_no_client_auth()
+        .with_client_cert_verifier(Arc::new(OptionalEd25519ClientCertVerifier))
         .with_cert_resolver(Arc::new(EdgeSniCertResolver {
             custom,
             node_identity,
         }));
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.send_tls13_tickets = 0;
     Ok(Arc::new(cfg))
 }
 
@@ -2145,6 +2238,7 @@ struct EdgeRuntime {
     local_disk_cache_cap_bytes: u64,
     cache: Arc<EdgeCache>,
     grpc_hub: Arc<GrpcFanoutHub>,
+    stream_router: Arc<crate::stream_router::StreamRouterState>,
     origin_http: reqwest::Client,
     ip_limiter: IpRateLimiter,
     origin_fill_limiter: OriginFillLimiter,
@@ -3194,6 +3288,13 @@ impl EdgeServerHandle {
                 require_edge_tls(),
             ),
         };
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let stream_router = crate::stream_router::StreamRouterState::new(
+            opts.api_url.clone(),
+            opts.node_key.clone(),
+            opts.allow_loopback_origins,
+            shutdown_tx.subscribe(),
+        );
         let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
         let node_pubkey_hex = hex::encode(opts.node_key.verifying_key().to_bytes());
         let runtime = Arc::new(EdgeRuntime {
@@ -3217,6 +3318,7 @@ impl EdgeServerHandle {
             local_disk_cache_cap_bytes,
             cache,
             grpc_hub: grpc_hub.clone(),
+            stream_router,
             origin_http,
             ip_limiter: IpRateLimiter::new(),
             origin_fill_limiter: OriginFillLimiter::new(),
@@ -3257,8 +3359,6 @@ impl EdgeServerHandle {
                 })
             }));
         }
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         // Background witness-signed policy + zero-ceremony HTTPS PQ-TLS JWKS refresh loop
         let rt_pol = runtime.clone();
@@ -3533,27 +3633,6 @@ impl EdgeServerHandle {
                         let upload_rate_bps = rt_conn.upload_limiter.rate_bps();
                         let health_done = health_only.then(|| Arc::new(tokio::sync::Notify::new()));
                         let health_done_svc = health_done.clone();
-                        let service = service_fn(move |req: Request<Incoming>| {
-                            let rt = rt_conn.clone();
-                            let tracker = tracker_for_svc.clone();
-                            let done_notify = health_done_svc.clone();
-                            async move {
-                                let guard = ActiveRequestGuard::enter(&tracker);
-                                let resp = handle_edge_request(
-                                    rt,
-                                    peer_addr,
-                                    conn_is_tls,
-                                    health_only,
-                                    req,
-                                    guard,
-                                )
-                                .await;
-                                if let Some(n) = done_notify {
-                                    n.notify_one();
-                                }
-                                Ok::<_, std::convert::Infallible>(resp)
-                            }
-                        });
                         if use_tls {
                             let tls_timeout = if health_only {
                                 Duration::from_secs(2)
@@ -3566,6 +3645,36 @@ impl EdgeServerHandle {
                             )
                             .await
                             {
+                                let client_mtls_pubkey: Option<[u8; 32]> = tls_stream
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .and_then(|certs| certs.first())
+                                    .and_then(|leaf| {
+                                        pipe_pq::tls::extract_ed25519_spki_pubkey(leaf.as_ref())
+                                    });
+                                let service = service_fn(move |req: Request<Incoming>| {
+                                    let rt = rt_conn.clone();
+                                    let tracker = tracker_for_svc.clone();
+                                    let done_notify = health_done_svc.clone();
+                                    async move {
+                                        let guard = ActiveRequestGuard::enter(&tracker);
+                                        let resp = handle_edge_request(
+                                            rt,
+                                            peer_addr,
+                                            conn_is_tls,
+                                            client_mtls_pubkey,
+                                            health_only,
+                                            req,
+                                            guard,
+                                        )
+                                        .await;
+                                        if let Some(n) = done_notify {
+                                            n.notify_one();
+                                        }
+                                        Ok::<_, std::convert::Infallible>(resp)
+                                    }
+                                });
                                 let io = TokioIo::new(GuardedEdgeIo::new_with_rate(
                                     tls_stream,
                                     conn_tracker.clone(),
@@ -3586,6 +3695,28 @@ impl EdgeServerHandle {
                                 }
                             }
                         } else {
+                            let service = service_fn(move |req: Request<Incoming>| {
+                                let rt = rt_conn.clone();
+                                let tracker = tracker_for_svc.clone();
+                                let done_notify = health_done_svc.clone();
+                                async move {
+                                    let guard = ActiveRequestGuard::enter(&tracker);
+                                    let resp = handle_edge_request(
+                                        rt,
+                                        peer_addr,
+                                        conn_is_tls,
+                                        None,
+                                        health_only,
+                                        req,
+                                        guard,
+                                    )
+                                    .await;
+                                    if let Some(n) = done_notify {
+                                        n.notify_one();
+                                    }
+                                    Ok::<_, std::convert::Infallible>(resp)
+                                }
+                            });
                             let io = TokioIo::new(GuardedEdgeIo::new_with_rate(
                                 prefixed_stream,
                                 conn_tracker.clone(),
@@ -3657,6 +3788,21 @@ impl EdgeServerHandle {
 
     pub fn status(&self) -> EdgeServerStatus {
         self.runtime.status()
+    }
+
+    /// Immediately flush any verified client-countersigned `DeliveryReceipt`s to Lattice.
+    pub async fn flush_stream_receipts(&self) {
+        self.runtime.stream_router.flush_pending_receipts().await;
+    }
+
+    /// Count of client-countersigned `DeliveryReceipt`s verified by this edge node.
+    pub fn stream_receipts_verified(&self) -> u64 {
+        self.runtime.stream_router.receipts_verified_count()
+    }
+
+    /// Count of verified `DeliveryReceipt`s successfully flushed to Lattice.
+    pub fn stream_receipts_flushed(&self) -> u64 {
+        self.runtime.stream_router.receipts_flushed_count()
     }
 
     /// Manually inject a verified policy (e.g. during tests or immediate refresh).
@@ -3870,6 +4016,7 @@ async fn handle_edge_request(
     rt: Arc<EdgeRuntime>,
     peer_addr: SocketAddr,
     conn_is_tls: bool,
+    client_mtls_pubkey: Option<[u8; 32]>,
     health_only: bool,
     req: Request<Incoming>,
     req_guard: ActiveRequestGuard,
@@ -3887,6 +4034,7 @@ async fn handle_edge_request(
         peer_addr,
         caller,
         conn_is_tls,
+        client_mtls_pubkey,
         health_only,
         req,
         req_guard,
@@ -4015,11 +4163,38 @@ async fn handle_gateway_hello(
     }
 }
 
+struct StreamRouterGuardBody {
+    inner: BoxBody,
+    _guard: ActiveRequestGuard,
+}
+
+impl hyper::body::Body for StreamRouterGuardBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_edge_request_as(
     rt: Arc<EdgeRuntime>,
     peer_addr: SocketAddr,
     caller: ClientKey,
     conn_is_tls: bool,
+    client_mtls_pubkey: Option<[u8; 32]>,
     health_only: bool,
     req: Request<Incoming>,
     req_guard: ActiveRequestGuard,
@@ -4118,6 +4293,33 @@ async fn handle_edge_request_as(
             resp.headers_mut()
                 .insert(http::header::UPGRADE, HeaderValue::from_static("h2c"));
             return resp.map(|body| GuardedResponseBody::wrap(body, req_guard, upload_bps));
+        }
+        if path == crate::stream_router::STREAM_ROUTER_PATH {
+            req_guard.clear_deadline();
+            let ks = rt.current_trusted_witnesses();
+            let pq_pins = rt.effective_pq_pins(&ks);
+            let req_pq = require_pq_edge() || ks.requires_pq() || !pq_pins.is_empty();
+            let resp = crate::stream_router::handle_stream_router_subscribe(
+                policy,
+                rt.grpc_hub.clone(),
+                rt.stream_router.clone(),
+                ks,
+                pq_pins,
+                req_pq,
+                rt.node_pubkey_hex.clone(),
+                rt.upload_limiter.clone(),
+                peer_addr.ip(),
+                conn_is_tls,
+                client_mtls_pubkey,
+                req,
+            )
+            .await;
+            return resp.map(|inner| {
+                BodyExt::boxed(StreamRouterGuardBody {
+                    inner,
+                    _guard: req_guard,
+                })
+            });
         }
         return handle_grpc_request(
             rt,
