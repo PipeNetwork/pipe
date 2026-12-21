@@ -250,6 +250,14 @@ impl Control {
             .open(&self.policy, packet.body.nonce, now())
             .map_err(|_| ControlError::Protocol.into())
     }
+    pub(crate) async fn rendezvous(&self, k: &Identity, claim: Rendezvous) -> Result<()> {
+        let pkt = Packet::request(k, self.policy.realm, "rendezvous", now(), claim)?;
+        let response = self
+            .post("rendezvous", &pkt, None, Some(Reply::Accepted))
+            .await?;
+        ensure!(matches!(response, Reply::Accepted), ControlError::Protocol);
+        Ok(())
+    }
     pub async fn node(&self, k: &Identity, call: NodeCall) -> Result<Reply> {
         let path = format!("nodes/{}", call.endpoint());
         ensure!(!self.retry.blocked(&path, now()), ControlError::Unavailable);

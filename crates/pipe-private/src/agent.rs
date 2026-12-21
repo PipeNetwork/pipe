@@ -10,7 +10,11 @@ use tokio::time::{timeout, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 impl Service {
-    async fn apply(self: &Arc<Self>, a: &Assignment) -> Result<(u64, Option<Signed<Observation>>)> {
+    async fn apply(
+        self: &Arc<Self>,
+        a: &Assignment,
+        control: Option<&Control>,
+    ) -> Result<(u64, Option<Signed<Observation>>)> {
         let o = &a.order.body;
         let v = o.version.clone();
         let expires = o.expires;
@@ -31,8 +35,15 @@ impl Service {
                     job: o.id,
                     challenge: o.challenge,
                 };
-                let link =
-                    Link::connect(&self.policy, self.identity.clone(), r.clone(), &v, &op).await?;
+                let link = Link::coordinated(
+                    &self.policy,
+                    self.identity.clone(),
+                    r.clone(),
+                    &v,
+                    &op,
+                    control,
+                )
+                .await?;
                 let (c, proof) = link.retrieve(*index).await?;
                 Ok((c.bytes.len() as u64, proof))
             }
@@ -48,8 +59,15 @@ impl Service {
                 } else {
                     Operation::Replicate
                 };
-                let link =
-                    Link::connect(&self.policy, self.identity.clone(), r.clone(), &v, &op).await?;
+                let link = Link::coordinated(
+                    &self.policy,
+                    self.identity.clone(),
+                    r.clone(),
+                    &v,
+                    &op,
+                    control,
+                )
+                .await?;
                 stream::iter(*first..*end)
                     .map(Ok::<_, anyhow::Error>)
                     .try_for_each_concurrent(3, |i| {
@@ -72,6 +90,13 @@ impl Service {
         }
     }
     pub async fn execute(self: &Arc<Self>, a: &Assignment) -> Result<Report> {
+        self.execute_job(a, None).await
+    }
+    async fn execute_job(
+        self: &Arc<Self>,
+        a: &Assignment,
+        control: Option<&Control>,
+    ) -> Result<Report> {
         let start = Instant::now();
         self.valid()?;
         a.check(&self.policy, &self.me.node, now())?;
@@ -85,7 +110,7 @@ impl Service {
         );
         let mut report = Report::for_order(&a.order, self.policy.realm)?;
         let window = Duration::from_secs(o.expires.saturating_sub(now()).saturating_sub(1));
-        if let Ok(Ok((bytes, obs))) = timeout(window, self.apply(a)).await {
+        if let Ok(Ok((bytes, obs))) = timeout(window, self.apply(a, control)).await {
             report.success = true;
             report.bytes = bytes;
             report.observation = obs;
@@ -134,7 +159,7 @@ impl Service {
         match reply {
             Reply::Idle => Ok(false),
             Reply::Assignment(a) => {
-                let report = self.execute(&a).await?;
+                let report = self.execute_job(&a, Some(c)).await?;
                 ensure!(
                     matches!(
                         c.node(&self.identity, NodeCall::Receipt { report }).await?,

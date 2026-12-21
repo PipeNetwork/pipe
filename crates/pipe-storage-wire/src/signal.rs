@@ -1,10 +1,47 @@
-//! Browser signaling is a closed schema. No SDP, URL, browser address,
+//! Browser signaling is a closed schema. No SDP, URL, supplied IP,
 //! arbitrary ICE candidates, header list or opaque payload crosses Lattice.
 //! The node only responds to authenticated, inbound ICE checks.
 use super::*;
 use std::net::SocketAddr;
 
 pub const MAX_SESSIONS: u64 = 8;
+
+/// An optional port hint for a current grant. Only the authenticated
+/// coordinator supplies the HTTPS source address, never a requester.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Rendezvous {
+    pub ticket: Ticket,
+    pub port: u16,
+    pub browser: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub endpoint: SocketAddr,
+    pub target: Id,
+    pub expires: u64,
+    pub browser: bool,
+}
+impl Binding {
+    pub fn check(&self, p: &Policy, n: &Node, at: u64) -> Result<()> {
+        p.check_time(at)?;
+        ensure!(
+            p.open_enrollment()
+                && n.webrtc
+                && !n.rtc_tcp
+                && self.target == n.keys.ed
+                && self.expires > at
+                && self.expires <= at + 30
+                && self.endpoint.is_ipv4()
+                && self.endpoint.port() >= 1024,
+            "invalid binding"
+        );
+        p.check_endpoint(self.endpoint)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Ice {

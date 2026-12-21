@@ -163,13 +163,23 @@ impl Link {
         v: &Version,
         op: &Operation,
     ) -> Result<Self> {
+        Self::coordinated(p, key, route, v, op, None).await
+    }
+    pub(crate) async fn coordinated(
+        p: &Policy,
+        key: Arc<Identity>,
+        route: Route,
+        v: &Version,
+        op: &Operation,
+        control: Option<&Control>,
+    ) -> Result<Self> {
         p.check(now())?;
         route.check(p, &key.keys(), v, op, now())?;
         ensure!(
             route.relay.is_none(),
             "use relay transport for designated hops"
         );
-        Self::dial(p, key, route, None).await
+        Self::dial(p, key, route, None, control).await
     }
     pub(crate) async fn forward(
         p: &Policy,
@@ -189,13 +199,14 @@ impl Link {
         );
         route.check(p, &g.subject, &g.version, &g.op, now())?;
         proof.verify(&g.subject, "presentation", p.realm)?;
-        Self::dial(p, key, route, Some(proof)).await
+        Self::dial(p, key, route, Some(proof), None).await
     }
     async fn dial(
         p: &Policy,
         key: Arc<Identity>,
         route: Route,
         customer: Option<Signed<Presentation>>,
+        control: Option<&Control>,
     ) -> Result<Self> {
         let node = &route.peer.node;
         let addr = node.address;
@@ -205,7 +216,21 @@ impl Link {
             (true, Network::Public) => "0.0.0.0:0",
             (false, Network::Public) => "[::]:0",
         };
-        let endpoint = Endpoint::client(local.parse()?)?;
+        let endpoint = if let Some(c) =
+            control.filter(|_| p.open_enrollment() && node.webrtc && addr.is_ipv4())
+        {
+            let socket = std::net::UdpSocket::bind(local)?;
+            socket.set_nonblocking(true)?;
+            let socket = crate::rendezvous::prepare(c, &key, &route, socket).await?;
+            Endpoint::new(
+                Default::default(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?
+        } else {
+            Endpoint::client(local.parse()?)?
+        };
         let connection = timeout(
             CONNECT,
             endpoint.connect_with(client(node.tls)?, addr, NAME)?,
@@ -331,6 +356,22 @@ impl Service {
             "listener does not match qualified endpoint"
         );
         self.valid()
+    }
+    pub fn bind_with_return_path(
+        &self,
+        seed: &[u8; 32],
+        listen: SocketAddr,
+    ) -> Result<(Endpoint, std::net::UdpSocket)> {
+        self.validate_listener(seed, listen)?;
+        let socket = std::net::UdpSocket::bind(listen)?;
+        socket.set_nonblocking(true)?;
+        let ep = Endpoint::new(
+            Default::default(),
+            Some(server(seed)?),
+            socket.try_clone()?,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        Ok((ep, socket))
     }
     pub fn bind(&self, seed: &[u8; 32], listen: SocketAddr) -> Result<Endpoint> {
         self.validate_listener(seed, listen)?;

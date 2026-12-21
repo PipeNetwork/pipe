@@ -85,7 +85,7 @@ impl NetworkFixture {
         Ok(Peer {
             node,
             assessment: a,
-            votes,
+            votes: votes.into(),
         })
     }
     fn host(&self) -> Result<Host> {

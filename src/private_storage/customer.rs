@@ -433,6 +433,9 @@ async fn push(client: &Client, dir: &Path, j: Arc<Journal>, tx: &Transfer) -> Re
         .with_context(|| {
             format!("transfer {version} is incomplete; inspect its state before resuming")
         })?;
+    if result.copies < 3 {
+        eprintln!("Only one storage node has acknowledged this file. Keep your original until three copies are verified.");
+    }
     std::fs::remove_file(Journal::location(dir, version))?;
     Ok(result)
 }

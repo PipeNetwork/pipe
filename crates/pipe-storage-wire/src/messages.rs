@@ -871,6 +871,8 @@ pub enum Reply {
     Accepted,
     Candidate,
     Qualified,
+    Admitted(Box<Peer>),
+    Binding(Binding),
     Assignment(Box<Assignment>),
     Idle,
     Status(Status),

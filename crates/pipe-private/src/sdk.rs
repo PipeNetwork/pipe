@@ -1,5 +1,5 @@
 //! Native SDK. Preparation takes a streaming reader. Transfer handles are
-//! opaque version IDs. A successful upload means three audited, pinned copies.
+//! opaque version IDs. A single pin is reported separately from audited durability.
 use super::*;
 mod paths;
 mod restore;
@@ -51,6 +51,7 @@ pub enum Stage {
     Auditing,
     Pinning,
     Durable,
+    SingleCopy,
     Downloading,
     Verified,
 }
@@ -391,7 +392,7 @@ impl Client {
             tx.check()?;
             let link = tx
                 .wait(CustomerLink::connect(
-                    self.control.policy(),
+                    &self.control,
                     self.credentials.signer.clone(),
                     route,
                     v,
@@ -533,7 +534,7 @@ impl Client {
         let mut mask = 0;
         let link = match attempt
             .dial(CustomerLink::connect(
-                self.control.policy(),
+                &self.control,
                 self.credentials.signer.clone(),
                 r,
                 v,
@@ -652,12 +653,15 @@ impl Client {
         loop {
             let stage = match s.phase {
                 Phase::Published if s.copies == 3 => Stage::Durable,
+                Phase::Published if s.copies == 1 && self.control.policy().open_enrollment() => {
+                    Stage::SingleCopy
+                }
                 Phase::Replicating | Phase::Published => Stage::Replicating,
                 Phase::Auditing => Stage::Auditing,
                 Phase::Pinning => Stage::Pinning,
                 _ => anyhow::bail!(TransferError::Closed),
             };
-            if stage == Stage::Durable {
+            if matches!(stage, Stage::Durable | Stage::SingleCopy) {
                 let active = self.manifest(version).await?;
                 ensure!(
                     active.manifest.body == j.entry().manifest.body,
@@ -665,7 +669,7 @@ impl Client {
                 );
             }
             tx.emit(stage, v, v.size, s.copies)?;
-            if stage == Stage::Durable {
+            if matches!(stage, Stage::Durable | Stage::SingleCopy) {
                 return Ok(s);
             }
             ensure!(started.elapsed() < wait, TransferError::Pending);
@@ -719,7 +723,7 @@ impl Client {
                     match reader
                         .attempt
                         .dial(CustomerLink::connect(
-                            self.control.policy(),
+                            &self.control,
                             self.credentials.signer.clone(),
                             route.clone(),
                             v,
@@ -888,17 +892,18 @@ enum CustomerLink {
 }
 impl CustomerLink {
     async fn connect(
-        p: &Policy,
+        control: &Control,
         key: Arc<Identity>,
         route: Route,
         v: &Version,
         op: &Operation,
     ) -> Result<Self> {
+        let p = control.policy();
         if route.relay.is_some() {
             Ok(Self::Relay(Box::new(RelayLink::new(p, key, route, v, op)?)))
         } else {
             Ok(Self::Direct(Box::new(
-                Link::connect(p, key, route, v, op).await?,
+                Link::coordinated(p, key, route, v, op, Some(control)).await?,
             )))
         }
     }

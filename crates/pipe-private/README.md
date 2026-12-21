@@ -12,8 +12,8 @@ Keep historical recovery tools and credentials in a separate profile.
 The private feature is disabled in default builds. Build a debug client for
 local synthetic tests with `cargo +1.97.1 build --locked --features private-storage --bin pipe`.
 Use signed CI releases on enrolled hosts. An eligible public network also
-requires reviewed policies, independently qualified hosts, an approved
-Lattice release and an enabled customer with synthetic quota. No public
+requires a signed network policy, an approved Lattice release and an
+authenticated customer with synthetic quota. No public
 deployment, financial settlement or deletion of legacy storage is implied.
 
 ## A first transfer
@@ -70,8 +70,9 @@ Keep command output private because listing and inspection decrypt paths.
   for the complete ciphertext, leaf index, metadata and disk safety margin.
   The native format supports up to 1 TiB per version. Test the intended size,
   available time, quota and link rate in the target environment.
-* A valid published result requires three independent current replicas. Recovery
-  may still be running after the client disconnects. On a pause, retain the
+* A single-copy launch can return a published result with one signed pin.
+  Keep the original. Loss of that node can make the file unrecoverable.
+  Only three independently audited copies produce the durable status. On a pause, retain the
   journal and run `pipe storage resume "$VERSION"` on the same device.
   If the process lost its output, `pipe storage pending` lists up to 32
   journals. Continue with `--after "$NEXT"` when a next ID is present.
@@ -147,20 +148,24 @@ filesystem metadata, journals and recovery. Maintain at-rest disk protection.
 ```sh
 pipe node storage enable --capacity 500GB --address "$PUBLIC_SOCKET" \
   --coordinator "$PIPE_CONTROL_API_URL" --roles storage --webrtc
-pipe node storage qualify "$SIGNED_PEER"
 pipe node storage serve
 ```
 
 `enable` creates a persistent identity and registers an untrusted candidate.
 Use `register` after a failed registration to preserve the original identity.
-Supply the public descriptor to the independent reviewers. Keep
-`identity.seed` private. `qualify` accepts a reviewed record for this exact
-node and writes it atomically after coordinator acceptance.
+Keep `identity.seed` private. In open enrollment the coordinator verifies the
+source IP, exclusion feeds, routing information and descriptor. Serving
+renews the address admission automatically. Only legacy policies with
+external reviewers need `qualify` before serving.
 
 * Use a literal address and port. Native connections use QUIC on UDP.
   `--any-interface` supports a reviewed, statically mapped public address.
   `--webrtc` uses the next UDP port for ICE-lite, or UDP 8443 when the
-  dedicated relay uses port 443. No public STUN or TURN provider is required.
+  dedicated relay uses port 443. Open enrollment supports direct NAT traversal.
+  Clients can use Cloudflare STUN to discover their UDP port. The coordinator
+  uses the observed HTTPS address and a live signed grant for one empty UDP
+  datagram. Forward both UDP ports for restrictive networks. STUN carries
+  no customer data. There is no TURN fallback.
 * Use `--roles auditor` for an independent auditing service. Use
   `--roles relay --webrtc` for a dedicated relay. It forwards authorized
   ciphertext to another approved node, holds bounded buffers and retains

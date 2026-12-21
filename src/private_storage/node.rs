@@ -46,10 +46,13 @@ fn bytes(value: &str) -> Result<u64> {
 pub enum Storage {
     /// Report format support offline without loading any profile.
     Compatibility,
-    /// Create the dedicated store and register a candidate. This confers no eligibility.
+    /// Create the dedicated store and register this address and identity.
     Enable {
         #[arg(long,value_parser=bytes)]
         capacity: u64,
+        /// Initialize the local store without contacting the control plane.
+        #[arg(long)]
+        prepare_only: bool,
         #[arg(long)]
         address: SocketAddr,
         #[arg(long)]
@@ -189,13 +192,45 @@ async fn establish(dir: &Path, cfg: &Config, key: &Identity, control: &Control) 
             },
         )
         .await?;
+    if let Reply::Admitted(peer) = result {
+        let p = control.policy();
+        ensure!(
+            p.open_enrollment() && p.anchor()? == cfg.anchor && peer.node == cfg.node,
+            "wrong address admission"
+        );
+        p.verify(&peer, now())?;
+        crate::keyring::atomic_private_write(
+            &dir.join("qualification.json"),
+            &serde_json::to_vec(&peer)?,
+        )?;
+        return print(&json!({"node":peer.id(),"qualified_until":peer.assessment.expires}));
+    }
     ensure!(
-        matches!(result, Reply::Candidate | Reply::Qualified),
+        matches!(result, Reply::Candidate | Reply::Qualified)
+            && !control.policy().open_enrollment(),
         "registration refused"
     );
     print(
         &json!({"node":cfg.node.keys.ed,"registration":result,"descriptor":dir.join("descriptor.json")}),
     )
+}
+
+async fn renew_admission(
+    dir: &Path,
+    cfg: &Config,
+    key: &Identity,
+    control: &Control,
+    expires: u64,
+) -> Result<()> {
+    loop {
+        let left = expires.saturating_sub(now());
+        ensure!(left > 0, "address admission expired");
+        tokio::time::sleep(Duration::from_secs(left.saturating_sub(900).max(30))).await;
+        if expires > now() + 30 && establish(dir, cfg, key, control).await.is_ok() {
+            // A newer credential is picked up by refresh() after atomic replacement.
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 async fn shutdown() {
@@ -219,6 +254,7 @@ pub async fn node(cmd: &NodeCommands) -> Result<()> {
     let dir = home()?.join("node");
     if let Storage::Enable {
         capacity,
+        prepare_only,
         address,
         coordinator,
         roles,
@@ -286,6 +322,9 @@ pub async fn node(cmd: &NodeCommands) -> Result<()> {
         )?;
         new_file(&dir.join("node.json"), &serde_json::to_vec(&cfg)?)?;
         record_policy(&dir, &p)?;
+        if *prepare_only {
+            return print(&json!({"node":cfg.node.keys.ed,"prepared":true}));
+        }
         return establish(&dir, &cfg, &key, &c).await;
     }
     let cfg = read_config(&dir)?;
@@ -413,6 +452,9 @@ pub async fn node(cmd: &NodeCommands) -> Result<()> {
         }
         Storage::Serve => {
             let db = Arc::new(Store::open(&dir, cfg.realm, &cfg.node, false)?);
+            if p.open_enrollment() {
+                establish(&dir, &cfg, &key, &c).await?;
+            }
             let mut peer = registered(&dir, &cfg, &p)?;
             let mut current = p;
             let mut control = c;
@@ -423,8 +465,8 @@ pub async fn node(cmd: &NodeCommands) -> Result<()> {
                 let stop = CancellationToken::new();
                 let service = Service::new(current.clone(), key.clone(), peer.clone(), db.clone())?;
                 let mut attempts = if restarting { 50 } else { 0 };
-                let ep = loop {
-                    match service.bind(tls, cfg.listen) {
+                let (ep, quic) = loop {
+                    match service.bind_with_return_path(tls, cfg.listen) {
                         Ok(ep) => break ep,
                         Err(e)
                             if attempts > 0
@@ -461,9 +503,10 @@ pub async fn node(cmd: &NodeCommands) -> Result<()> {
                 let result = tokio::select! {
                     r=&mut listener=> r.map_err(anyhow::Error::from).and_then(|r|r).map(|_|None),
                     r=service.clone().serve_relay(tls,cfg.listen,stop.clone())=>r.map(|_|None),
-                    r=service.clone().serve_webrtc(control.clone(),cfg.listen,stop.clone())=>r.map(|_|None),
+                    r=service.clone().serve_webrtc(control.clone(),cfg.listen,quic,stop.clone())=>r.map(|_|None),
                     r=service.clone().agent(control.clone(),stop.clone(),drain,status)=>r.map(|_|None),
                     r=refresh(&dir,&cfg,digest,&peer)=>r.map(Some),
+                    r=renew_admission(&dir,&cfg,&key,&control,qualified_until),if current.open_enrollment()=>r.map(|_|None),
                     _=shutdown()=>Ok(None)
                 };
                 stop.cancel();

@@ -37,7 +37,8 @@ fn fixture() -> (Policy, Identity, Peer) {
             observed: 49,
             goog: Hash::digest(b"google fixture"),
             cloud: Hash::digest(b"cloud fixture"),
-            operators: Hash::digest(b"reviewed fixture"),
+            operators: Some(Hash::digest(b"reviewed fixture")),
+            routing: None,
             control_origins: vec![Id::digest(b"https://fixture.invalid")],
             votes: vec![],
         }),
@@ -93,7 +94,7 @@ fn fixture() -> (Policy, Identity, Peer) {
         Peer {
             node,
             assessment,
-            votes,
+            votes: votes.into(),
         },
     )
 }
@@ -353,4 +354,70 @@ fn packet_filter_is_equivalent_for_overlapping_networks_and_family_boundaries() 
             }
         }
     }
+}
+
+#[test]
+fn permissionless_addresses_still_require_a_bound_authority() -> Result<()> {
+    let (mut p, authority, mut peer) = fixture();
+    let old_anchor = p.anchor()?;
+    p.min_mbps = 0;
+    p.min_uptime_ppm = 0;
+    p.witnesses.clear();
+    p.allocations.clear();
+    let inventory = p.inventory.as_mut().unwrap();
+    inventory.operators = None;
+    inventory.routing = Some(Hash::digest(b"routing table"));
+    assert!(p.check(100).is_err());
+    let signature = authority.sign("network-policy", p.realm, &p.review_id()?)?;
+    p.inventory.as_mut().unwrap().votes = vec![Vote {
+        witness: authority.id(),
+        signature,
+    }];
+    p.check(100)?;
+    assert_ne!(old_anchor, p.anchor()?);
+    assert!(p.verify(&peer, 100).is_err());
+    let a = &mut peer.assessment;
+    a.scrub = false;
+    a.restart = false;
+    a.proven_bytes = 0;
+    a.uptime_ppm = 0;
+    a.upload_mbps = 0;
+    a.download_mbps = 0;
+    peer.votes = vec![Vote {
+        witness: authority.id(),
+        signature: authority.sign("network-admission", p.realm, a)?,
+    }];
+    p.verify(&peer, 100)?;
+    let mut b = peer.clone();
+    b.votes.clear();
+    assert!(p.verify(&b, 100).is_err());
+    let mut b = peer.clone();
+    b.assessment.network = Id::random();
+    assert!(p.verify(&b, 100).is_err());
+    let mut b = peer.clone();
+    b.node.address.set_port(1244);
+    assert!(p.verify(&b, 100).is_err());
+    let mut b = peer.clone();
+    b.assessment.asn = 396982;
+    assert!(p.verify_location(&b.node, &b.assessment, 100).is_err());
+    peer.node.webrtc = true;
+    let mut binding = Binding {
+        endpoint: "11.12.13.38:45678".parse()?,
+        target: peer.id(),
+        expires: 115,
+        browser: true,
+    };
+    binding.check(&p, &peer.node, 100)?;
+    for endpoint in [
+        "127.0.0.1:42461",
+        "11.12.13.40:42461",
+        "11.12.13.39:443",
+        "169.254.169.254:9000",
+    ] {
+        binding.endpoint = endpoint.parse()?;
+        assert!(binding.check(&p, &peer.node, 100).is_err());
+    }
+    p.denied.clear();
+    assert!(p.check(100).is_err());
+    Ok(())
 }

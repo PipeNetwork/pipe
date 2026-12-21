@@ -33,15 +33,18 @@ pub struct Allocation {
     pub asn: u32,
 }
 
-/// The hashes identify the exact reviewed Google, Google Cloud and operator
-/// inventories. A network allocation alone cannot establish physical hosting.
+/// The two exclusion feeds and either the public routing table or the
+/// legacy operator file. Routing attribution cannot prove physical custody.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Inventory {
     pub observed: u64,
     pub goog: Hash,
     pub cloud: Hash,
-    pub operators: Hash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operators: Option<Hash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Hash>,
     pub control_origins: Vec<Id>,
     pub votes: Vec<Vote>,
 }
@@ -93,6 +96,11 @@ impl EndpointFilter {
     }
 }
 impl Policy {
+    /// The pinned public authority signs exclusions and address-bound
+    /// admissions. An older pin includes its reviewers and cannot opt in.
+    pub fn open_enrollment(&self) -> bool {
+        self.network == Network::Public && self.witnesses.is_empty()
+    }
     pub fn endpoint_filter(&self) -> EndpointFilter {
         let mut denied = IpNet::aggregate(&self.denied);
         denied.sort_unstable_by_key(|p| p.network());
@@ -146,6 +154,18 @@ impl Policy {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("missing inventory"))?;
             let digest = self.review_id()?;
+            if self.open_enrollment() {
+                ensure!(
+                    inventory.votes.len() == 1 && inventory.votes[0].witness == self.authority.ed,
+                    "wrong network signer"
+                );
+                return self.authority.verify(
+                    "network-policy",
+                    self.realm,
+                    &digest,
+                    &inventory.votes[0].signature,
+                );
+            }
             ensure!(
                 inventory.votes.len() == 2
                     && inventory.votes[0].witness != inventory.votes[1].witness,
@@ -176,9 +196,13 @@ impl Policy {
             "missing or stale network policy"
         );
         ensure!(
-            (2..=16).contains(&self.witnesses.len())
-                && self.min_mbps > 0
-                && (900_000..=1_000_000).contains(&self.min_uptime_ppm),
+            if self.open_enrollment() {
+                self.min_mbps == 0 && self.min_uptime_ppm == 0
+            } else {
+                (2..=16).contains(&self.witnesses.len())
+                    && self.min_mbps > 0
+                    && (900_000..=1_000_000).contains(&self.min_uptime_ppm)
+            },
             "invalid qualification policy"
         );
         self.authority.check()?;
@@ -218,16 +242,21 @@ impl Policy {
                 .inventory
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("signed inventory required"))?;
+            let source = match (self.open_enrollment(), i.operators, i.routing) {
+                (true, None, Some(routing)) => routing,
+                (false, Some(operators), None) => operators,
+                _ => anyhow::bail!("mismatched infrastructure source"),
+            };
             ensure!(
                 i.observed > 0
                     && i.observed <= self.issued
                     && self.expires - i.observed <= MAX_POLICY_AGE
                     && i.goog != Hash::ZERO
                     && i.cloud != Hash::ZERO
-                    && i.operators != Hash::ZERO
+                    && source != Hash::ZERO
                     && i.goog != i.cloud
-                    && i.operators != i.cloud
-                    && i.operators != i.goog
+                    && source != i.cloud
+                    && source != i.goog
                     && (1..=4).contains(&i.control_origins.len())
                     && i.control_origins
                         .iter()
@@ -240,7 +269,7 @@ impl Policy {
                 "noncanonical exclusion"
             );
             ensure!(
-                !self.allocations.is_empty()
+                self.allocations.is_empty() == self.open_enrollment()
                     && self.denied.iter().any(|n| n.addr().is_ipv4())
                     && self.denied.iter().any(|n| n.addr().is_ipv6()),
                 "missing provider inventory"
@@ -335,6 +364,22 @@ impl Policy {
                     .any(|id| self.revoked.contains(id)),
             "unclassified participant"
         );
+        if self.open_enrollment() {
+            // No claims of benchmark results or independent testing.
+            // Capacity is a ceiling. Actual files still require signed pins.
+            ensure!(
+                a.non_gcp
+                    && permitted_asn(a.asn)
+                    && !a.restart
+                    && !a.scrub
+                    && a.proven_bytes == 0
+                    && a.upload_mbps == 0
+                    && a.download_mbps == 0
+                    && a.uptime_ppm == 0,
+                "invalid address admission"
+            );
+            return Ok(());
+        }
         ensure!(
             a.non_gcp
                 && a.restart
@@ -366,8 +411,20 @@ impl Policy {
     pub fn verify(&self, peer: &Peer, at: u64) -> Result<()> {
         let a = &peer.assessment;
         self.verify_location(&peer.node, a, at)?;
+        if self.open_enrollment() {
+            ensure!(
+                peer.votes.len() == 1 && peer.votes[0].witness == self.authority.ed,
+                "untrusted admission"
+            );
+            return self.authority.verify(
+                "network-admission",
+                self.realm,
+                a,
+                &peer.votes[0].signature,
+            );
+        }
         ensure!(
-            peer.votes[0].witness != peer.votes[1].witness,
+            peer.votes.len() == 2 && peer.votes[0].witness != peer.votes[1].witness,
             "duplicate witness"
         );
         for vote in &peer.votes {
@@ -387,7 +444,7 @@ impl Policy {
     }
 }
 
-fn permitted_asn(asn: u32) -> bool {
+pub fn permitted_asn(asn: u32) -> bool {
     !matches!(asn,0|15169|36040|396982|19527|16550|65535|23456|64496..=65534|65536..=65551|4200000000..=u32::MAX)
 }
 
@@ -482,7 +539,7 @@ pub struct Vote {
 pub struct Peer {
     pub node: Node,
     pub assessment: Assessment,
-    pub votes: [Vote; 2],
+    pub votes: Vec<Vote>,
 }
 impl Peer {
     pub fn id(&self) -> Id {

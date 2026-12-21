@@ -267,13 +267,24 @@ impl Session {
 }
 use anyhow::Context;
 impl Service {
-    async fn offers(&self, c: Arc<Control>, send: mpsc::Sender<Message>) -> Result<()> {
+    async fn offers(
+        &self,
+        c: Arc<Control>,
+        send: mpsc::Sender<Message>,
+        quic: std::net::UdpSocket,
+        rtc: Option<std::net::UdpSocket>,
+    ) -> Result<()> {
         loop {
             self.valid()?;
             let call = NodeCall::Signals {
                 generation: self.me.node.generation,
             };
             match c.node(&self.identity, call).await {
+                Ok(Reply::Binding(b)) => {
+                    if let Some(socket) = if b.browser { rtc.as_ref() } else { Some(&quic) } {
+                        crate::rendezvous::open(&b, &self.policy, &self.me.node, socket);
+                    }
+                }
                 Ok(Reply::Offer(offer)) => {
                     let (reply, wait) = oneshot::channel();
                     send.send(Message { offer, reply })
@@ -349,6 +360,7 @@ impl Service {
         self: Arc<Self>,
         c: Arc<Control>,
         listen: SocketAddr,
+        quic: std::net::UdpSocket,
         stop: CancellationToken,
     ) -> Result<()> {
         if !self.me.node.webrtc {
@@ -370,17 +382,33 @@ impl Service {
             }
             Ok(())
         };
+        let udp = if self.me.node.rtc_tcp {
+            None
+        } else {
+            let socket = std::net::UdpSocket::bind(bind)?;
+            socket.set_nonblocking(true)?;
+            Some(socket)
+        };
+        let rtc = udp
+            .as_ref()
+            .map(std::net::UdpSocket::try_clone)
+            .transpose()?;
         let listen = async {
             if self.me.node.rtc_tcp {
                 self.receive_tcp(addr, bind, receive, closed).await
             } else {
-                self.receive(addr, UdpSocket::bind(bind).await?, receive, closed)
-                    .await
+                self.receive(
+                    addr,
+                    UdpSocket::from_std(udp.context("missing RTC socket")?)?,
+                    receive,
+                    closed,
+                )
+                .await
             }
         };
         tokio::select! {
             _=stop.cancelled()=>Ok(()),
-            r=self.offers(c.clone(),send)=>r,
+            r=self.offers(c.clone(),send,quic,rtc)=>r,
             r=report=>r,
             r=listen=>r,
         }

@@ -59,6 +59,7 @@ impl Chunk {
 }
 
 mod peer;
+mod rendezvous;
 mod transport;
 pub use peer::Service;
 pub use transport::{cert_pin, Link};
