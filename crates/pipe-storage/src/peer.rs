@@ -151,7 +151,7 @@ impl Store {
                 "capacity exceeded"
             );
             fs::create_dir_all(&dir)?;
-            fs::File::open(&self.dir)?.sync_all()?;
+            sync_dir(&self.dir)?;
             persist(&record, &encoded(v)?, false)?;
             self.allocated += v.reserved();
         }
@@ -219,7 +219,7 @@ impl Store {
                 );
                 fs::remove_file(entry.path())?;
             }
-            fs::File::open(&dir)?.sync_all()?;
+            sync_dir(&dir)?;
             fs::remove_file(&record)?;
             self.allocated = self
                 .allocated
@@ -229,7 +229,7 @@ impl Store {
         if dir.try_exists()? {
             fs::remove_dir(&dir)?;
         }
-        fs::File::open(&self.dir)?.sync_all()?;
+        sync_dir(&self.dir)?;
         Ok(())
     }
 

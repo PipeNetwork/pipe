@@ -37,6 +37,15 @@ pub fn encoded<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 pub fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_reader(fs::File::open(path)?)?)
 }
+// Windows cannot open directories as regular files. The local lab always
+// flushes its files before publishing, with a directory flush on Unix.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
 pub fn persist(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let dir = path
         .parent()
@@ -50,8 +59,7 @@ pub fn persist(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     } else {
         f.persist_noclobber(path)?;
     }
-    fs::File::open(dir)?.sync_all()?;
-    Ok(())
+    sync_dir(dir)
 }
 pub async fn send<T: Serialize>(s: &mut (impl AsyncWrite + Unpin), value: &T) -> Result<()> {
     let data = encoded(value)?;
