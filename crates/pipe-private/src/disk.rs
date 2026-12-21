@@ -137,7 +137,7 @@ fn read_chunk(
             "bad extent length"
         );
         if part == 0 {
-            for b in data[..proof].chunks_exact(48) {
+            for b in data[..proof].as_chunks::<48>().0 {
                 path.push(Hash::from_slice(b)?);
             }
             bytes.extend_from_slice(&data[proof..]);
@@ -337,7 +337,12 @@ impl Store {
             let data: &mut [u8] = g.as_mut();
             let start = if j == 0 { proof } else { 0 };
             if j == 0 {
-                for (b, p) in data[..proof].chunks_exact_mut(48).zip(&chunk.path) {
+                for (b, p) in data[..proof]
+                    .as_chunks_mut::<48>()
+                    .0
+                    .iter_mut()
+                    .zip(&chunk.path)
+                {
                     b.copy_from_slice(&p.0)
                 }
             }
