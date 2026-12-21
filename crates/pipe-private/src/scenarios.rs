@@ -13,12 +13,18 @@ struct NetworkFixture {
 }
 struct Host {
     service: Arc<Service>,
-    _dir: TempDir,
-    stop: CancellationToken,
+    directory: TempDir,
+    stop: tokio_util::sync::DropGuard,
+    listeners: Vec<tokio::task::JoinHandle<Result<()>>>,
 }
-impl Drop for Host {
-    fn drop(&mut self) {
-        self.stop.cancel();
+impl Host {
+    async fn shutdown(self) -> Result<TempDir> {
+        drop(self.stop);
+        for listener in self.listeners {
+            listener.await??;
+        }
+        drop(self.service);
+        Ok(self.directory)
     }
 }
 impl NetworkFixture {
@@ -111,16 +117,19 @@ impl NetworkFixture {
         let service = Service::new(self.p.clone(), key, self.attest(node)?, store)?;
         let stop = CancellationToken::new();
         let ep = service.bind(&tls, addr)?;
-        tokio::spawn(service.clone().serve(ep, stop.clone()));
+        let mut listeners = vec![tokio::spawn(service.clone().serve(ep, stop.clone()))];
         if relay {
             let server = service.clone();
             let shutdown = stop.clone();
-            tokio::spawn(async move { server.serve_relay(&tls, addr, shutdown).await });
+            listeners.push(tokio::spawn(async move {
+                server.serve_relay(&tls, addr, shutdown).await
+            }));
         }
         Ok(Host {
             service,
-            _dir: directory,
-            stop,
+            directory,
+            stop: stop.drop_guard(),
+            listeners,
         })
     }
     fn route(&self, target: &Peer, key: &Identity, v: &Version, op: Operation) -> Result<Route> {
@@ -438,7 +447,10 @@ async fn relay_checks_both_authorizations_and_never_stores_payload() -> Result<(
     let stats = hop.store.stats()?;
     assert_eq!((stats.used, stats.reserved, stats.versions), (0, 0, 0));
     assert!(stats.relayed >= v.reserved());
-    assert!(!std::fs::read(relay._dir.path().join("storage-v1.redb"))?
+    // Drain the listeners and close redb before inspecting the durable
+    // image. Windows correctly denies a second read of a locked database.
+    let directory = relay.shutdown().await?;
+    assert!(!std::fs::read(directory.path().join("storage-v1.redb"))?
         .windows(256)
         .any(|w| w == &c.bytes[..256]));
     Ok(())

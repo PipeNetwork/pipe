@@ -27,6 +27,12 @@ fn owner_only(m: &Metadata) -> bool {
 /// paths. Accept that spelling change only, never a link or network share.
 pub fn canonical_profile_path(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "expected an absolute profile path");
+    ensure!(
+        !path
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir)),
+        "parent references are not canonical profile paths"
+    );
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -194,7 +200,12 @@ mod common_tests {
         );
         let child = path.join("child");
         std::fs::create_dir(&child)?;
-        assert!(canonical_profile_path(&child.join("..")).is_err());
+        // PathBuf::push normalizes ".." on Windows verbatim paths. Preserve
+        // the actual spelling received from a configuration file instead.
+        let mut alias = child.as_os_str().to_owned();
+        alias.push(std::path::MAIN_SEPARATOR_STR);
+        alias.push("..");
+        assert!(canonical_profile_path(Path::new(&alias)).is_err());
         assert!(canonical_profile_path(Path::new(".")).is_err());
         let data = path.join("private-state");
         drop(database(&data, true)?);
