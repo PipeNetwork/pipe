@@ -42,6 +42,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Subcommand, Debug)]
@@ -389,6 +390,54 @@ pub struct SeedArgs {
         value_name = "HOST:PORT|none"
     )]
     pub dht_bootstrap: Vec<String>,
+    /// Serve a catalog inference model (`CATALOG_ID=LOCAL_MODEL_DIR_OR_NAME`, `CATALOG_ID=swarm`,
+    /// or bare `CATALOG_ID` to auto-resolve local swarm weights; repeatable).
+    /// Enables the embedded `pipe-inference/2` marketplace node sharing this daemon's identity.
+    #[arg(long = "inference-model", value_name = "CATALOG_ID[=TARGET]")]
+    pub inference_models: Vec<String>,
+    /// Run the embedded Pipefold inference backend in an isolated child worker process
+    /// (`pipe inference serve-local`) with automatic restart on crash.
+    #[arg(long)]
+    pub inference_isolate: bool,
+    /// Optional loopback HTTP sidecar URL for inference (e.g. `http://127.0.0.1:8080`).
+    #[arg(long, env = "PIPE_INFERENCE_SIDECAR")]
+    pub inference_sidecar: Option<String>,
+    /// Solana payout wallet for inference marketplace earnings (required for self-enrollment).
+    #[arg(long, env = "PIPE_INFERENCE_WALLET")]
+    pub inference_wallet: Option<String>,
+    /// Optional one-time operator invite token (`pinv_...`); omit for permissionless self-enroll into probation.
+    #[arg(long, env = "PIPE_INFERENCE_INVITE")]
+    pub inference_invite: Option<String>,
+    /// Optional custom input ask price in micro-USD per million tokens (within catalog price band).
+    #[arg(long)]
+    pub inference_price_input: Option<u64>,
+    /// Optional custom cached-input ask price in micro-USD per million tokens.
+    #[arg(long)]
+    pub inference_price_cached: Option<u64>,
+    /// Optional custom output ask price in micro-USD per million tokens (within catalog price band).
+    #[arg(long)]
+    pub inference_price_output: Option<u64>,
+    /// Concurrent inference slots advertised per model (default 1).
+    #[arg(long, default_value_t = 1)]
+    pub inference_slots: u32,
+    /// Execution backend tag (`cpu`, `metal`, `mlx`, `cuda`, or `sidecar`).
+    #[arg(long)]
+    pub inference_backend: Option<String>,
+    /// Advertised inference endpoint (`tunnel` default for QUIC reverse tunnel, or HTTP(S) origin).
+    #[arg(long, default_value = "tunnel")]
+    pub inference_endpoint: String,
+    /// Human-readable inference node label (defaults to `pipe-node`).
+    #[arg(long)]
+    pub inference_label: Option<String>,
+    /// Optional gateway tunnel override (`GATEWAY_PUBKEY=HOST:PORT`, repeatable).
+    #[arg(long = "inference-tunnel", value_name = "PUBKEY=HOST:PORT")]
+    pub inference_tunnels: Vec<String>,
+    /// Optional hardware TEE platform (`sev_snp`, `tdx`, `nvidia_cc`, or `tdx_nvidia_cc`).
+    #[arg(long, requires = "inference_tee_helper")]
+    pub inference_tee_platform: Option<String>,
+    /// Path to executable TEE quote-generator helper emitting measurement and evidence JSON.
+    #[arg(long, requires = "inference_tee_platform")]
+    pub inference_tee_helper: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1452,7 +1501,7 @@ async fn run_init(
 }
 
 async fn run_seed(
-    args: SeedArgs,
+    mut args: SeedArgs,
     api_url: String,
     api_url_explicit: bool,
     config_path: Option<&str>,
@@ -1518,6 +1567,21 @@ async fn run_seed(
     if let Some(raw) = args.workload_max_egress {
         cfg.workload_max_egress_bps = Some(parse_workload_egress_bps(&raw)?);
     }
+    let inference_models = std::mem::take(&mut args.inference_models);
+    let inference_isolate = args.inference_isolate;
+    let inference_sidecar = args.inference_sidecar.take();
+    let inference_wallet = args.inference_wallet.take();
+    let inference_invite = args.inference_invite.take();
+    let inference_price_input = args.inference_price_input;
+    let inference_price_cached = args.inference_price_cached;
+    let inference_price_output = args.inference_price_output;
+    let inference_slots = args.inference_slots;
+    let inference_backend = args.inference_backend.take();
+    let inference_endpoint = std::mem::take(&mut args.inference_endpoint);
+    let inference_label = args.inference_label.take();
+    let inference_tunnels = std::mem::take(&mut args.inference_tunnels);
+    let inference_tee_platform = args.inference_tee_platform.take();
+    let inference_tee_helper = args.inference_tee_helper.take();
     if !args.trust_origin_domain.is_empty() {
         cfg.trusted_origin_domains = args.trust_origin_domain;
         cfg.origin_trust()
@@ -1638,7 +1702,7 @@ async fn run_seed(
 
     let mut daemon = SeederDaemon::start(SeederRunOptions {
         config: cfg.clone(),
-        torrent_dir: args.torrent_dir,
+        torrent_dir: args.torrent_dir.clone(),
         dht_bootstrap_override: dht_bootstrap_override(&args.dht_bootstrap).await?,
         // Plain-HTTP loopback WebSeeds only when this node's own control plane is on loopback
         // (local development), the same rule the edge proxy and workloads follow.
@@ -1809,7 +1873,55 @@ async fn run_seed(
         None
     };
 
+    let (inference_handle, isolated_sidecar) =
+        if !cfg.standalone && (!inference_models.is_empty() || inference_sidecar.is_some()) {
+            match start_embedded_inference(
+                &cfg,
+                EmbeddedInferenceOpts {
+                    models: inference_models,
+                    isolate: inference_isolate,
+                    sidecar: inference_sidecar,
+                    wallet: inference_wallet,
+                    invite: inference_invite,
+                    price_input: inference_price_input,
+                    price_cached: inference_price_cached,
+                    price_output: inference_price_output,
+                    slots: inference_slots,
+                    backend: inference_backend,
+                    endpoint: inference_endpoint,
+                    label: inference_label,
+                    tunnels: inference_tunnels,
+                    tee_platform: inference_tee_platform,
+                    tee_helper: inference_tee_helper,
+                },
+                daemon.node_key(),
+                !json_output,
+            )
+            .await
+            {
+                Ok((h, guard)) => (Some(h), guard),
+                Err(err) => {
+                    if let Some(sup) = workload_handle {
+                        sup.shutdown_and_wait().await;
+                    }
+                    if let Some(h) = edge_handle {
+                        h.shutdown();
+                    }
+                    daemon.shutdown().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            (None, None)
+        };
+
     let run_res = daemon.run_forever().await;
+    if let Some(inf) = inference_handle {
+        inf.shutdown().await;
+    }
+    if let Some(mut guard) = isolated_sidecar {
+        guard.shutdown().await;
+    }
     if let Some(sup) = workload_handle {
         sup.shutdown_and_wait().await;
     }
@@ -1818,6 +1930,422 @@ async fn run_seed(
     }
     run_res?;
     Ok(())
+}
+
+struct EmbeddedInferenceOpts {
+    models: Vec<String>,
+    isolate: bool,
+    sidecar: Option<String>,
+    wallet: Option<String>,
+    invite: Option<String>,
+    price_input: Option<u64>,
+    price_cached: Option<u64>,
+    price_output: Option<u64>,
+    slots: u32,
+    backend: Option<String>,
+    endpoint: String,
+    label: Option<String>,
+    tunnels: Vec<String>,
+    tee_platform: Option<String>,
+    tee_helper: Option<PathBuf>,
+}
+
+struct IsolatedSidecarGuard {
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl IsolatedSidecarGuard {
+    async fn shutdown(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+async fn resolve_swarm_model_dir(cfg: &BtConfig, catalog_id: &str) -> Result<PathBuf> {
+    let base = pipe_inference_node::validate_control_url(&cfg.api_url, false)?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let resp = http
+        .get(format!("{base}{}", pipe_inference_node::wire::MARKET_PATH))
+        .send()
+        .await?;
+    let status = resp.status();
+    let body = resp.bytes().await?;
+    if !status.is_success() {
+        bail!(
+            "failed to query marketplace for swarm repo of {catalog_id} ({status}): {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let market: Value = serde_json::from_slice(&body)?;
+    let swarm_repo_id = market["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["id"].as_str() == Some(catalog_id)))
+        .and_then(|m| m["swarm_repo_id"].as_str())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            anyhow!(
+                "model {catalog_id:?} does not publish a swarm_repo_id in {}; pass {catalog_id}=/path/to/weights",
+                pipe_inference_node::wire::MARKET_PATH
+            )
+        })?;
+    let state = pipe_bittorrent::daemon::PersistedDaemonState::load(&cfg.data_dir)?;
+    let matched = state.archives.values().find(|a| {
+        if a.delisted_remote {
+            return false;
+        }
+        let repo = format!("{}/{}", a.namespace, a.name);
+        let repo_tag = format!("{}/{}:{}", a.namespace, a.name, a.tag);
+        repo.eq_ignore_ascii_case(&swarm_repo_id)
+            || repo_tag.eq_ignore_ascii_case(&swarm_repo_id)
+            || a.infohash_v2.eq_ignore_ascii_case(&swarm_repo_id)
+            || a.infohash_v1.eq_ignore_ascii_case(&swarm_repo_id)
+    });
+    let Some(archive) = matched else {
+        bail!(
+            "model {catalog_id} ({swarm_repo_id}) is not seeded locally; run: pipe bt pull {swarm_repo_id} --handoff"
+        );
+    };
+    let ih_key = if !archive.infohash_v2.is_empty() {
+        archive.infohash_v2.as_str()
+    } else {
+        archive.infohash_v1.as_str()
+    };
+    let primary = BtConfig::archive_weight_dir(&cfg.data_dir, ih_key, &archive.torrent_name);
+    if primary.exists() {
+        return Ok(primary);
+    }
+    if let Some(legacy) = BtConfig::legacy_weight_dir(&cfg.data_dir, &archive.torrent_name) {
+        if legacy.exists() {
+            return Ok(legacy);
+        }
+    }
+    bail!(
+        "weights for {catalog_id} ({swarm_repo_id}) are missing on disk; run: pipe bt pull {swarm_repo_id} --handoff"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_serve_local_child(
+    exe: &Path,
+    catalog_id: &str,
+    model_dir: &str,
+    backend_name: &str,
+    slots: u32,
+    bind: &str,
+    port_file: &Path,
+    token_file: &Path,
+) -> Result<std::process::Child> {
+    std::process::Command::new(exe)
+        .args([
+            "inference",
+            "serve-local",
+            "--catalog-id",
+            catalog_id,
+            "--model-dir",
+            model_dir,
+            "--backend",
+            backend_name,
+            "--slots",
+            &slots.max(1).to_string(),
+            "--bind",
+            bind,
+            "--port-file",
+        ])
+        .arg(port_file)
+        .arg("--auth-token-file")
+        .arg(token_file)
+        .arg("--exit-on-stdin-eof")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|e| anyhow!("spawn isolated serve-local worker: {e}"))
+}
+
+async fn start_isolated_sidecar(
+    state_dir: &Path,
+    catalog_id: String,
+    model_dir: String,
+    backend_name: String,
+    slots: u32,
+    verbose: bool,
+) -> Result<(String, String, IsolatedSidecarGuard)> {
+    std::fs::create_dir_all(state_dir)?;
+    let exe = std::env::current_exe().context("resolve current pipe executable path")?;
+    let port_file = state_dir.join("serve-local.url");
+    let token_file = state_dir.join("serve-local.token");
+    let _ = std::fs::remove_file(&port_file);
+    let mut token_bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token_bytes);
+    let token = hex::encode(token_bytes);
+    pipe_inference_node::journal::write_private_atomic(&token_file, token.as_bytes())?;
+    let mut child = spawn_serve_local_child(
+        &exe,
+        &catalog_id,
+        &model_dir,
+        &backend_name,
+        slots,
+        "127.0.0.1:0",
+        &port_file,
+        &token_file,
+    )?;
+    let mut child_stdin = child.stdin.take();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let url = loop {
+        if let Some(status) = child.try_wait()? {
+            drop(child_stdin.take());
+            let _ = std::fs::remove_file(&token_file);
+            let _ = std::fs::remove_file(&port_file);
+            bail!("isolated serve-local worker exited early with {status}");
+        }
+        if let Ok(raw) = std::fs::read_to_string(&port_file) {
+            let trimmed = raw.trim().to_owned();
+            if pipe_inference_node::backend::is_loopback_http_url(&trimmed) {
+                break trimmed;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            drop(child_stdin.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&token_file);
+            let _ = std::fs::remove_file(&port_file);
+            bail!("timed out waiting for isolated serve-local worker to bind");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let fixed_bind = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or("127.0.0.1:0")
+        .to_owned();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let url_out = url.clone();
+    let token_out = token;
+    let task = tokio::spawn(async move {
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    drop(child_stdin.take());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&token_file);
+                    let _ = std::fs::remove_file(&port_file);
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                    match child.try_wait() {
+                        Ok(None) => {
+                            backoff = Duration::from_millis(500);
+                        }
+                        Ok(Some(status)) => {
+                            drop(child_stdin.take());
+                            if verbose {
+                                eprintln!("warning: isolated serve-local worker exited ({status}); restarting in {backoff:?}");
+                            }
+                            tokio::select! {
+                                _ = stop_rx.changed() => {
+                                    let _ = std::fs::remove_file(&token_file);
+                                    let _ = std::fs::remove_file(&port_file);
+                                    break;
+                                }
+                                _ = tokio::time::sleep(backoff) => {}
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(15));
+                            match spawn_serve_local_child(
+                                &exe,
+                                &catalog_id,
+                                &model_dir,
+                                &backend_name,
+                                slots,
+                                &fixed_bind,
+                                &port_file,
+                                &token_file,
+                            ) {
+                                Ok(mut new_child) => {
+                                    child_stdin = new_child.stdin.take();
+                                    child = new_child;
+                                }
+                                Err(e) => {
+                                    eprintln!("warning: failed to restart isolated serve-local worker: {e}");
+                                    let _ = std::fs::remove_file(&token_file);
+                                    let _ = std::fs::remove_file(&port_file);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            drop(child_stdin.take());
+                            eprintln!("warning: isolated serve-local wait error: {e}");
+                            let _ = std::fs::remove_file(&token_file);
+                            let _ = std::fs::remove_file(&port_file);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    Ok((
+        url_out,
+        token_out,
+        IsolatedSidecarGuard {
+            stop_tx,
+            task: Some(task),
+        },
+    ))
+}
+
+async fn start_embedded_inference(
+    cfg: &BtConfig,
+    opts: EmbeddedInferenceOpts,
+    node_key: SigningKey,
+    verbose: bool,
+) -> Result<(
+    pipe_inference_node::InferenceNodeHandle,
+    Option<IsolatedSidecarGuard>,
+)> {
+    if opts.models.is_empty() {
+        bail!("--inference-model CATALOG_ID[=TARGET] is required when enabling inference");
+    }
+    let price = match (opts.price_input, opts.price_output) {
+        (Some(input), Some(output)) => Some(pipe_inference_node::wire::OfferPrice {
+            input_micros_per_mtok: input,
+            cached_input_micros_per_mtok: opts.price_cached.unwrap_or(input),
+            output_micros_per_mtok: output,
+        }),
+        (None, None) => None,
+        _ => bail!("specify both --inference-price-input and --inference-price-output together"),
+    };
+    let mut tunnel_overrides = std::collections::HashMap::new();
+    for entry in &opts.tunnels {
+        let (pk, addr) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow!("--inference-tunnel must be GATEWAY_PUBKEY=HOST:PORT"))?;
+        tunnel_overrides.insert(pk.trim().to_owned(), addr.trim().to_owned());
+    }
+    let mut parsed_models: Vec<(String, String)> = Vec::with_capacity(opts.models.len());
+    for raw in &opts.models {
+        let (cat, target) = match raw.split_once('=') {
+            Some((c, t)) => (c.trim().to_owned(), t.trim().to_owned()),
+            None => (raw.trim().to_owned(), "swarm".to_owned()),
+        };
+        if opts.sidecar.is_none() && target.eq_ignore_ascii_case("swarm") {
+            let dir = resolve_swarm_model_dir(cfg, &cat).await?;
+            parsed_models.push((cat, dir.to_string_lossy().into_owned()));
+        } else {
+            parsed_models.push((cat, target));
+        }
+    }
+
+    let state_dir = cfg.data_dir.join("inference");
+    let (backend, isolated_guard): (
+        Arc<dyn pipe_inference_node::InferenceBackend>,
+        Option<IsolatedSidecarGuard>,
+    ) = if let Some(sidecar_url) = opts.sidecar.as_deref() {
+        let specs = parsed_models
+            .iter()
+            .map(|(cat, local)| pipe_inference_node::ServedModelSpec {
+                catalog_id: cat.clone(),
+                local_name: local.clone(),
+                backend: opts.backend.clone().unwrap_or_else(|| "sidecar".into()),
+                revision_sha256: None,
+                slots: opts.slots.max(1),
+                context_tokens: 8192,
+                max_output_tokens: 2048,
+                price,
+            })
+            .collect();
+        (
+            Arc::new(pipe_inference_node::SidecarBackend::new(
+                sidecar_url,
+                specs,
+            )?),
+            None,
+        )
+    } else if opts.isolate {
+        if parsed_models.len() != 1 {
+            bail!("--inference-isolate currently supports a single --inference-model");
+        }
+        let backend_name = opts.backend.clone().unwrap_or_else(|| "cpu".into());
+        let (cat, dir) = &parsed_models[0];
+        let (sidecar_url, auth_token, guard) = start_isolated_sidecar(
+            &state_dir,
+            cat.clone(),
+            dir.clone(),
+            backend_name.clone(),
+            opts.slots.max(1),
+            verbose,
+        )
+        .await?;
+        let spec = pipe_inference_node::ServedModelSpec {
+            catalog_id: cat.clone(),
+            local_name: cat.clone(),
+            backend: backend_name,
+            revision_sha256: None,
+            slots: opts.slots.max(1),
+            context_tokens: 8192,
+            max_output_tokens: 2048,
+            price,
+        };
+        (
+            Arc::new(
+                pipe_inference_node::SidecarBackend::new(&sidecar_url, vec![spec])?
+                    .with_bearer_token(auth_token),
+            ),
+            Some(guard),
+        )
+    } else {
+        bail!(
+            "embedded pipefold-core is not bundled in this public pipe build; run an external `pipefold serve` (or OpenAI/Anthropic-compatible server) on loopback and pass --inference-sidecar http://127.0.0.1:PORT"
+        );
+    };
+
+    let direct_bind = if opts.endpoint == pipe_inference_node::wire::TUNNEL_ENDPOINT {
+        None
+    } else {
+        opts.endpoint
+            .strip_prefix("http://")
+            .or_else(|| opts.endpoint.strip_prefix("https://"))
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|hp| hp.parse::<SocketAddr>().ok())
+    };
+    let tee = match (opts.tee_platform, opts.tee_helper) {
+        (Some(platform), Some(helper_bin)) => {
+            if !pipe_inference_node::wire::tee_platform_ok(&platform) {
+                bail!("unsupported --inference-tee-platform {platform:?}");
+            }
+            Some(pipe_inference_node::TeeNodeConfig {
+                platform,
+                helper_bin,
+            })
+        }
+        (None, None) => None,
+        _ => bail!("specify both --inference-tee-platform and --inference-tee-helper together"),
+    };
+    let inf_cfg = pipe_inference_node::InferenceNodeConfig {
+        control_url: cfg.api_url.clone(),
+        endpoint: opts.endpoint,
+        direct_bind,
+        label: opts.label.unwrap_or_else(|| "pipe-node".into()),
+        payout_wallet: opts.wallet,
+        invite: opts.invite,
+        state_dir,
+        tunnel_overrides,
+        allow_insecure_http_control: false,
+        tee,
+        verbose,
+    };
+    let handle =
+        pipe_inference_node::InferenceNodeHandle::start(inf_cfg, node_key, backend).await?;
+    Ok((handle, isolated_guard))
 }
 
 fn run_pack(args: PackArgs) -> Result<Value> {
