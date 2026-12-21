@@ -250,9 +250,15 @@ async fn run_tunnel_loop(ctx: Arc<DispatchContext>, gw: wire::GatewayInfo, addr:
                 continue;
             }
         };
-        backoff = Duration::from_millis(250);
+        let connected_at = tokio::time::Instant::now();
         serve_connection(Arc::clone(&ctx), conn).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        if connected_at.elapsed() >= Duration::from_secs(5) {
+            backoff = Duration::from_millis(250);
+            tokio::time::sleep(backoff).await;
+        } else {
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
     }
 }
 

@@ -13,6 +13,6 @@ pub use backend::{
 };
 pub use crypto::NodeIdentity;
 pub use runner::{
-    attest_tee_once, node_signed_get, partition_receipt_removals, serve_local_http,
+    attest_tee_once, node_signed_get, partition_receipt_removals, run_tee_helper, serve_local_http,
     validate_control_url, InferenceNodeConfig, InferenceNodeHandle, TeeNodeConfig,
 };

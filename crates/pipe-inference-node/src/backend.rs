@@ -250,16 +250,24 @@ impl InferenceBackend for SidecarBackend {
             tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
                 let mut acc = UsageSseAccumulator::default();
+                let mut broken = false;
                 while let Some(item) = stream.next().await {
                     match item {
                         Ok(chunk) => {
                             acc.feed(&path_owned, &chunk, &usage_out);
                             if tx.send(chunk).await.is_err() {
+                                broken = true;
                                 break;
                             }
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            broken = true;
+                            break;
+                        }
                     }
+                }
+                if !broken {
+                    acc.finish(&path_owned, &usage_out);
                 }
                 active.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
@@ -307,19 +315,53 @@ pub fn parse_json_usage(path: &str, bytes: &[u8]) -> ObservedUsage {
     out
 }
 
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
 #[derive(Default)]
 pub struct UsageSseAccumulator {
-    buf: String,
+    buf: Vec<u8>,
+    overflowed: bool,
+}
+
+fn find_sse_event_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let crlf = buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
 }
 
 impl UsageSseAccumulator {
     pub fn feed(&mut self, path: &str, chunk: &[u8], out: &Arc<Mutex<ObservedUsage>>) {
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
-        while let Some(pos) = self.buf.find("\n\n") {
-            let event = self.buf[..pos].to_owned();
-            self.buf.drain(..pos + 2);
+        if self.overflowed {
+            return;
+        }
+        if self.buf.len().saturating_add(chunk.len()) > MAX_SSE_EVENT_BYTES {
+            // Drain any complete events already buffered? Safer to drop oversize event buffer.
+            self.buf.clear();
+            self.overflowed = true;
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+        while let Some((pos, sep)) = find_sse_event_end(&self.buf) {
+            let raw: Vec<u8> = self.buf.drain(..pos + sep).collect();
+            let event = String::from_utf8_lossy(&raw[..pos]);
             self.inspect_event(path, &event, out);
         }
+    }
+
+    /// Processes any trailing unterminated SSE event at clean stream EOF.
+    pub fn finish(&mut self, path: &str, out: &Arc<Mutex<ObservedUsage>>) {
+        if self.overflowed || self.buf.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(&mut self.buf);
+        let event = String::from_utf8_lossy(&raw);
+        self.inspect_event(path, &event, out);
     }
 
     fn inspect_event(&self, path: &str, event: &str, out: &Arc<Mutex<ObservedUsage>>) {
