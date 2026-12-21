@@ -102,6 +102,9 @@ pub struct CalibrateArgs {
     /// Loopback HTTP sidecar URL (e.g. `http://127.0.0.1:8080`).
     #[arg(long, conflicts_with = "model_dir")]
     pub sidecar: Option<String>,
+    /// Optional path to a private (0600) file containing the sidecar bearer token.
+    #[arg(long, requires = "sidecar")]
+    pub sidecar_token_file: Option<PathBuf>,
     /// Execution backend tag (`cpu`, `metal`, `mlx`, `cuda`, or `sidecar`).
     #[arg(long, default_value = "cpu")]
     pub backend: String,
@@ -234,7 +237,11 @@ async fn run_calibrate(args: CalibrateArgs) -> Result<Value> {
             max_output_tokens: args.max_tokens.max(1),
             price: None,
         };
-        Arc::new(SidecarBackend::new(sidecar_url, vec![spec])?)
+        let mut sb = SidecarBackend::new(sidecar_url, vec![spec])?;
+        if let Some(tok_path) = args.sidecar_token_file.as_deref() {
+            sb = sb.with_bearer_token(read_private_token_file(tok_path)?);
+        }
+        Arc::new(sb)
     } else {
         bail!(
             "--model-dir requires an embedded pipefold-core build; run an external `pipefold serve` process and pass --sidecar http://127.0.0.1:PORT"
@@ -350,9 +357,59 @@ pub async fn run_link(client: &ControlClient, args: NodeDirArgs, json_output: bo
     )
 }
 
+/// Reads a non-empty bearer token from a file, refusing group/other-readable
+/// permissions on Unix.
+pub(crate) fn read_private_token_file(path: &std::path::Path) -> Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .with_context(|| format!("stat token file {}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "token file {} must not be readable by group or others (expected mode 0600)",
+                path.display()
+            );
+        }
+    }
+    let tok = std::fs::read_to_string(path)
+        .with_context(|| format!("read token file {}", path.display()))?
+        .trim()
+        .to_owned();
+    if tok.is_empty() {
+        bail!("token file {} is empty", path.display());
+    }
+    Ok(tok)
+}
+
 fn load_identity(data_dir: Option<PathBuf>) -> Result<NodeIdentity> {
     let dir = data_dir.unwrap_or_else(default_data_dir);
     let key = load_or_create_node_key(&dir)
         .with_context(|| format!("load node key from {}", dir.display()))?;
     NodeIdentity::from_signing_key(key)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::read_private_token_file;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn read_private_token_file_enforces_0600_and_non_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidecar.token");
+
+        std::fs::write(&path, "secret-token\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private_token_file(&path).is_err());
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_private_token_file(&path).unwrap(), "secret-token");
+
+        std::fs::write(&path, "   \n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_private_token_file(&path).is_err());
+    }
 }

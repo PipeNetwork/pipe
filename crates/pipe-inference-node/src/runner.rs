@@ -263,7 +263,16 @@ impl InferenceNodeHandle {
                             Some(signed.authority.status);
                         *ctx.gateways.write().unwrap_or_else(|e| e.into_inner()) =
                             signed.authority.gateways.clone();
-                        tunnels.sync(&signed.authority.gateways).await;
+                        if matches!(
+                            signed.authority.status,
+                            wire::NodeStatus::Active
+                                | wire::NodeStatus::Probation
+                                | wire::NodeStatus::Draining
+                        ) {
+                            tunnels.sync(&signed.authority.gateways).await;
+                        } else {
+                            tunnels.sync(&[]).await;
+                        }
                     }
                     Err(e) => {
                         if config.verbose {
@@ -715,47 +724,16 @@ pub async fn attest_tee_once(
         bail!("control plane returned mismatched TEE report_data binding");
     }
 
-    let helper_bin = tee.helper_bin.clone();
-    let platform = tee.platform.clone();
-    let nonce = challenge.nonce.clone();
-    let node_pub = identity.pubkey_hex.clone();
-    let pq_sha = identity.pq_pubkey_sha256.clone();
-    let report = expected_report.clone();
-    let raw_out = tokio::time::timeout(
+    let raw_out = run_tee_helper(
+        &tee.helper_bin,
+        &tee.platform,
+        &challenge.nonce,
+        &expected_report,
+        &identity.pubkey_hex,
+        &identity.pq_pubkey_sha256,
         Duration::from_secs(15),
-        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            use std::io::Read;
-            let mut child = std::process::Command::new(&helper_bin)
-                .env("PIPE_TEE_PLATFORM", &platform)
-                .env("PIPE_TEE_CHALLENGE_NONCE", &nonce)
-                .env("PIPE_TEE_REPORT_DATA_HEX", &report)
-                .env("PIPE_TEE_NODE_PUBKEY", &node_pub)
-                .env("PIPE_TEE_NODE_PQ_SHA256", &pq_sha)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| anyhow!("spawn TEE helper {}: {e}", helper_bin.display()))?;
-            let mut stdout = Vec::new();
-            if let Some(mut out) = child.stdout.take() {
-                out.by_ref().take(128 * 1024 + 1).read_to_end(&mut stdout)?;
-            }
-            let status = child.wait()?;
-            if !status.success() {
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = err.by_ref().take(1024).read_to_string(&mut stderr);
-                }
-                bail!("TEE helper exited with {status}: {}", stderr.trim());
-            }
-            if stdout.len() > 128 * 1024 {
-                bail!("TEE helper stdout exceeded 128 KiB limit");
-            }
-            Ok(stdout)
-        }),
     )
-    .await
-    .map_err(|_| anyhow!("TEE helper timed out after 15s"))???;
+    .await?;
     let helper_out: HelperTeeOutput =
         serde_json::from_slice(&raw_out).map_err(|e| anyhow!("invalid TEE helper JSON: {e}"))?;
 
@@ -790,6 +768,59 @@ pub async fn attest_tee_once(
         );
     }
     serde_json::from_slice(&at_bytes).map_err(|e| anyhow!("invalid TeeAttestResponse JSON: {e}"))
+}
+
+/// Runs the TEE quote-generator helper with `kill_on_drop(true)`, bounded stdout/stderr
+/// reads, and a hard timeout so a hung helper is terminated cleanly.
+pub async fn run_tee_helper(
+    helper_bin: &std::path::Path,
+    platform: &str,
+    nonce: &str,
+    report_data_hex: &str,
+    node_pubkey: &str,
+    node_pq_sha256: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const MAX_HELPER_STDOUT_BYTES: usize = 128 * 1024;
+    let mut child = tokio::process::Command::new(helper_bin)
+        .env("PIPE_TEE_PLATFORM", platform)
+        .env("PIPE_TEE_CHALLENGE_NONCE", nonce)
+        .env("PIPE_TEE_REPORT_DATA_HEX", report_data_hex)
+        .env("PIPE_TEE_NODE_PUBKEY", node_pubkey)
+        .env("PIPE_TEE_NODE_PQ_SHA256", node_pq_sha256)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| anyhow!("spawn TEE helper {}: {e}", helper_bin.display()))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let fut = async move {
+        let mut stdout = Vec::new();
+        if let Some(out) = stdout_pipe.as_mut() {
+            out.take((MAX_HELPER_STDOUT_BYTES + 1) as u64)
+                .read_to_end(&mut stdout)
+                .await?;
+        }
+        let mut stderr = Vec::new();
+        if let Some(err) = stderr_pipe.as_mut() {
+            err.take(1024).read_to_end(&mut stderr).await?;
+        }
+        let status = child.wait().await?;
+        if !status.success() {
+            let msg = String::from_utf8_lossy(&stderr);
+            bail!("TEE helper exited with {status}: {}", msg.trim());
+        }
+        if stdout.len() > MAX_HELPER_STDOUT_BYTES {
+            bail!("TEE helper stdout exceeded 128 KiB limit");
+        }
+        Ok(stdout)
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| anyhow!("TEE helper timed out after {}s", timeout.as_secs()))?
 }
 
 fn constant_time_bearer_ok(headers: &http::HeaderMap, expected: &str) -> bool {

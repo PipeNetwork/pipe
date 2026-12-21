@@ -777,3 +777,60 @@ async fn tee_attest_once_executes_helper_and_submits_bound_quote() {
     assert_eq!(submitted.evidence_b64, "QUJDRA==");
     srv.abort();
 }
+
+#[test]
+fn usage_sse_accumulator_handles_crlf_split_utf8_and_unterminated_eof() {
+    use pipe_inference_node::backend::UsageSseAccumulator;
+    let mut acc = UsageSseAccumulator::default();
+    let usage = Arc::new(std::sync::Mutex::new(
+        pipe_inference_node::ObservedUsage::default(),
+    ));
+    // Multi-byte UTF-8 character "é" (0xC3 0xA9) split across chunks, CRLF delimiter.
+    let part1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"caf\xc3";
+    let part2 = b"\xa9\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+    // Final usage event without trailing separator (flushed at clean EOF).
+    let tail = b"data: {\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}";
+    acc.feed("/v1/chat/completions", part1, &usage);
+    acc.feed("/v1/chat/completions", part2, &usage);
+    acc.feed("/v1/chat/completions", tail, &usage);
+    assert!(!usage.lock().unwrap().observed);
+    acc.finish("/v1/chat/completions", &usage);
+    let got = usage.lock().unwrap().clone();
+    assert!(got.observed);
+    assert_eq!(got.prompt_tokens, 11);
+    assert_eq!(got.completion_tokens, 7);
+    assert_eq!(got.finish_reason, "stop");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_tee_helper_times_out_and_kills_hung_child() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let helper = tmp.path().join("hung-tee.sh");
+    let pid_file = tmp.path().join("helper.pid");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nsleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let started = std::time::Instant::now();
+    let err = pipe_inference_node::run_tee_helper(
+        &helper,
+        "tdx",
+        "nonce",
+        &"00".repeat(32),
+        &"11".repeat(32),
+        &"22".repeat(32),
+        std::time::Duration::from_millis(300),
+    )
+    .await
+    .expect_err("hung helper must time out");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

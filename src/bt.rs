@@ -402,6 +402,9 @@ pub struct SeedArgs {
     /// Optional loopback HTTP sidecar URL for inference (e.g. `http://127.0.0.1:8080`).
     #[arg(long, env = "PIPE_INFERENCE_SIDECAR")]
     pub inference_sidecar: Option<String>,
+    /// Optional path to a private (0600) file containing the bearer token for `--inference-sidecar`.
+    #[arg(long, env = "PIPE_INFERENCE_SIDECAR_TOKEN_FILE")]
+    pub inference_sidecar_token_file: Option<PathBuf>,
     /// Solana payout wallet for inference marketplace earnings (required for self-enrollment).
     #[arg(long, env = "PIPE_INFERENCE_WALLET")]
     pub inference_wallet: Option<String>,
@@ -1570,6 +1573,7 @@ async fn run_seed(
     let inference_models = std::mem::take(&mut args.inference_models);
     let inference_isolate = args.inference_isolate;
     let inference_sidecar = args.inference_sidecar.take();
+    let inference_sidecar_token_file = args.inference_sidecar_token_file.take();
     let inference_wallet = args.inference_wallet.take();
     let inference_invite = args.inference_invite.take();
     let inference_price_input = args.inference_price_input;
@@ -1873,7 +1877,7 @@ async fn run_seed(
         None
     };
 
-    let (inference_handle, isolated_sidecar) =
+    let inference_handle =
         if !cfg.standalone && (!inference_models.is_empty() || inference_sidecar.is_some()) {
             match start_embedded_inference(
                 &cfg,
@@ -1881,6 +1885,7 @@ async fn run_seed(
                     models: inference_models,
                     isolate: inference_isolate,
                     sidecar: inference_sidecar,
+                    sidecar_token_file: inference_sidecar_token_file,
                     wallet: inference_wallet,
                     invite: inference_invite,
                     price_input: inference_price_input,
@@ -1899,7 +1904,7 @@ async fn run_seed(
             )
             .await
             {
-                Ok((h, guard)) => (Some(h), guard),
+                Ok(h) => Some(h),
                 Err(err) => {
                     if let Some(sup) = workload_handle {
                         sup.shutdown_and_wait().await;
@@ -1912,15 +1917,12 @@ async fn run_seed(
                 }
             }
         } else {
-            (None, None)
+            None
         };
 
     let run_res = daemon.run_forever().await;
     if let Some(inf) = inference_handle {
         inf.shutdown().await;
-    }
-    if let Some(mut guard) = isolated_sidecar {
-        guard.shutdown().await;
     }
     if let Some(sup) = workload_handle {
         sup.shutdown_and_wait().await;
@@ -1936,6 +1938,7 @@ struct EmbeddedInferenceOpts {
     models: Vec<String>,
     isolate: bool,
     sidecar: Option<String>,
+    sidecar_token_file: Option<PathBuf>,
     wallet: Option<String>,
     invite: Option<String>,
     price_input: Option<u64>,
@@ -1948,20 +1951,6 @@ struct EmbeddedInferenceOpts {
     tunnels: Vec<String>,
     tee_platform: Option<String>,
     tee_helper: Option<PathBuf>,
-}
-
-struct IsolatedSidecarGuard {
-    stop_tx: tokio::sync::watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl IsolatedSidecarGuard {
-    async fn shutdown(&mut self) {
-        let _ = self.stop_tx.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
 }
 
 async fn resolve_swarm_model_dir(cfg: &BtConfig, catalog_id: &str) -> Result<PathBuf> {
@@ -2030,188 +2019,12 @@ async fn resolve_swarm_model_dir(cfg: &BtConfig, catalog_id: &str) -> Result<Pat
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_serve_local_child(
-    exe: &Path,
-    catalog_id: &str,
-    model_dir: &str,
-    backend_name: &str,
-    slots: u32,
-    bind: &str,
-    port_file: &Path,
-    token_file: &Path,
-) -> Result<std::process::Child> {
-    std::process::Command::new(exe)
-        .args([
-            "inference",
-            "serve-local",
-            "--catalog-id",
-            catalog_id,
-            "--model-dir",
-            model_dir,
-            "--backend",
-            backend_name,
-            "--slots",
-            &slots.max(1).to_string(),
-            "--bind",
-            bind,
-            "--port-file",
-        ])
-        .arg(port_file)
-        .arg("--auth-token-file")
-        .arg(token_file)
-        .arg("--exit-on-stdin-eof")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .map_err(|e| anyhow!("spawn isolated serve-local worker: {e}"))
-}
-
-async fn start_isolated_sidecar(
-    state_dir: &Path,
-    catalog_id: String,
-    model_dir: String,
-    backend_name: String,
-    slots: u32,
-    verbose: bool,
-) -> Result<(String, String, IsolatedSidecarGuard)> {
-    std::fs::create_dir_all(state_dir)?;
-    let exe = std::env::current_exe().context("resolve current pipe executable path")?;
-    let port_file = state_dir.join("serve-local.url");
-    let token_file = state_dir.join("serve-local.token");
-    let _ = std::fs::remove_file(&port_file);
-    let mut token_bytes = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token_bytes);
-    let token = hex::encode(token_bytes);
-    pipe_inference_node::journal::write_private_atomic(&token_file, token.as_bytes())?;
-    let mut child = spawn_serve_local_child(
-        &exe,
-        &catalog_id,
-        &model_dir,
-        &backend_name,
-        slots,
-        "127.0.0.1:0",
-        &port_file,
-        &token_file,
-    )?;
-    let mut child_stdin = child.stdin.take();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    let url = loop {
-        if let Some(status) = child.try_wait()? {
-            drop(child_stdin.take());
-            let _ = std::fs::remove_file(&token_file);
-            let _ = std::fs::remove_file(&port_file);
-            bail!("isolated serve-local worker exited early with {status}");
-        }
-        if let Ok(raw) = std::fs::read_to_string(&port_file) {
-            let trimmed = raw.trim().to_owned();
-            if pipe_inference_node::backend::is_loopback_http_url(&trimmed) {
-                break trimmed;
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            drop(child_stdin.take());
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&token_file);
-            let _ = std::fs::remove_file(&port_file);
-            bail!("timed out waiting for isolated serve-local worker to bind");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let fixed_bind = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or("127.0.0.1:0")
-        .to_owned();
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
-    let url_out = url.clone();
-    let token_out = token;
-    let task = tokio::spawn(async move {
-        let mut backoff = Duration::from_millis(500);
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    drop(child_stdin.take());
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = std::fs::remove_file(&token_file);
-                    let _ = std::fs::remove_file(&port_file);
-                    break;
-                }
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                    match child.try_wait() {
-                        Ok(None) => {
-                            backoff = Duration::from_millis(500);
-                        }
-                        Ok(Some(status)) => {
-                            drop(child_stdin.take());
-                            if verbose {
-                                eprintln!("warning: isolated serve-local worker exited ({status}); restarting in {backoff:?}");
-                            }
-                            tokio::select! {
-                                _ = stop_rx.changed() => {
-                                    let _ = std::fs::remove_file(&token_file);
-                                    let _ = std::fs::remove_file(&port_file);
-                                    break;
-                                }
-                                _ = tokio::time::sleep(backoff) => {}
-                            }
-                            backoff = (backoff * 2).min(Duration::from_secs(15));
-                            match spawn_serve_local_child(
-                                &exe,
-                                &catalog_id,
-                                &model_dir,
-                                &backend_name,
-                                slots,
-                                &fixed_bind,
-                                &port_file,
-                                &token_file,
-                            ) {
-                                Ok(mut new_child) => {
-                                    child_stdin = new_child.stdin.take();
-                                    child = new_child;
-                                }
-                                Err(e) => {
-                                    eprintln!("warning: failed to restart isolated serve-local worker: {e}");
-                                    let _ = std::fs::remove_file(&token_file);
-                                    let _ = std::fs::remove_file(&port_file);
-                                    break;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            drop(child_stdin.take());
-                            eprintln!("warning: isolated serve-local wait error: {e}");
-                            let _ = std::fs::remove_file(&token_file);
-                            let _ = std::fs::remove_file(&port_file);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
-    Ok((
-        url_out,
-        token_out,
-        IsolatedSidecarGuard {
-            stop_tx,
-            task: Some(task),
-        },
-    ))
-}
-
 async fn start_embedded_inference(
     cfg: &BtConfig,
     opts: EmbeddedInferenceOpts,
     node_key: SigningKey,
     verbose: bool,
-) -> Result<(
-    pipe_inference_node::InferenceNodeHandle,
-    Option<IsolatedSidecarGuard>,
-)> {
+) -> Result<pipe_inference_node::InferenceNodeHandle> {
     if opts.models.is_empty() {
         bail!("--inference-model CATALOG_ID[=TARGET] is required when enabling inference");
     }
@@ -2246,10 +2059,9 @@ async fn start_embedded_inference(
     }
 
     let state_dir = cfg.data_dir.join("inference");
-    let (backend, isolated_guard): (
-        Arc<dyn pipe_inference_node::InferenceBackend>,
-        Option<IsolatedSidecarGuard>,
-    ) = if let Some(sidecar_url) = opts.sidecar.as_deref() {
+    let backend: Arc<dyn pipe_inference_node::InferenceBackend> = if let Some(sidecar_url) =
+        opts.sidecar.as_deref()
+    {
         let specs = parsed_models
             .iter()
             .map(|(cat, local)| pipe_inference_node::ServedModelSpec {
@@ -2263,45 +2075,15 @@ async fn start_embedded_inference(
                 price,
             })
             .collect();
-        (
-            Arc::new(pipe_inference_node::SidecarBackend::new(
-                sidecar_url,
-                specs,
-            )?),
-            None,
-        )
-    } else if opts.isolate {
-        if parsed_models.len() != 1 {
-            bail!("--inference-isolate currently supports a single --inference-model");
+        let mut sb = pipe_inference_node::SidecarBackend::new(sidecar_url, specs)?;
+        if let Some(tok_path) = opts.sidecar_token_file.as_deref() {
+            sb = sb.with_bearer_token(crate::inference::read_private_token_file(tok_path)?);
         }
-        let backend_name = opts.backend.clone().unwrap_or_else(|| "cpu".into());
-        let (cat, dir) = &parsed_models[0];
-        let (sidecar_url, auth_token, guard) = start_isolated_sidecar(
-            &state_dir,
-            cat.clone(),
-            dir.clone(),
-            backend_name.clone(),
-            opts.slots.max(1),
-            verbose,
-        )
-        .await?;
-        let spec = pipe_inference_node::ServedModelSpec {
-            catalog_id: cat.clone(),
-            local_name: cat.clone(),
-            backend: backend_name,
-            revision_sha256: None,
-            slots: opts.slots.max(1),
-            context_tokens: 8192,
-            max_output_tokens: 2048,
-            price,
-        };
-        (
-            Arc::new(
-                pipe_inference_node::SidecarBackend::new(&sidecar_url, vec![spec])?
-                    .with_bearer_token(auth_token),
-            ),
-            Some(guard),
-        )
+        Arc::new(sb)
+    } else if opts.isolate {
+        bail!(
+            "--inference-isolate requires an embedded pipefold-core build; run an external `pipefold serve` process and pass --inference-sidecar http://127.0.0.1:PORT"
+        );
     } else {
         bail!(
             "embedded pipefold-core is not bundled in this public pipe build; run an external `pipefold serve` (or OpenAI/Anthropic-compatible server) on loopback and pass --inference-sidecar http://127.0.0.1:PORT"
@@ -2343,9 +2125,7 @@ async fn start_embedded_inference(
         tee,
         verbose,
     };
-    let handle =
-        pipe_inference_node::InferenceNodeHandle::start(inf_cfg, node_key, backend).await?;
-    Ok((handle, isolated_guard))
+    pipe_inference_node::InferenceNodeHandle::start(inf_cfg, node_key, backend).await
 }
 
 fn run_pack(args: PackArgs) -> Result<Value> {
