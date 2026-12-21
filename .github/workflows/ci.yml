@@ -34,6 +34,10 @@ jobs:
           python3 scripts/test-setup-bt-swarm.py
       - name: Test
         run: cargo test --locked --workspace
+      - name: Check the private P2P CLI profile
+        run: |
+          cargo test --locked -p pipe --features private-storage --test private_profile
+          cargo test --locked -p pipe --features private-storage --lib private_storage::
 
   # The live Pipe <-> Lattice suites (tests/cross_repo_lattice_e2e.rs, pipe-edge's
   # cross_repo_grpc_e2e.rs) and the swarm cluster lab need the private lattice repository: in the

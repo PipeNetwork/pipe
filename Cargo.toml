@@ -4,7 +4,14 @@ version = "3.0.0-rc.3"
 edition = "2021"
 publish = false
 
+[features]
+private-storage = ["dep:pipe-private", "dep:async-trait"]
+p2p-lab = ["dep:pipe-storage"]
+
 [dependencies]
+pipe-private = { path = "crates/pipe-private", optional = true }
+async-trait = { version = "0.1", optional = true }
+pipe-storage = { path = "crates/pipe-storage", optional = true }
 pipe-api = { path = "crates/pipe-api" }
 pipe-bittorrent = { path = "crates/pipe-bittorrent" }
 pipe-edge = { path = "crates/pipe-edge" }
@@ -49,7 +56,7 @@ tempfile = "3"
 jsonschema = { version = "=0.48.5", default-features = false }
 
 [workspace]
-members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-inference-node", "crates/pipe-pq", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm"]
+members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-inference-node", "crates/pipe-pq", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm", "crates/pipe-storage", "crates/pipe-storage-wire", "crates/pipe-private"]
 exclude = ["fuzz"]
 resolver = "2"
 

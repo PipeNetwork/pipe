@@ -1,0 +1,20 @@
+[package]
+name = "pipe-storage-wire"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Bounded private storage control messages. No transfer, decryption or persistence dependencies."
+
+[dependencies]
+anyhow = "1"
+aws-lc-rs = "1"
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+hex = "0.4"
+ipnet = { version = "2", features = ["serde"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zeroize = "1"

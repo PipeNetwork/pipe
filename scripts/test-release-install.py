@@ -26,8 +26,21 @@ def main():
         run('-Rollback' if windows else '--rollback');assert destination.read_bytes()==predecessor
         run('-Rollback' if windows else '--rollback');assert sha(destination)==sha(binary)
         assert sentinel.read_bytes()==b'unchanged signed payment recovery record'
+        # A private installation must not accept a default-feature build
+        # or an incompatible rollback. The marker survives service restarts.
+        marker=prefix/('installer' if windows else 'share/pipe-installer')/'private-storage-v1'
+        probe=subprocess.run([str(binary),'--no-input','node','storage','compatibility'],capture_output=True)
+        private=probe.returncode==0 and probe.stdout.strip()==b'{"private_storage_v1":true}'
+        assert marker.is_dir()==private
+        if not private:
+            marker.mkdir()
+            run(*options,sha(archive),success=False)
+            run('-Rollback' if windows else '--rollback',success=False)
+            assert sha(destination)==sha(binary)
+            assert sentinel.read_bytes()==b'unchanged signed payment recovery record'
+            marker.rmdir()
         # Tampering with the recorded predecessor cannot install altered bytes.
         backup=prefix/('installer' if windows else 'share/pipe-installer')/'backups'/hashlib.sha256(predecessor).hexdigest();backup.write_bytes(b'tampered')
         run('-Rollback' if windows else '--rollback',success=False);assert sha(destination)==sha(binary)
-        print(json.dumps({'platform':platform.system(),'checks':['checksum refusal','install over existing binary','exact upgrade/rollback','tampered rollback refusal','paths with spaces','state retained'],'passed':True}))
+        print(json.dumps({'platform':platform.system(),'checks':['checksum refusal','install over existing binary','exact upgrade/rollback','tampered rollback refusal','paths with spaces','state retained','storage format guard'],'passed':True}))
 if __name__=='__main__':main()

@@ -63,6 +63,17 @@ else
   [[ $("$pipe_temp/pipe" --version) == "pipe $pipe_version" ]] || { echo 'Binary version differs from the requested release.' >&2; exit 1; }
   pipe_source="$pipe_temp/pipe"
 fi
+# A private install remains format-bound even if a later upgrade runs
+# outside the service environment. Probe only the checksum-verified candidate.
+pipe_private_marker="$pipe_state/private-storage-v1"
+pipe_probe=$("$pipe_source" --no-input node storage compatibility 2>/dev/null) || pipe_probe=
+if [[ "$pipe_probe" == '{"private_storage_v1":true}' ]]; then
+  [[ -d "$pipe_private_marker" ]] || mkdir -- "$pipe_private_marker"
+elif [[ -e "$pipe_private_marker" || -L "$pipe_private_marker" ||
+        -n "${PIPE_STORAGE_POLICY+x}${PIPE_STORAGE_HOME+x}${PIPE_STORAGE_PASSPHRASE_FILE+x}${PIPE_STORAGE_RELAY_ONLY+x}" ]]; then
+  echo 'This prefix requires a release supporting private storage v1. The existing binary was preserved.' >&2
+  exit 1
+fi
 if [[ -e "$pipe_destination" || -L "$pipe_destination" ]]; then
   [[ -f "$pipe_destination" ]] || { echo 'Existing destination is not a usable binary.' >&2; exit 1; }
   pipe_old_hash=$(pipe_sha "$pipe_destination")

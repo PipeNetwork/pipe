@@ -64,6 +64,22 @@ try {
     }
     $temporary = Join-Path $bin ('.pipe-installing-' + [Guid]::NewGuid().ToString('N') + '.exe')
     Copy-Item -LiteralPath $source -Destination $temporary
+    # The backup has no .exe extension. Probe the verified temporary copy
+    # before replacing either the executable or the rollback record.
+    $marker = Join-Path $state 'private-storage-v1'
+    $supported = $false
+    try {
+        $answer = & $temporary --no-input node storage compatibility 2>$null
+        $supported = $LASTEXITCODE -eq 0 -and $answer -ceq '{"private_storage_v1":true}'
+    } catch { $supported = $false }
+    $privateProfile = (Test-Path -LiteralPath $marker) -or
+        (Test-Path Env:PIPE_STORAGE_POLICY) -or (Test-Path Env:PIPE_STORAGE_HOME) -or
+        (Test-Path Env:PIPE_STORAGE_PASSPHRASE_FILE) -or (Test-Path Env:PIPE_STORAGE_RELAY_ONLY)
+    if ($supported) {
+        New-Item -ItemType Directory -Force -Path $marker | Out-Null
+    } elseif ($privateProfile) {
+        throw 'This prefix requires a release supporting private storage v1. The existing binary was preserved.'
+    }
     if (Test-Path -LiteralPath $destination) {
         $oldHash = Hash $destination
         $backup = Join-Path $backups $oldHash

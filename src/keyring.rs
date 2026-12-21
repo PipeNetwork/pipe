@@ -96,6 +96,24 @@ impl SecretStore {
         keyring::Entry::new(SERVICE, &self.name(key)).map_err(|_| anyhow!("OS keyring unavailable"))
     }
 
+    /// Private file decryption keys must remain independent of the CLI
+    /// session store, including its local machine-key fallback.
+    #[cfg(feature = "private-storage")]
+    pub(crate) fn storage_keychain(&self, key: &str) -> Result<Option<keyring::Entry>> {
+        if self.native {
+            Ok(Some(self.entry(key)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(feature = "private-storage")]
+    pub(crate) fn credential_directory(&self) -> &Path {
+        self.fallback
+            .parent()
+            .expect("configured secrets directory")
+    }
+
     fn cached(&self, key: &str) -> Result<Option<CachedSecret>> {
         self.cache
             .lock()

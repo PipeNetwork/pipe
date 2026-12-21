@@ -2,6 +2,12 @@ name: Release qualification
 
 on:
   workflow_dispatch:
+    inputs:
+      private_storage_candidate:
+        type: boolean
+        description: Build separate attested private storage v1 candidates for review
+        required: false
+        default: false
   push:
     branches: ['cli3/**']
     tags: ['v3.*']
@@ -80,6 +86,35 @@ jobs:
         with:
           name: pipe-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
+
+      # Separate archives and artifact names keep the default release set
+      # unchanged. A manual candidate is never a publication or host approval.
+      - name: Qualify the private storage profile
+        if: github.event_name == 'workflow_dispatch' && inputs.private_storage_candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --target ${{ matrix.target }} -p pipe --features private-storage --test private_profile
+          cargo test --locked --target ${{ matrix.target }} -p pipe --features private-storage --lib private_storage::
+          cargo clippy --locked --target ${{ matrix.target }} -p pipe --features private-storage --lib --bin pipe --test private_profile -- -D warnings
+          cargo build --locked --target ${{ matrix.target }} --release -p pipe --features private-storage --bin pipe
+          exe="target/${{ matrix.target }}/release/${{ matrix.binary }}"
+          python scripts/test-release-install.py --binary "$exe"
+          python scripts/package-release.py --private-storage --target ${{ matrix.target }} --binary "$exe" --source ${{ github.sha }} --output "$RUNNER_TEMP/private-v1"
+      - name: Attest private storage candidates
+        if: github.event_name == 'workflow_dispatch' && inputs.private_storage_candidate
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            ${{ runner.temp }}/private-v1/*.tar.gz
+            ${{ runner.temp }}/private-v1/*.zip
+      - name: Retain private storage candidates for independent review
+        if: github.event_name == 'workflow_dispatch' && inputs.private_storage_candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: private-storage-v1-${{ matrix.target }}
+          path: ${{ runner.temp }}/private-v1/*
           if-no-files-found: error
 
   assemble:

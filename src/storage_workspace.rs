@@ -14,41 +14,56 @@ use uuid::Uuid;
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Durable managed buckets, distinct from historical shared S3 namespaces.
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Buckets {
         #[command(subcommand)]
         command: Buckets,
     },
     /// Search committed publications from PipeBox, S3 and native clients.
+    #[cfg_attr(
+        feature = "private-storage",
+        command(name = "managed-search", hide = true)
+    )]
     Search(Search),
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Cors {
         bucket: Uuid,
         #[command(subcommand)]
         command: Config,
     },
     /// Application S3 keys scoped to a personal or team bucket.
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Keys {
         bucket: Uuid,
         #[command(subcommand)]
         command: Keys,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Webhooks {
         bucket: Uuid,
         #[command(subcommand)]
         command: Webhooks,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Lifecycle {
         bucket: Uuid,
         #[command(subcommand)]
         command: Lifecycle,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Audit {
         bucket: Uuid,
         #[arg(long)]
         before: Option<u64>,
     },
     /// Inspect durable storage requests without printing saved secrets.
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Requests,
     /// Retry the exact original request in its original account context.
+    #[cfg_attr(
+        feature = "private-storage",
+        command(name = "managed-resume", hide = true)
+    )]
     Resume { request_id: Uuid },
 }
 #[derive(Args, Debug)]

@@ -1050,9 +1050,9 @@ impl LinuxRecvBatch {
             return Err(std::io::Error::last_os_error());
         }
         let count = (rc as usize).min(LINUX_UDP_BATCH_SIZE);
-        for i in 0..count {
-            self.lens[i] = (msgs[i].msg_len as usize).min(self.bufs[i].len());
-            self.addr_lens[i] = msgs[i].msg_hdr.msg_namelen;
+        for (i, msg) in msgs.iter().take(count).enumerate() {
+            self.lens[i] = (msg.msg_len as usize).min(self.bufs[i].len());
+            self.addr_lens[i] = msg.msg_hdr.msg_namelen;
         }
         Ok(count)
     }

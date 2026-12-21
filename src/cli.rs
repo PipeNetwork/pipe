@@ -68,6 +68,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Operate a separately enrolled private storage node.
+    #[cfg(feature = "private-storage")]
+    Node {
+        #[command(subcommand)]
+        command: crate::private_storage::NodeCommands,
+    },
     Auth {
         #[command(subcommand)]
         command: AuthCommands,
@@ -89,6 +95,7 @@ pub enum Commands {
         device_label: Option<String>,
     },
     /// Configure the default profile, sign in, and discover the storage endpoint.
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Init {
         #[arg(
             long,
@@ -195,18 +202,22 @@ pub enum Commands {
         #[command(subcommand)]
         command: PaymentCommands,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     S3 {
         #[command(subcommand)]
         command: S3Commands,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Bucket {
         #[command(subcommand)]
         command: BucketCommands,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Object {
         #[command(subcommand)]
         command: ObjectCommands,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     UploadFile {
         local_file: String,
         destination: String,
@@ -221,6 +232,7 @@ pub enum Commands {
         #[arg(long, help = "Resume a previously created multipart upload")]
         upload_id: Option<String>,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     DownloadFile {
         remote: String,
         local_file: String,
@@ -235,17 +247,20 @@ pub enum Commands {
         #[arg(long)]
         range: Option<String>,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     UploadDirectory {
         local_directory: String,
         bucket: String,
         #[arg(default_value = "")]
         prefix: String,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     DownloadDirectory {
         bucket: String,
         prefix: String,
         local_directory: String,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Sync {
         source: String,
         destination: String,
@@ -254,19 +269,32 @@ pub enum Commands {
 
 #[derive(Subcommand, Debug)]
 pub enum StorageCommands {
+    #[cfg(feature = "private-storage")]
+    #[command(flatten)]
+    Private(crate::private_storage::CustomerCommands),
+    #[cfg(all(feature = "p2p-lab", unix, not(feature = "private-storage")))]
+    #[command(flatten)]
+    Native(pipe_storage::client::Command),
     #[command(flatten)]
     Workspace(crate::storage_workspace::Commands),
     /// Configure a secure S3 credential for the selected storage profile.
-    #[command(visible_alias = "init")]
+    #[cfg_attr(
+        not(any(all(feature = "p2p-lab", unix), feature = "private-storage")),
+        command(visible_alias = "init")
+    )]
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Setup(StorageSetupArgs),
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Bucket {
         #[command(subcommand)]
         command: BucketCommands,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     Object {
         #[command(subcommand)]
         command: ObjectCommands,
     },
+    #[cfg_attr(feature = "private-storage", command(hide = true))]
     S3 {
         #[command(subcommand)]
         command: S3Commands,
@@ -318,11 +346,11 @@ pub enum ProfileCommands {
         name: String,
         #[arg(long)]
         control_api_url: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = cfg!(feature = "private-storage"))]
         s3_endpoint: Option<String>,
         #[arg(long, default_value = "us-east-1")]
         region: String,
-        #[arg(long)]
+        #[arg(long, hide = cfg!(feature = "private-storage"))]
         bucket: Option<String>,
         #[arg(long)]
         prefix: Option<String>,
@@ -339,19 +367,19 @@ pub enum ProfileCommands {
         name: Option<String>,
         #[arg(long)]
         control_api_url: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = cfg!(feature = "private-storage"))]
         s3_endpoint: Option<String>,
         #[arg(long)]
         region: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = cfg!(feature = "private-storage"))]
         bucket: Option<String>,
         #[arg(long)]
         prefix: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = cfg!(feature = "private-storage"))]
         clear_bucket: bool,
         #[arg(long)]
         clear_prefix: bool,
-        #[arg(long)]
+        #[arg(long, hide = cfg!(feature = "private-storage"))]
         clear_s3_endpoint: bool,
     },
     List,
@@ -589,7 +617,60 @@ pub enum ObjectCommands {
     },
 }
 
+// A private build must stay isolated even before a policy is installed.
+// The ordinary build also refuses S3 when a private profile is selected.
+fn legacy_storage(command: &Commands) -> bool {
+    match command {
+        Commands::Storage { command } => match command {
+            #[cfg(feature = "private-storage")]
+            StorageCommands::Private(_) => false,
+            _ => true,
+        },
+        Commands::Profile {
+            command:
+                ProfileCommands::Create {
+                    s3_endpoint,
+                    bucket,
+                    ..
+                }
+                | ProfileCommands::Set {
+                    s3_endpoint,
+                    bucket,
+                    ..
+                },
+        } => s3_endpoint.is_some() || bucket.is_some(),
+        Commands::S3 { .. }
+        | Commands::Bucket { .. }
+        | Commands::Object { .. }
+        | Commands::UploadFile { .. }
+        | Commands::DownloadFile { .. }
+        | Commands::UploadDirectory { .. }
+        | Commands::DownloadDirectory { .. }
+        | Commands::Sync { .. }
+        | Commands::Init { .. } => true,
+        _ => false,
+    }
+}
+
 pub async fn run(mut cli: Cli) -> Result<()> {
+    let selected = [
+        "PIPE_STORAGE_POLICY",
+        "PIPE_STORAGE_HOME",
+        "PIPE_STORAGE_PASSPHRASE_FILE",
+        "PIPE_STORAGE_RELAY_ONLY",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some());
+    if (cfg!(feature = "private-storage") || selected) && legacy_storage(&cli.command) {
+        anyhow::bail!("legacy storage is on hold for private profiles. Use a private-storage build and pipe storage login");
+    }
+    #[cfg(all(feature = "p2p-lab", unix, not(feature = "private-storage")))]
+    if let Commands::Storage {
+        command: StorageCommands::Native(command),
+    } = &cli.command
+    {
+        return pipe_storage::client::run(command).await;
+    }
     output::configure(cli.output, cli.no_input, cli.show_secret);
     cli.json |= matches!(cli.output, Some(output::Mode::Json | output::Mode::Jsonl));
     if destructive(&cli.command) && !cli.yes {
@@ -602,6 +683,10 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         anyhow::ensure!(answer.trim() == "yes", "command cancelled");
     }
 
+    #[cfg(feature = "private-storage")]
+    if let Commands::Node { command } = &cli.command {
+        return Box::pin(crate::private_storage::node(command)).await;
+    }
     match &cli.command {
         Commands::Profile { command } => return profile_command(&cli, command).await,
         Commands::Config { command } => return config_command(&cli, command),
@@ -662,6 +747,8 @@ pub async fn run(mut cli: Cli) -> Result<()> {
     client.progress = !cli.json;
     let _command_lock = client.secrets.command_lock()?;
     match cli.command {
+        #[cfg(feature = "private-storage")]
+        Commands::Node { .. } => unreachable!("node dispatch precedes customer login"),
         Commands::Credentials { command } => {
             crate::platform::credentials(&client, command, cli.json).await
         }
@@ -676,6 +763,12 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         Commands::Programs { command } => crate::programs::run(&client, command, cli.json).await,
         Commands::Models { command } => crate::platform::models(&client, command, cli.json).await,
         Commands::Storage { command } => match command {
+            #[cfg(feature = "private-storage")]
+            StorageCommands::Private(command) => {
+                Box::pin(crate::private_storage::customer(client, command, cli.json)).await
+            }
+            #[cfg(all(feature = "p2p-lab", unix, not(feature = "private-storage")))]
+            StorageCommands::Native(_) => unreachable!("handled before profile access"),
             StorageCommands::Workspace(command) => {
                 crate::storage_workspace::run(&client, command, cli.json, &mut store, &name).await
             }
@@ -2829,6 +2922,13 @@ fn config_command(cli: &Cli, command: &ConfigCommands) -> Result<()> {
 }
 
 fn destructive(command: &Commands) -> bool {
+    #[cfg(feature = "private-storage")]
+    if let Commands::Storage {
+        command: StorageCommands::Private(c),
+    } = command
+    {
+        return c.destructive();
+    }
     if let Commands::Storage {
         command: StorageCommands::Workspace(c),
     } = command
@@ -2934,6 +3034,7 @@ mod tests {
                 "storage-wallet",
             ][..],
             &["pipe", "storage", "setup", "--bucket", "bucket"][..],
+            #[cfg(not(any(all(feature = "p2p-lab", unix), feature = "private-storage")))]
             &["pipe", "storage", "init", "--bucket", "bucket"][..],
             &["pipe", "s3", "credential", "list"][..],
             &["pipe", "s3", "credentials", "list"][..],

@@ -1,0 +1,25 @@
+[package]
+name = "pipe-storage"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
+hex = "0.4"
+ml-dsa = "0.1.2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio","rustls-aws-lc-rs"] }
+rand = "0.8"
+# Use the workspace TLS provider even for the isolated lab certificate.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rustls = {version="0.23",default-features=false,features=["aws_lc_rs","std"]}
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = {version="1",features=["rt-multi-thread","macros","io-util","net","time"]}
+zeroize = "1"

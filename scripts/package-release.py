@@ -6,7 +6,7 @@ ROOT=Path(__file__).resolve().parents[1]
 TARGETS={'x86_64-unknown-linux-gnu','aarch64-unknown-linux-gnu','x86_64-apple-darwin','aarch64-apple-darwin','x86_64-pc-windows-msvc'}
 def sha(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--target',choices=sorted(TARGETS),required=True);p.add_argument('--binary',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--source',required=True);p.add_argument('--development-snapshot',action='store_true',help='Label a local uncommitted fixture; never qualifies a release');a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--target',choices=sorted(TARGETS),required=True);p.add_argument('--binary',type=Path,required=True);p.add_argument('--output',type=Path,required=True);p.add_argument('--source',required=True);p.add_argument('--development-snapshot',action='store_true',help='Label a local uncommitted fixture; never qualifies a release');p.add_argument('--private-storage',action='store_true');a=p.parse_args()
     manifest=json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps','--format-version','1'],cwd=ROOT))
     version=next(x['version'] for x in manifest['packages'] if x['name']=='pipe')
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?',version):raise SystemExit('Invalid release version')
@@ -18,6 +18,14 @@ def main():
     name=f'pipe-v{version}-{a.target}';windows=a.target.endswith('windows-msvc');binary='pipe.exe' if windows else 'pipe'
     files={binary:a.binary.read_bytes(),'README.md':(ROOT/'README.md').read_bytes(),'CRYPTO_FORMAT.md':(ROOT/'CRYPTO_FORMAT.md').read_bytes(),'MIGRATION.md':(ROOT/'docs/release/MIGRATION.md').read_bytes(),'LICENSE':(ROOT/'LICENSE').read_bytes()}
     record={'format_version':1,'version':version,'source_commit':a.source,'source_status':'development-uncommitted' if dirty else 'committed','target':a.target,'binary_sha256':sha(a.binary),'contract_index_sha256':sha(ROOT/'contracts/platform-draft/index.json'),'contract_sha256':sha(ROOT/'contracts/platform-draft/control-plane.json'),'lockfile_sha256':sha(ROOT/'Cargo.lock')}
+    probe=subprocess.run([str(a.binary.resolve()),'--no-input','node','storage','compatibility'],capture_output=True,timeout=30)
+    private=probe.returncode==0 and probe.stdout.strip()==b'{"private_storage_v1":true}'
+    if private!=a.private_storage:raise SystemExit('Unexpected private storage capability in artifact')
+    if private:
+        name='private-storage-v1-'+name
+        record['private_storage_v1']=True
+        files['PRIVATE_STORAGE.md']=(ROOT/'crates/pipe-private/README.md').read_bytes()
+        files['PRIVATE_PROTOCOL.md']=(ROOT/'crates/pipe-storage-wire/README.md').read_bytes()
     record['tested_build_os']=platform.platform()
     record['rustc']=subprocess.check_output(['rustc','--version'],text=True).strip()
     files['release.json']=(json.dumps(record,indent=2,sort_keys=True)+'\n').encode()
