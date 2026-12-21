@@ -18,6 +18,7 @@ mod durable_state;
 mod error;
 mod hosting;
 mod hosting_state;
+mod inference;
 mod keyring;
 mod kv;
 mod kv_state;

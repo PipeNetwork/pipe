@@ -173,6 +173,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::bt::Commands,
     },
+    /// Pipe inference marketplace discovery, node status/earnings/audits, and account linking.
+    Inference {
+        #[command(subcommand)]
+        command: crate::inference::Commands,
+    },
     Storage {
         #[command(subcommand)]
         command: StorageCommands,
@@ -602,14 +607,15 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         Commands::Config { command } => return config_command(&cli, command),
         _ => {}
     }
-    // Public BitTorrent commands and `pipe models pull` never require Pipe login or hold secrets command_lock.
+    // Public BitTorrent, Inference (except `link`), and `pipe models pull` never require Pipe login.
     if matches!(
         &cli.command,
         Commands::Bt { .. }
             | Commands::Models {
                 command: crate::models::Commands::Pull(_),
             }
-    ) {
+    ) || matches!(&cli.command, Commands::Inference { command } if crate::inference::is_public(command))
+    {
         let api_url_explicit = cli.control_api_url.is_some() || cli.profile.is_some();
         let api_url = crate::bt::resolve_api_url(
             cli.control_api_url.as_deref(),
@@ -627,6 +633,9 @@ pub async fn run(mut cli: Cli) -> Result<()> {
                     cli.json,
                 ))
                 .await
+            }
+            Commands::Inference { command } => {
+                Box::pin(crate::inference::run_public(command, api_url, cli.json)).await
             }
             Commands::Models {
                 command: crate::models::Commands::Pull(args),
@@ -875,7 +884,13 @@ pub async fn run(mut cli: Cli) -> Result<()> {
             )
             .await
         }
-        Commands::Profile { .. } | Commands::Config { .. } | Commands::Bt { .. } => unreachable!(),
+        Commands::Inference {
+            command: crate::inference::Commands::Link(args),
+        } => crate::inference::run_link(&client, args, cli.json).await,
+        Commands::Profile { .. }
+        | Commands::Config { .. }
+        | Commands::Bt { .. }
+        | Commands::Inference { .. } => unreachable!(),
     }
 }
 

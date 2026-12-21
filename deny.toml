@@ -3,7 +3,17 @@
 # CI runs exactly that on every pull request (.github/workflows/ci.yml, job `deny`).
 
 [graph]
-# Check the graph for every target the node ships on (no `targets` filter) with default features.
+# Check every native target Pipe ships on (excludes wasm32-unknown-unknown,
+# where quinn-proto has an unconditional wasm32 ring dependency).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
 all-features = false
 no-default-features = false
 
@@ -64,6 +74,11 @@ license-files = []
 
 [[licenses.clarify]]
 crate = "pipe-edge"
+expression = "Apache-2.0"
+license-files = []
+
+[[licenses.clarify]]
+crate = "pipe-inference-node"
 expression = "Apache-2.0"
 license-files = []
 

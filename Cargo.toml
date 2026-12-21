@@ -8,6 +8,7 @@ publish = false
 pipe-api = { path = "crates/pipe-api" }
 pipe-bittorrent = { path = "crates/pipe-bittorrent" }
 pipe-edge = { path = "crates/pipe-edge" }
+pipe-inference-node = { path = "crates/pipe-inference-node" }
 pipe-pq = { path = "crates/pipe-pq" }
 pipe-transports = { path = "crates/pipe-transports" }
 pipe-wasm = { path = "crates/pipe-wasm" }
@@ -48,7 +49,7 @@ tempfile = "3"
 jsonschema = { version = "=0.48.5", default-features = false }
 
 [workspace]
-members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-pq", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm"]
+members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-inference-node", "crates/pipe-pq", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm"]
 exclude = ["fuzz"]
 resolver = "2"
 
