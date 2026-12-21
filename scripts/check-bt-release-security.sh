@@ -110,18 +110,31 @@ if not raw_ed and not anchor_ed:
 PY
 
 echo "[2/6] Checking post-quantum cryptography supply-chain invariants..."
-RING_TREE_OUT=""
-RING_TREE_RC=0
-RING_TREE_OUT="$(cargo tree --locked --workspace --target all -i ring 2>&1)" || RING_TREE_RC=$?
-if [ "${RING_TREE_RC}" -ne 0 ] && ! printf '%s\n' "${RING_TREE_OUT}" | grep -q 'did not match any packages'; then
-  echo "ERROR: 'cargo tree --locked --workspace --target all -i ring' failed unexpectedly:" >&2
-  printf '%s\n' "${RING_TREE_OUT}" >&2
-  exit 1
-fi
-if printf '%s\n' "${RING_TREE_OUT}" | grep -q '^ring '; then
-  echo "ERROR: classical 'ring' crate is active in the dependency graph; all TLS/PQ crypto must use aws-lc-rs via pipe-pq." >&2
-  exit 1
-fi
+# Check every native target Pipe ships on (matches deny.toml [graph].targets; excludes
+# wasm32-unknown-unknown where quinn-proto has an unconditional wasm32 ring dependency).
+NATIVE_TARGETS=(
+  x86_64-unknown-linux-gnu
+  aarch64-unknown-linux-gnu
+  x86_64-unknown-linux-musl
+  x86_64-apple-darwin
+  aarch64-apple-darwin
+  x86_64-pc-windows-msvc
+  aarch64-pc-windows-msvc
+)
+for target in "${NATIVE_TARGETS[@]}"; do
+  RING_TREE_OUT=""
+  RING_TREE_RC=0
+  RING_TREE_OUT="$(cargo tree --locked --workspace --target "${target}" -i ring 2>&1)" || RING_TREE_RC=$?
+  if [ "${RING_TREE_RC}" -ne 0 ] && ! printf '%s\n' "${RING_TREE_OUT}" | grep -q 'did not match any packages'; then
+    echo "ERROR: 'cargo tree --locked --workspace --target ${target} -i ring' failed unexpectedly:" >&2
+    printf '%s\n' "${RING_TREE_OUT}" >&2
+    exit 1
+  fi
+  if printf '%s\n' "${RING_TREE_OUT}" | grep -q '^ring '; then
+    echo "ERROR: classical 'ring' crate is active for target ${target}; all TLS/PQ crypto must use aws-lc-rs via pipe-pq." >&2
+    exit 1
+  fi
+done
 if grep -nE '^name = "(cbc|secret-service|dbus-secret-service|openssl|openssl-sys)"' Cargo.lock; then
   echo "ERROR: legacy DH-1024/AES-128-CBC/OpenSSL keyring crate re-entered Cargo.lock." >&2
   exit 1
