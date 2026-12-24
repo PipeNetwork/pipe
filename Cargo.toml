@@ -17,6 +17,7 @@ pipe-bittorrent = { path = "crates/pipe-bittorrent" }
 pipe-edge = { path = "crates/pipe-edge" }
 pipe-inference-node = { path = "crates/pipe-inference-node" }
 pipe-pq = { path = "crates/pipe-pq" }
+pipe-privacy-ring = { path = "crates/pipe-privacy-ring" }
 pipe-transports = { path = "crates/pipe-transports" }
 pipe-wasm = { path = "crates/pipe-wasm" }
 aes-gcm = "0.10"
@@ -56,9 +57,28 @@ tempfile = "3"
 jsonschema = { version = "=0.48.5", default-features = false }
 
 [workspace]
-members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-inference-node", "crates/pipe-pq", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm", "crates/pipe-storage", "crates/pipe-storage-wire", "crates/pipe-private"]
+members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-inference-node", "crates/pipe-pq", "crates/pipe-privacy-ring", "crates/pipe-privacy-ring-program", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm", "crates/pipe-storage", "crates/pipe-storage-wire", "crates/pipe-private"]
 exclude = ["fuzz"]
 resolver = "2"
 
 [dev-dependencies]
 wiremock = "0.6"
+
+[profile.dev.package.ark-ff]
+opt-level = 3
+[profile.dev.package.ark-ec]
+opt-level = 3
+[profile.dev.package.ark-bn254]
+opt-level = 3
+[profile.dev.package.ark-poly]
+opt-level = 3
+[profile.dev.package.ark-groth16]
+opt-level = 3
+[profile.dev.package.ark-relations]
+opt-level = 3
+[profile.dev.package.ark-serialize]
+opt-level = 3
+[profile.dev.package.ark-crypto-primitives]
+opt-level = 3
+[profile.dev.package.pipe-privacy-ring]
+opt-level = 2

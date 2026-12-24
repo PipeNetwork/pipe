@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pipe.network/schemas/privacy-ring/edge-discovery-v1.schema.json",
+  "title": "Pipe Edge Privacy Ring Discovery Schema",
+  "description": "Pinned capability discovery schema for Pipe Edge PoPs offering Privacy Ring Merkle sync, Lean-verified sBPF pre-verification, and multi-hop X25519MLKEM768 mix relaying.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "privacy_ring_enabled",
+    "ring_program_id",
+    "preverifier_elf_sha256",
+    "mix_x25519_pubkey_hex",
+    "mix_mlkem768_pubkey_hex",
+    "mix_mldsa65_pubkey_sha256",
+    "min_mix_hops",
+    "max_mix_hops",
+    "root_history_size",
+    "note_bucket_size",
+    "envelope_padded_bytes",
+    "onion_packet_padded_bytes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "privacy_ring_enabled": {
+      "type": "boolean"
+    },
+    "ring_program_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "32-byte Solana ring program ID as lowercase hex."
+    },
+    "preverifier_elf_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hex digest of the Lean-attested SBPFv3 pre-verifier ELF executed in pipe-sbpf."
+    },
+    "mix_x25519_pubkey_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "32-byte static X25519 mix public key."
+    },
+    "mix_mlkem768_pubkey_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{2368}$",
+      "description": "1184-byte FIPS 203 ML-KEM-768 encapsulation key."
+    },
+    "mix_mldsa65_pubkey_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 fingerprint of the node's FIPS 204 ML-DSA-65 mix signing key."
+    },
+    "min_mix_hops": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 3
+    },
+    "max_mix_hops": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 3
+    },
+    "root_history_size": {
+      "const": 1024
+    },
+    "note_bucket_size": {
+      "const": 64
+    },
+    "envelope_padded_bytes": {
+      "const": 4096
+    },
+    "onion_packet_padded_bytes": {
+      "const": 16384
+    },
+    "endpoint_url": {
+      "type": "string",
+      "format": "uri",
+      "description": "Optional Edge PoP HTTP/2 (h2c or PQ TLS 1.3) base URL."
+    },
+    "role": {
+      "type": "string",
+      "enum": ["entry_mix", "relay_mix", "exit_relayer", "full_mix"]
+    },
+    "operator_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Independent operator identifier enforced for multi-operator mix route diversity."
+    },
+    "vk_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 hex digest of the pinned Groth16 verifying key."
+    },
+    "l1_rpc_configured": {
+      "type": "boolean"
+    },
+    "l1_relayer_ready": {
+      "type": "boolean"
+    },
+    "cover_packets_absorbed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "l1_txs_submitted": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "cpu_hardening": {
+      "type": "string",
+      "description": "Process-level speculative-execution mitigation status (e.g., linux_ssbd_enabled)."
+    },
+    "witness_ed25519_pubkey_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "32-byte Ed25519 witness public key for pinning /roots, /notes, and /nullifiers."
+    },
+    "witness_mldsa65_pubkey_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{3904}$",
+      "description": "1952-byte FIPS 204 ML-DSA-65 witness public key for hybrid PQ pinning."
+    },
+    "l1_relayer_pubkey_hex": {
+      "type": "string",
+      "pattern": "^([0-9a-f]{64})?$",
+      "description": "Optional 32-byte Solana exit-relayer fee-payer pubkey bound into tx_binding_hash when relayer_fee > 0."
+    },
+    "witness_signature": {
+      "$ref": "#/$defs/WitnessSignature"
+    }
+  },
+  "$defs": {
+    "WitnessSignature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ed25519_pubkey_hex", "ed25519_sig_hex", "mldsa65_sig_hex"],
+      "properties": {
+        "ed25519_pubkey_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "ed25519_sig_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$"
+        },
+        "mldsa65_sig_hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{6618}$"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "pipe-privacy-ring-program"
+version = "3.0.0-rc.3"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Hardened no_std Solana SVM / SBF program processor for the Anonymous Privacy Ring"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[features]
+default = ["std"]
+std = [
+    "pipe-privacy-ring/std",
+    "dep:curve25519-dalek",
+    "dep:sha2",
+]
+solana-sbf = []
+
+[dependencies]
+pipe-privacy-ring = { path = "../pipe-privacy-ring", default-features = false }
+curve25519-dalek = { version = "4", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+rand = "0.8"

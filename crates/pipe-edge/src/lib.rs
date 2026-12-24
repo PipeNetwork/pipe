@@ -12,6 +12,8 @@ pub mod error;
 pub mod gateway_auth;
 pub mod grpc_fanout;
 pub mod policy;
+pub mod privacy;
+pub mod privacy_l1;
 pub mod server;
 pub mod stream_router;
 

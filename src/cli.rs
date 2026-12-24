@@ -151,6 +151,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: crate::platform::ApiCommands,
     },
+    /// Manage isolated anonymous Solana Privacy Ring wallet, sync, and multi-hop transfers.
+    Privacy {
+        #[command(subcommand)]
+        command: crate::privacy::Commands,
+    },
     /// Customer KV management.
     Kv {
         #[command(subcommand)]
@@ -692,6 +697,10 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         Commands::Config { command } => return config_command(&cli, command),
         _ => {}
     }
+    // Privacy Ring commands are strictly isolated: never load Pipe profiles, tokens, or OS keyring.
+    if let Commands::Privacy { command } = cli.command {
+        return Box::pin(crate::privacy::run(command, cli.json)).await;
+    }
     // Public BitTorrent, Inference (except `link`), and `pipe models pull` never require Pipe login.
     if matches!(
         &cli.command,
@@ -983,6 +992,7 @@ pub async fn run(mut cli: Cli) -> Result<()> {
         Commands::Profile { .. }
         | Commands::Config { .. }
         | Commands::Bt { .. }
+        | Commands::Privacy { .. }
         | Commands::Inference { .. } => unreachable!(),
     }
 }

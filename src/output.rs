@@ -86,6 +86,15 @@ fn redact(value: &mut Value) {
                         | "api_key"
                         | "accept_token"
                         | "accept_url"
+                        | "spending_key"
+                        | "nullifier_sk"
+                        | "viewing_key"
+                        | "blinding"
+                        | "seed_hex"
+                        | "passphrase"
+                        | "witness"
+                        | "plaintext_note"
+                        | "master_seed_hex"
                 )
             });
             for value in map.values_mut() {

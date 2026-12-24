@@ -10,6 +10,10 @@ fn main() -> std::process::ExitCode {
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(MAIN_STACK_BYTES)
+                .on_thread_start(|| {
+                    // Apply Linux SSBD to every worker thread spawned by Tokio (per-thread prctl).
+                    let _ = pipe_edge::privacy::enable_process_speculation_hardening();
+                })
                 .build()
             {
                 Ok(rt) => rt,

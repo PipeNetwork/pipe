@@ -1,0 +1,148 @@
+// Canonical Pipe Network Anonymous Solana Privacy Ring Protocol (v1).
+//
+// Served by Pipe Edge PoPs on port 6882 over HTTP/2 (`h2c` or mutual PQ TLS 1.3
+// `X25519MLKEM768` + 256-bit AEAD).
+//
+// Privacy & security properties:
+// - Pipe account credentials, billing headers, S3 keys, and wallet identities are
+//   NEVER accepted on these endpoints (rejected with HTTP 403 / gRPC PERMISSION_DENIED).
+// - All ZK witness generation and trial decryption happen strictly client-side.
+// - Note sync uses fixed-size buckets (64 notes per bucket) to prevent single-offset leakage.
+// - Shielded proof envelopes are padded to uniform byte size (4096 B); multi-hop onion
+//   packets are padded to uniform byte size (16384 B) and encrypted per-hop with
+//   hybrid X25519MLKEM768 + ChaCha20-Poly1305 and signed with ephemeral Ed25519 + ML-DSA-65.
+// - Entry PoPs run local sBPF pre-verification (pipe-lean-sbpf) before forwarding and
+//   never sign L1 Solana fee-payer transactions directly for shielded transfers/unshields.
+
+syntax = "proto3";
+
+package pipe.privacy.v1;
+
+option go_package = "github.com/PipeNetwork/pipe/sdks/privacy-ring/go/pipeprivacy/proto;proto";
+
+service PrivacyRingService {
+  // Fetch the ring buffer of recent valid Merkle roots (up to 1024) with witness PQ signature.
+  rpc GetMerkleRoots(MerkleRootsRequest) returns (MerkleRootsResponse);
+  // Fetch a depth-26 Merkle inclusion witness for a leaf index.
+  rpc GetMerkleWitness(MerkleWitnessRequest) returns (MerkleWitnessResponse);
+  // Fetch a fixed-size bucket (64 note slots) of encrypted output notes for local trial decryption.
+  rpc SyncEncryptedNotes(NoteSyncRequest) returns (NoteSyncResponse);
+  // Submit a padded shielded envelope for local sBPF pre-verification and exit/mix relay.
+  rpc RelayShieldedEnvelope(RelayEnvelopeRequest) returns (RelayEnvelopeResponse);
+  // Forward a fixed-size 16384-byte multi-hop onion packet (peel one X25519MLKEM768 layer).
+  rpc ForwardOnionHop(OnionMixPacket) returns (OnionForwardResponse);
+}
+
+message MerkleRootsRequest {
+  // 32-byte Solana ring program ID.
+  bytes ring_program_id = 1;
+}
+
+message MerkleRootsResponse {
+  bytes ring_program_id = 1;
+  uint64 head_slot = 2;
+  uint64 next_leaf_index = 3;
+  // Circular buffer of up to 1024 recent valid BN254 Merkle roots (32-byte big-endian each).
+  repeated bytes root_history = 4;
+  bytes witness_ed25519_pubkey = 5;
+  bytes witness_ed25519_sig = 6;
+  bytes witness_mldsa65_sig = 7;
+}
+
+message MerkleWitnessRequest {
+  bytes ring_program_id = 1;
+  uint64 leaf_index = 2;
+}
+
+message MerkleWitnessResponse {
+  bytes ring_program_id = 1;
+  uint64 leaf_index = 2;
+  bytes root = 3;
+  // Exactly 26 sibling hashes (32-byte big-endian canonical Fr elements).
+  repeated bytes siblings = 4;
+}
+
+message NoteSyncRequest {
+  bytes ring_program_id = 1;
+  // Fixed bucket index (bucket covers [bucket_index * 64, (bucket_index + 1) * 64)).
+  uint64 bucket_index = 2;
+}
+
+message EncryptedNoteRecord {
+  uint64 leaf_index = 1;
+  // 32-byte big-endian canonical Fr UTXO commitment.
+  bytes commitment = 2;
+  // 32-byte ephemeral X25519 public key.
+  bytes epk = 3;
+  // 12-byte ChaCha20-Poly1305 nonce.
+  bytes nonce = 4;
+  // Fixed-size 192-byte authenticated ChaCha20-Poly1305 ciphertext (including 16-byte tag).
+  bytes ciphertext = 5;
+}
+
+message NoteSyncResponse {
+  bytes ring_program_id = 1;
+  uint64 bucket_index = 2;
+  uint64 total_leaves = 3;
+  // Always padded to 64 slots for uniform response size.
+  repeated EncryptedNoteRecord notes = 4;
+}
+
+message PaddedShieldedEnvelope {
+  uint32 version = 1;
+  // Uniform 4096-byte padded binary envelope carrying proof, public inputs,
+  // TxContext, and encrypted output notes.
+  bytes payload = 2;
+  uint32 padding_len = 3;
+}
+
+message RelayEnvelopeRequest {
+  bytes ring_program_id = 1;
+  PaddedShieldedEnvelope envelope = 2;
+}
+
+message RelayEnvelopeResponse {
+  bool accepted = 1;
+  uint32 error_code = 2;
+  string message = 3;
+  // 32-byte tx_binding_hash if accepted.
+  bytes tx_binding_hash = 4;
+  uint64 preverify_cu_used = 5;
+}
+
+message OnionMixPacket {
+  uint32 version = 1;
+  uint32 hop_id = 2;
+  // 32-byte ephemeral X25519 public key for this hop.
+  bytes ephemeral_x25519_pk = 3;
+  // 1088-byte FIPS 203 ML-KEM-768 ciphertext for this hop.
+  bytes mlkem768_ciphertext = 4;
+  // 12-byte ChaCha20-Poly1305 nonce.
+  bytes nonce = 5;
+  // Fixed-size padded AEAD ciphertext containing next hop instruction or exit envelope.
+  bytes aead_ciphertext = 6;
+  // Ephemeral per-envelope Ed25519 + FIPS 204 ML-DSA-65 signature (never sender wallet/account).
+  bytes ed25519_pubkey = 7;
+  bytes ed25519_sig = 8;
+  bytes mldsa65_pubkey = 9;
+  bytes mldsa65_sig = 10;
+}
+
+message OnionForwardResponse {
+  bool accepted = 1;
+  string status = 2;
+  // Jittered release window in milliseconds (rounded bucket, never exact internal schedule).
+  uint64 batch_window_ms = 3;
+}
+
+message EdgePrivacyCapability {
+  bool privacy_ring_enabled = 1;
+  bytes ring_program_id = 2;
+  // Lowercase hex SHA-256 of the Lean-verified SBPFv3 pre-verifier ELF.
+  string preverifier_elf_sha256 = 3;
+  bytes mix_x25519_pubkey = 4;
+  bytes mix_mlkem768_pubkey = 5;
+  string mix_mldsa65_pubkey_sha256 = 6;
+  uint32 min_mix_hops = 7;
+  uint32 root_history_size = 8;
+}

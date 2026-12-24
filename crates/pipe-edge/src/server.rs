@@ -2242,6 +2242,7 @@ struct EdgeRuntime {
     grpc_hub: Arc<GrpcFanoutHub>,
     stream_router: Arc<crate::stream_router::StreamRouterState>,
     sbpf: Option<crate::stream_router::EdgeSbpfHandle>,
+    privacy_ring: Option<Arc<crate::privacy::PrivacyEdgeState>>,
     origin_http: reqwest::Client,
     ip_limiter: IpRateLimiter,
     origin_fill_limiter: OriginFillLimiter,
@@ -3328,6 +3329,220 @@ impl EdgeServerHandle {
         };
         let tls_acceptor = tokio_rustls::TlsAcceptor::from(tls_cfg);
         let node_pubkey_hex = hex::encode(opts.node_key.verifying_key().to_bytes());
+        let privacy_enabled = !matches!(
+            std::env::var("PIPE_EDGE_ENABLE_PRIVACY")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "no" | "NO")
+        );
+        let privacy_network = std::env::var("PIPE_PRIVACY_NETWORK").ok();
+        let privacy_vk = if privacy_enabled {
+            crate::privacy::load_edge_verifying_key(
+                std::env::var("PIPE_PRIVACY_VK_FILE").ok().as_deref(),
+                privacy_network.as_deref(),
+                opts.allow_loopback_origins,
+            )
+            .map_err(EdgeError::Rejected)?
+        } else {
+            None
+        };
+        if privacy_enabled && privacy_vk.is_none() {
+            eprintln!(
+                "pipe-edge: privacy ring is off: set PIPE_PRIVACY_VK_FILE to enable it \
+                 (PIPE_PRIVACY_NETWORK=devnet accepts the insecure public devnet key)"
+            );
+        }
+        let privacy_ring = if let Some(vk) = privacy_vk {
+            let endpoint_url = format!("http://{local_addr}");
+            let default_program_id = std::env::var("PIPE_PRIVACY_PROGRAM_ID")
+                .ok()
+                .and_then(|s| hex::decode(s.trim()).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                .unwrap_or([0x50u8; 32]);
+            let privacy_network = privacy_network.unwrap_or_else(|| "devnet".to_string());
+            pipe_privacy_ring::ceremony::ensure_non_devnet_vk_for_mainnet(&vk, &privacy_network)
+                .map_err(|e| EdgeError::Rejected(format!("privacy VK policy rejected: {e}")))?;
+            match crate::privacy::PrivacyEdgeState::new(
+                default_program_id,
+                opts.node_key.clone(),
+                endpoint_url,
+                vk,
+                opts.allow_loopback_origins,
+            ) {
+                Ok(st) => {
+                    let st = Arc::new(st);
+                    if !opts.allow_loopback_origins {
+                        st.set_note_journal_path(
+                            opts.cache_dir.join("privacy").join("notes.jsonl"),
+                        )
+                        .map_err(EdgeError::Rejected)?;
+                    }
+                    if let Some(l1_client) = st.l1_client().cloned() {
+                        let l1_cfg = st.l1_config().clone();
+                        // Same error at most once a minute.
+                        fn throttled_reporter() -> impl FnMut(&str, String) {
+                            let mut last_error: Option<(String, Instant)> = None;
+                            move |what: &str, e: String| {
+                                let msg = format!("privacy L1 {what}: {e}");
+                                let repeat = last_error.as_ref().is_some_and(|(m, at)| {
+                                    *m == msg && at.elapsed() < Duration::from_secs(60)
+                                });
+                                if !repeat {
+                                    eprintln!("pipe-edge: {msg}");
+                                    last_error = Some((msg, Instant::now()));
+                                }
+                            }
+                        }
+                        // Indexing and submitting run as separate tasks: a long catch-up round
+                        // must not hold back user transactions until they expire.
+                        {
+                            let st_bg = st.clone();
+                            let l1_client = l1_client.clone();
+                            let poll = Duration::from_millis(l1_cfg.poll_interval_ms);
+                            let mut l1_stop = shutdown_tx.subscribe();
+                            tokio::spawn(async move {
+                                let mut report = throttled_reporter();
+                                loop {
+                                    match st_bg.sync_from_l1_once(&l1_client).await {
+                                        Ok(_) => {
+                                            st_bg.fetch_missing_notes_from_peers().await;
+                                        }
+                                        Err(e) => report("sync", e),
+                                    }
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(poll) => {}
+                                        _ = l1_stop.changed() => break,
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(relayer_key) = l1_cfg.relayer_keypair.clone() {
+                            let st_bg = st.clone();
+                            let flush = Duration::from_millis(l1_cfg.exit_flush_interval_ms);
+                            let mut l1_stop = shutdown_tx.subscribe();
+                            tokio::spawn(async move {
+                                let mut report = throttled_reporter();
+                                loop {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .unwrap_or_default()
+                                        .as_millis()
+                                        as u64;
+                                    if let Err(e) = st_bg
+                                        .flush_exit_batch_to_l1(&l1_client, &relayer_key, now_ms)
+                                        .await
+                                    {
+                                        report("submit", e);
+                                    }
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(flush) => {}
+                                        _ = l1_stop.changed() => break,
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    if let (Some(interval_ms), Some(peers_raw)) = (
+                        std::env::var("PIPE_PRIVACY_COVER_INTERVAL_MS")
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .filter(|&ms| ms >= 1_000),
+                        std::env::var("PIPE_PRIVACY_COVER_PEERS")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty()),
+                    ) {
+                        let peer_urls: Vec<String> = peers_raw
+                            .split(',')
+                            .map(|s| s.trim().trim_end_matches('/').to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if peer_urls.len() >= pipe_privacy_ring::onion::MIN_MIX_HOPS {
+                            let st_cov = st.clone();
+                            let allow_local = opts.allow_loopback_origins;
+                            let mut cov_stop = shutdown_tx.subscribe();
+                            tokio::spawn(async move {
+                                let http = reqwest::Client::builder()
+                                    .no_proxy()
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .timeout(Duration::from_secs(10))
+                                    .build()
+                                    .ok();
+                                let Some(http) = http else { return };
+                                loop {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep(Duration::from_millis(interval_ms)) => {}
+                                        _ = cov_stop.changed() => break,
+                                    }
+                                    let mut hops = Vec::new();
+                                    for u in peer_urls
+                                        .iter()
+                                        .take(pipe_privacy_ring::onion::MAX_MIX_HOPS)
+                                    {
+                                        if let Ok(resp) = http
+                                            .get(format!("{u}/_pipe/privacy/v1/capability"))
+                                            .send()
+                                            .await
+                                        {
+                                            if let Ok(cap) = resp.json::<serde_json::Value>().await
+                                            {
+                                                if let (Some(x), Some(ml), Some(dsa)) = (
+                                                    cap["mix_x25519_pubkey_hex"].as_str(),
+                                                    cap["mix_mlkem768_pubkey_hex"].as_str(),
+                                                    cap["mix_mldsa65_pubkey_sha256"].as_str(),
+                                                ) {
+                                                    hops.push(
+                                                        pipe_privacy_ring::onion::MixNodeDescriptor {
+                                                            endpoint_url: u.clone(),
+                                                            x25519_pubkey_hex: x.to_string(),
+                                                            mlkem768_pubkey_hex: ml.to_string(),
+                                                            mldsa65_pubkey_sha256: dsa.to_string(),
+                                                            operator_id: cap["operator_id"]
+                                                                .as_str()
+                                                                .unwrap_or_default()
+                                                                .to_string(),
+                                                            vk_sha256: cap["vk_sha256"]
+                                                                .as_str()
+                                                                .unwrap_or_default()
+                                                                .to_string(),
+                                                            l1_relayer_pubkey_hex: cap
+                                                                ["l1_relayer_pubkey_hex"]
+                                                                .as_str()
+                                                                .unwrap_or_default()
+                                                                .to_string(),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if hops.len() >= pipe_privacy_ring::onion::MIN_MIX_HOPS {
+                                        let pol = if allow_local
+                                            && hops.iter().all(|h| {
+                                                h.endpoint_url.starts_with("http://127.0.0.1")
+                                                    || h.endpoint_url
+                                                        .starts_with("http://localhost")
+                                            }) {
+                                            pipe_privacy_ring::onion::RouteDiversityPolicy::AllowLocalTest
+                                        } else {
+                                            pipe_privacy_ring::onion::RouteDiversityPolicy::StrictMultiOperator
+                                        };
+                                        let _ = st_cov.send_cover_packet(&hops, pol).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    Some(st)
+                }
+                Err(e) => {
+                    eprintln!("pipe-edge: privacy ring disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let runtime = Arc::new(EdgeRuntime {
             local_addr,
             advertised_port: AtomicU16::new(local_addr.port()),
@@ -3351,6 +3566,7 @@ impl EdgeServerHandle {
             grpc_hub: grpc_hub.clone(),
             stream_router,
             sbpf,
+            privacy_ring,
             origin_http,
             ip_limiter: IpRateLimiter::new(),
             origin_fill_limiter: OriginFillLimiter::new(),
@@ -3805,6 +4021,10 @@ impl EdgeServerHandle {
 
     pub fn edge_port(&self) -> u16 {
         self.runtime.advertised_port()
+    }
+
+    pub fn privacy_ring_state(&self) -> Option<Arc<crate::privacy::PrivacyEdgeState>> {
+        self.runtime.privacy_ring.clone()
     }
 
     /// Update the externally advertised TCP port (e.g. after IPv4 NAT-PMP/UPnP remapping) so
@@ -4311,6 +4531,35 @@ async fn handle_edge_request_as(
             )
         } else {
             handle_edge_program_request(&rt, after, query.as_deref(), req).await
+        };
+        return resp.map(|body| GuardedResponseBody::wrap(body, req_guard, upload_bps));
+    }
+
+    // 1d. Privacy Ring Edge CDN routes (`/_pipe/privacy/v1/*` and `/pipe.privacy.v1.PrivacyRingService/*`).
+    // Always runs AFTER `has_private_auth_headers` (rejects Pipe credentials with 403) and
+    // BEFORE `rt.current_policy()` so privacy sync/relay operates standalone without account login.
+    if crate::privacy::is_privacy_route(&path) {
+        let is_grpc = req
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/grpc"));
+        let resp = match rt.privacy_ring.clone() {
+            Some(priv_state) => {
+                crate::privacy::handle_privacy_request(
+                    priv_state,
+                    method,
+                    &path,
+                    query.as_deref(),
+                    is_grpc,
+                    req,
+                )
+                .await
+            }
+            None => json_response(
+                StatusCode::NOT_FOUND,
+                json!({"error": "privacy_ring_disabled"}),
+            ),
         };
         return resp.map(|body| GuardedResponseBody::wrap(body, req_guard, upload_bps));
     }

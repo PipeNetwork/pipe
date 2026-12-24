@@ -81,3 +81,6 @@ local_*
 !/scripts/check-bt-release-security.sh
 !/scripts/run-cross-repo-e2e.sh
 !/lean/pipe-lean-sbpf/Scripts/test_canaries.sh
+!/lean/pipe-lean-sbpf/SOUNDNESS.md
+!/scripts/test-privacy-mutants.sh
+/lean/pipe-lean-sbpf/.lake/

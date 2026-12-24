@@ -19,11 +19,13 @@ pipe-bittorrent = { path = "../crates/pipe-bittorrent", features = ["fuzzing"] }
 pipe-edge = { path = "../crates/pipe-edge" }
 pipe-wasm = { path = "../crates/pipe-wasm" }
 pipe-pq = { path = "../crates/pipe-pq" }
+pipe-privacy-ring = { path = "../crates/pipe-privacy-ring" }
 bytes = "1"
 ed25519-dalek = "2"
 hex = "0.4"
 http = "1"
 percent-encoding = "2.3"
+rand = "0.8"
 # The shipped `pipe` binary enables `arbitrary_precision` workspace-wide; mirror it so JSON
 # number handling here matches production (the fuzz crate is its own workspace).
 serde_json = { version = "1", features = ["arbitrary_precision"] }
@@ -215,6 +217,27 @@ bench = false
 [[bin]]
 name = "wasm_assignment_bundle"
 path = "fuzz_targets/wasm_assignment_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "privacy_canonical_inputs"
+path = "fuzz_targets/privacy_canonical_inputs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "privacy_proof_envelope"
+path = "fuzz_targets/privacy_proof_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "privacy_encrypted_note"
+path = "fuzz_targets/privacy_encrypted_note.rs"
 test = false
 doc = false
 bench = false

@@ -190,6 +190,31 @@ pub fn sign_mldsa65_hex(seed: &[u8; 32], message: &[u8]) -> Result<(String, Stri
     Ok((entry.pubkey_hex.clone(), hex::encode(&sig[..len])))
 }
 
+/// Derive the raw hex-encoded 1,952-byte FIPS 204 `ML-DSA-65` public key from a 32-byte seed
+/// WITHOUT inserting into the process-global key cache (used for one-shot ceremony keys).
+pub fn mldsa65_pubkey_ephemeral_hex(seed: &[u8; 32]) -> Result<String, PqError> {
+    let kp = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+        .map_err(|_| PqError::InvalidSignature("ML-DSA-65 ephemeral keygen failed".into()))?;
+    Ok(hex::encode(kp.public_key().as_ref()))
+}
+
+/// Sign `message` with an ephemeral one-shot `ML-DSA-65` keypair derived from `seed`
+/// WITHOUT inserting into the process-global key cache (prevents lock contention and
+/// lingering ephemeral key retention on onion mix packets).
+pub fn sign_mldsa65_ephemeral_hex(
+    seed: &[u8; 32],
+    message: &[u8],
+) -> Result<(String, String), PqError> {
+    let kp = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+        .map_err(|_| PqError::InvalidSignature("ML-DSA-65 ephemeral keygen failed".into()))?;
+    let pk_hex = hex::encode(kp.public_key().as_ref());
+    let mut sig = [0u8; ML_DSA_65_SIG_LEN];
+    let len = kp
+        .sign(message, &mut sig)
+        .map_err(|_| PqError::InvalidSignature("ML-DSA-65 ephemeral signing failed".into()))?;
+    Ok((pk_hex, hex::encode(&sig[..len])))
+}
+
 /// Verify a raw hex-encoded `ML-DSA-65` signature against a raw hex-encoded 1,952-byte public key.
 pub fn verify_mldsa65_hex(
     pubkey_hex: &str,

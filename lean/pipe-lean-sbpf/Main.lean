@@ -1,5 +1,6 @@
 import PipeSbpf
 import PipeSbpf.Audit
+import AnonRing
 import Lean
 
 open PipeSbpf
@@ -27,11 +28,26 @@ private def runAuditLib : IO UInt32 := do
     `PipeSbpf.Proofs.compile_syscalls_allowed,
     `PipeSbpf.Proofs.exec_fuel_zero,
     `PipeSbpf.Proofs.exec_halted_stable,
-    `PipeSbpf.Proofs.elf_min_size
+    `PipeSbpf.Proofs.elf_min_size,
+    `AnonRing.canonical_encoding_injective,
+    `AnonRing.range_check_soundness,
+    `AnonRing.no_overflow_multi_asset_conservation,
+    `AnonRing.no_double_spend_soundness,
+    `AnonRing.no_double_spend_from_merkle_root,
+    `AnonRing.poseidon_collision_exists,
+    `AnonRing.diversified_owner_unlinkable_distinct,
+    `AnonRing.relayer_anti_malleability,
+    `AnonRing.dummy_utxo_indistinguishability,
+    `AnonRing.circuit_soundness,
+    `AnonRing.circuit_completeness,
+    `AnonRing.SbpfBridge.verifier_model_iff_spec,
+    `AnonRing.SbpfBridge.sunset_rejects_v1_groth16,
+    `AnonRing.EpochNullifier.sorted_adjacent_implies_absent,
+    `AnonRing.EpochNullifier.epoch_accumulator_prevents_double_spend
   ]
   -- Write a small Lean check script run through `lean` to inspect kernel axioms freshly.
   let lines := theorems.map fun t => s!"#print axioms {t}"
-  let src := "import PipeSbpf\n" ++ String.intercalate "\n" lines ++ "\n"
+  let src := "import PipeSbpf\nimport AnonRing\n" ++ String.intercalate "\n" lines ++ "\n"
   let tmp := System.FilePath.mk "/tmp/pipe_lean_audit_lib.lean"
   IO.FS.writeFile tmp src
   let out ← invokeLean tmp

@@ -26,6 +26,7 @@ mod models;
 mod output;
 mod payments;
 mod platform;
+mod privacy;
 mod programs;
 pub mod s3;
 mod s3_listing;
