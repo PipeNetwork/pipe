@@ -83,4 +83,8 @@ local_*
 !/lean/pipe-lean-sbpf/Scripts/test_canaries.sh
 !/lean/pipe-lean-sbpf/SOUNDNESS.md
 !/scripts/test-privacy-mutants.sh
+!/scripts/build-privacy-program.sh
+!/scripts/test-privacy-localnet.sh
+!/docs/privacy-ring-runbook.md
+/crates/pipe-privacy-ring-program/svm-tests/target/
 /lean/pipe-lean-sbpf/.lake/

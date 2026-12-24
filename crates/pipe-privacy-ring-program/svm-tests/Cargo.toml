@@ -1,0 +1,24 @@
+[package]
+name = "pipe-privacy-ring-svm-tests"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Runs the deployable Privacy Ring program (sBPF) in LiteSVM. Its own workspace: LiteSVM pulls in the Solana runtime."
+
+[dependencies]
+bincode = "1"
+litesvm = "=0.18.5"
+pipe-privacy-ring = { path = "../../pipe-privacy-ring" }
+rand = "0.8"
+solana-account = "4.3"
+solana-address = "2.7"
+solana-transaction = { version = "4.1.5", features = ["serde"] }
+
+[workspace]
+
+[profile.dev]
+opt-level = 1
+debug = 0
+[profile.dev.package."*"]
+opt-level = 3

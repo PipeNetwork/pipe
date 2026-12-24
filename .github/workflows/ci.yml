@@ -98,6 +98,57 @@ jobs:
           LAB_ADVERSARY_BIN: ${{ github.workspace }}/target/debug/examples/lab_adversary
           REQUIRE_CLUSTER_LAB_ADVERSARY: "1"
 
+  # The Privacy Ring program as it is deployed: built with the pinned Solana toolchain and run in a
+  # Solana VM with mainnet features. Fails if a transaction gets too expensive, if a launch
+  # restriction is missing, or if a random sequence of transfers unbalances the vault.
+  privacy-program:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/pipe-privacy-ring-program/svm-tests -> target
+      - name: Cache the Solana toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pipe-privacy
+          key: platform-tools-v1.59
+      - name: Build the program
+        run: scripts/build-privacy-program.sh
+      - name: Run the program in a Solana VM
+        working-directory: crates/pipe-privacy-ring-program/svm-tests
+        run: |
+          cargo test --locked -- --nocapture
+          PIPE_PRIVACY_SEQUENCE_SEED=${{ github.run_number }} PIPE_PRIVACY_SEQUENCE_STEPS=60 \
+            cargo test --locked --test sequences -- --nocapture
+
+  # Machine-checked proofs about the ring, and canaries that make sure broken rules are rejected.
+  privacy-proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lean
+        run: |
+          curl --fail --location --proto '=https' -o "$RUNNER_TEMP/elan.tar.gz" \
+            https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $RUNNER_TEMP/elan.tar.gz" \
+            | sha256sum --check
+          mkdir "$RUNNER_TEMP/elan"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP/elan"
+          "$RUNNER_TEMP/elan/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the proofs and canaries
+        working-directory: lean/pipe-lean-sbpf
+        run: |
+          lake build
+          bash Scripts/test_canaries.sh
+
   # Supply-chain gate: RustSec advisories, licenses, duplicate versions and sources, configured by
   # deny.toml. Unmaintained-crate advisories are reported as warnings (-W unmaintained); every
   # other advisory, a disallowed license or an unknown source fails the job.

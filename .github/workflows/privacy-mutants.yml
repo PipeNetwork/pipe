@@ -1,0 +1,23 @@
+name: Privacy mutation tests
+
+# Slow, so not on every push: nightly, on demand, and when the script itself changes.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: ["scripts/test-privacy-mutants.sh"]
+
+permissions:
+  contents: read
+
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Break security checks and expect the tests to notice
+        run: bash scripts/test-privacy-mutants.sh

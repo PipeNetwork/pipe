@@ -58,7 +58,7 @@ jsonschema = { version = "=0.48.5", default-features = false }
 
 [workspace]
 members = [".", "crates/pipe-api", "crates/pipe-bittorrent", "crates/pipe-edge", "crates/pipe-inference-node", "crates/pipe-pq", "crates/pipe-privacy-ring", "crates/pipe-privacy-ring-program", "crates/pipe-sbpf", "crates/pipe-solana-grpc", "crates/pipe-transports", "crates/pipe-wasm", "crates/pipe-storage", "crates/pipe-storage-wire", "crates/pipe-private"]
-exclude = ["fuzz"]
+exclude = ["fuzz", "crates/pipe-privacy-ring-program/svm-tests"]
 resolver = "2"
 
 [dev-dependencies]

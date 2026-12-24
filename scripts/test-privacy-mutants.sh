@@ -1,65 +1,65 @@
 #!/usr/bin/env bash
+# Break security checks one at a time and require the test meant for each to notice.
+#
+# Works on a copy of the source, so an interrupted run cannot leave a broken check behind. A mutant
+# only counts as killed if it compiles and the test, which passes without it, then fails.
+#
+#   scripts/test-privacy-mutants.sh             all
+#   scripts/test-privacy-mutants.sh NAME...     only these
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_INCREMENTAL=0
-export CARGO_BUILD_JOBS=2
+cd "$(dirname "$0")/.."
+ROOT=$PWD
+export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-1}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target/privacy-mutants}
+LOG=$(mktemp -d)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK" "$LOG"' EXIT
+git ls-files -z --cached --others --exclude-standard \
+  | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
+  | tar --null -T - -cf - | tar -xf - -C "$WORK"
+cd "$WORK"
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$ROOT"
+ONLY=("$@")
+KILLED=0
+declare -A BASELINE=()
 
-BACKUP="$(mktemp -d)"
-cleanup() {
-  for f in \
-    crates/pipe-privacy-ring/src/field.rs \
-    crates/pipe-privacy-ring-program/src/processor.rs \
-    crates/pipe-privacy-ring-program/src/sbf_runtime.rs \
-    crates/pipe-privacy-ring/src/epoch_nullifier.rs \
-    crates/pipe-privacy-ring/src/encryption.rs \
-    crates/pipe-privacy-ring/src/state.rs \
-    crates/pipe-privacy-ring/src/prover.rs \
-    crates/pipe-edge/src/privacy_l1.rs; do
-    if [ -f "$BACKUP/$f" ]; then
-      cp "$BACKUP/$f" "$f"
-    fi
-  done
-  rm -rf "$BACKUP"
+fail() {
+  echo "FAIL: $1"
+  tail -n 40 "$LOG/out" || true
+  exit 1
 }
-trap cleanup EXIT
 
-for f in \
-  crates/pipe-privacy-ring/src/field.rs \
-  crates/pipe-privacy-ring-program/src/processor.rs \
-  crates/pipe-privacy-ring-program/src/sbf_runtime.rs \
-  crates/pipe-privacy-ring/src/epoch_nullifier.rs \
-  crates/pipe-privacy-ring/src/encryption.rs \
-  crates/pipe-privacy-ring/src/state.rs \
-  crates/pipe-privacy-ring/src/prover.rs \
-  crates/pipe-edge/src/privacy_l1.rs; do
-  mkdir -p "$BACKUP/$(dirname "$f")"
-  cp "$f" "$BACKUP/$f"
-done
-
+# run_mutant NAME FILE ORIGINAL REPLACEMENT PACKAGE TARGET-ARGS TEST
 run_mutant() {
-  local name="$1"
-  local file="$2"
-  local target="$3"
-  local repl="$4"
-  shift 4
+  local name=$1 file=$2 original=$3 replacement=$4 package=$5 target=$6 test=$7
+  if [ ${#ONLY[@]} -gt 0 ] && [[ " ${ONLY[*]} " != *" $name "* ]]; then return; fi
   echo "=== Mutant: $name ==="
-  python3 - "$file" "$target" "$repl" <<'PY'
-import sys
-path, target, repl = sys.argv[1], sys.argv[2], sys.argv[3]
-src = open(path, "r", encoding="utf-8").read()
-assert src.count(target) == 1, f"target not unique in {path}: count={src.count(target)}"
-open(path, "w", encoding="utf-8").write(src.replace(target, repl, 1))
-PY
-  if "$@" >/dev/null 2>&1; then
-    echo "FAIL: mutant '$name' SURVIVED!"
-    exit 1
+  # shellcheck disable=SC2206
+  local cargo=(cargo test --locked -p "$package" $target ${CARGO_BUILD_ARGS:-})
+  if [ -z "${BASELINE[$package $target $test]:-}" ]; then
+    "${cargo[@]}" -- --exact "$test" >"$LOG/out" 2>&1 || fail "'$test' fails without any mutant"
+    grep -q "test result: ok. 1 passed" "$LOG/out" || fail "there is no test '$test'"
+    BASELINE[$package $target $test]=1
   fi
-  cp "$BACKUP/$file" "$file"
-  echo "OK: mutant '$name' KILLED"
+  cp "$file" "$LOG/original"
+  python3 -I - "$file" "$original" "$replacement" <<'PY'
+import sys
+path, target, repl = sys.argv[1:]
+src = open(path, encoding="utf-8").read()
+if src.count(target) != 1:
+    sys.exit(f"mutation target found {src.count(target)} times in {path}")
+open(path, "w", encoding="utf-8").write(src.replace(target, repl))
+PY
+  "${cargo[@]}" --no-run >"$LOG/out" 2>&1 || fail "mutant '$name' does not compile"
+  if "${cargo[@]}" -- --exact "$test" >"$LOG/out" 2>&1; then
+    fail "mutant '$name' SURVIVED '$test'"
+  fi
+  grep -q "test result: FAILED. 0 passed; 1 failed" "$LOG/out" || fail "'$name': test did not run"
+  cp "$LOG/original" "$file"
+  touch "$file"
+  KILLED=$((KILLED + 1))
+  echo "OK: killed"
 }
 
 run_mutant \
@@ -71,7 +71,7 @@ run_mutant \
   "pub fn is_canonical_fr_be(_bytes: &[u8; 32]) -> bool {
     true
 }" \
-  cargo test --locked -p pipe-privacy-ring --test security_suite -j 2 -- test_17_constant_time_and_side_channel_regression
+  pipe-privacy-ring "--test security_suite" test_17_constant_time_and_side_channel_regression
 
 run_mutant \
   "ignore_classical_sunset" \
@@ -82,7 +82,7 @@ run_mutant \
   "if false {
         return Err(RingError::ClassicalVerifierSunset);
     }" \
-  cargo test --locked -p pipe-privacy-ring-program --test svm_processor_e2e -j 2
+  pipe-privacy-ring-program "--test svm_processor_e2e" svm_processor_real_groth16_shield_and_security_rejections
 
 run_mutant \
   "skip_prev_epoch_nf_check" \
@@ -93,7 +93,7 @@ run_mutant \
   "let Some(pnf) = prev_epoch_nf else {
                 return Ok(());
             };" \
-  cargo test --locked -p pipe-privacy-ring --test security_suite -j 2 -- test_20_pq_sponge_epoch_nullifier_pruning_and_classical_sunset
+  pipe-privacy-ring "--test security_suite" test_20_pq_sponge_epoch_nullifier_pruning_and_classical_sunset
 
 run_mutant \
   "drop_xwing_mlkem_pk_binding" \
@@ -104,7 +104,7 @@ run_mutant \
   "fn mlkem_pk_hash(_pk: &[u8]) -> [u8; 32] {
     [0u8; 32]
 }" \
-  cargo test --locked -p pipe-privacy-ring --lib -j 2 -- xwing_mlkem_pk_binding_end_to_end
+  pipe-privacy-ring "--lib" encryption::tests::xwing_mlkem_pk_binding_end_to_end
 
 run_mutant \
   "bypass_pq_upgrade_activation_timelock" \
@@ -121,7 +121,7 @@ run_mutant \
         if false {
             return Err(RingError::MigrationGracePeriodActive);
         }" \
-  cargo test --locked -p pipe-privacy-ring --test security_suite -j 2 -- test_20_pq_sponge_epoch_nullifier_pruning_and_classical_sunset
+  pipe-privacy-ring "--test security_suite" test_20_pq_sponge_epoch_nullifier_pruning_and_classical_sunset
 
 run_mutant \
   "drop_ivk_owner_check" \
@@ -136,7 +136,7 @@ run_mutant \
   "pub fn owns_owner_pk_hash(&self, _owner_be: &[u8; 32]) -> bool {
         true
     }" \
-  cargo test --locked -p pipe-privacy-ring --test security_suite -j 2 -- test_21_p0_p1_xwing_ivk_diversified_and_mainnet_vk_guard
+  pipe-privacy-ring "--test security_suite" test_21_p0_p1_xwing_ivk_diversified_and_mainnet_vk_guard
 
 run_mutant \
   "drop_vault_asset_binding" \
@@ -147,21 +147,21 @@ run_mutant \
   "if false {
         return Err(RingError::VaultInvariantViolation);
     }" \
-  cargo test --locked -p pipe-privacy-ring-program --test svm_processor_e2e -j 2 -- svm_processor_real_groth16_shield_and_security_rejections
+  pipe-privacy-ring-program "--test svm_processor_e2e" svm_processor_real_groth16_shield_and_security_rejections
 
 run_mutant \
   "overwrite_pruned_epoch_root" \
   "crates/pipe-privacy-ring/src/epoch_nullifier.rs" \
   "if let Some(&existing) = self.pruned_roots.get(&epoch)" \
   "if let Some(&existing) = Option::<&[u8; 32]>::None" \
-  cargo test --locked -p pipe-privacy-ring --test security_suite -j 2 -- test_20_pq_sponge_epoch_nullifier_pruning_and_classical_sunset
+  pipe-privacy-ring "--test security_suite" test_20_pq_sponge_epoch_nullifier_pruning_and_classical_sunset
 
 run_mutant \
   "drop_token2022_unknown_tlv_reject" \
   "crates/pipe-privacy-ring-program/src/sbf_runtime.rs" \
   "_ => return Err(RingError::UnsupportedToken2022Extension)," \
   "_ => continue," \
-  cargo test --locked -p pipe-privacy-ring-program --test svm_processor_e2e -j 2 -- live_sbf_entrypoint_wire_tx_spl_cpi_and_security_rejections
+  pipe-privacy-ring-program "--test svm_processor_e2e" live_sbf_entrypoint_wire_tx_spl_cpi_and_security_rejections
 
 run_mutant \
   "drop_geyser_root_pda_check" \
@@ -172,6 +172,49 @@ run_mutant \
   "if false {
             return None;
         }" \
-  cargo test --locked -p pipe-edge --test privacy_edge_e2e -j 2 -- privacy_edge_capability_auth_isolation_and_h2c_grpc
+  pipe-edge "--test privacy_edge_e2e" privacy_edge_capability_auth_isolation_and_h2c_grpc
 
-echo "=== ALL 10 PRIVACY MUTANTS KILLED ==="
+run_mutant \
+  "drop_deposit_pause" \
+  "crates/pipe-privacy-ring/src/state.rs" \
+  "if self.deposits_paused != 0 {" \
+  "if false {" \
+  pipe-privacy-ring "--test security_suite" test_08b_deposit_limits_pause_and_authority
+
+run_mutant \
+  "guardian_may_resume_deposits" \
+  "crates/pipe-privacy-ring/src/state.rs" \
+  "(is_guardian && paused)" \
+  "is_guardian" \
+  pipe-privacy-ring "--test security_suite" test_08b_deposit_limits_pause_and_authority
+
+run_mutant \
+  "accept_authority_from_anyone" \
+  "crates/pipe-privacy-ring/src/state.rs" \
+  "if self.pending_authority == [0u8; 32] || *signer != self.pending_authority {" \
+  "if self.pending_authority == [0u8; 32] {" \
+  pipe-privacy-ring "--test security_suite" test_08b_deposit_limits_pause_and_authority
+
+run_mutant \
+  "drop_total_deposit_cap" \
+  "crates/pipe-privacy-ring/src/state.rs" \
+  "|| public_delta_amount > self.max_total.saturating_sub(self.tracked_balance)" \
+  "" \
+  pipe-privacy-ring "--test security_suite" test_08b_deposit_limits_pause_and_authority
+
+run_mutant \
+  "ignore_missing_transfers" \
+  "crates/pipe-edge/src/privacy.rs" \
+  "if n > leaves {" \
+  "if false {" \
+  pipe-edge "--lib" privacy::settlement_tests::spam_is_not_fetched_and_a_short_history_is_noticed
+
+run_mutant \
+  "let_a_front_runner_replace_notes" \
+  "crates/pipe-edge/src/privacy.rs" \
+  "let ours = tx.sent_here || self.relayer == Some(tx.fee_payer);" \
+  "let ours = false;" \
+  pipe-edge "--lib" privacy::settlement_tests::a_front_runner_cannot_replace_the_genuine_notes
+
+[ "$KILLED" -gt 0 ] || { echo "no such mutant"; exit 1; }
+echo "=== $KILLED PRIVACY MUTANTS KILLED ==="
