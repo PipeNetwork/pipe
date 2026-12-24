@@ -6,23 +6,25 @@ use alloc::boxed::Box;
 use pipe_privacy_ring::{
     error::RingError,
     field::Fr,
-    state::{Groth16ProofBytes, ShieldedTransferInstruction, MAX_PQ_CHUNK_BYTES},
+    state::{
+        DepositLimits, Groth16ProofBytes, ShieldedTransferInstruction, MAX_NOTE_CHUNK_BYTES,
+        MAX_PQ_CHUNK_BYTES,
+    },
     utxo::{DEFAULT_N_IN, DEFAULT_N_OUT},
 };
 
-pub const ENCRYPTED_NOTE_WIRE_LEN: usize = 236;
 pub const COMPACT_TRANSACT_BYTES: usize = 256 + 32 + 128 + 128 + 32 + 8 + 8 + 32 + 8 + 1; // 633 B
 pub const COMPACT_TRANSACT_PQ_BYTES: usize = 32 + 128 + 128 + 32 + 8 + 8 + 32 + 8 + 1; // 377 B
 pub const COMPACT_TRANSACT_VAULT_BYTES: usize = 256 + 32 + 128 + 128 + 8 + 8 + 8 + 1; // 569 B
 pub const MAX_VK_CHUNK_BYTES: usize = 960;
-pub const ANCHOR_NOTES_BYTES: usize = 32 + DEFAULT_N_OUT * ENCRYPTED_NOTE_WIRE_LEN; // 976 B
-pub const ANCHOR_NOTE_DIGESTS_BYTES: usize = 32 + DEFAULT_N_OUT * 32; // 160 B
+/// `first_nullifier(32) || note_version(1) || chunk_index(1)` before the chunk itself.
+pub const PUBLISH_NOTES_HEADER_BYTES: usize = 32 + 1 + 1;
 
 pub const TAG_INITIALIZE: u8 = 0;
 pub const TAG_INITIALIZE_VAULT: u8 = 1;
 pub const TAG_TRANSACT: u8 = 2;
-pub const TAG_ANCHOR_NOTES: u8 = 3;
-pub const TAG_ANCHOR_NOTE_DIGESTS: u8 = 4;
+pub const TAG_PUBLISH_NOTES: u8 = 3;
+pub const TAG_SET_DEPOSIT_LIMITS: u8 = 4;
 pub const TAG_PROPOSE_PQ_VERIFIER: u8 = 5;
 pub const TAG_SUNSET_CLASSICAL: u8 = 6;
 pub const TAG_EMERGENCY_TRIPWIRE_SUNSET: u8 = 7;
@@ -33,6 +35,29 @@ pub const TAG_ACTIVATE_PQ_VERIFIER: u8 = 11;
 pub const TAG_TRANSACT_VAULT: u8 = 12;
 pub const TAG_UPLOAD_VK_CHUNK: u8 = 13;
 pub const TAG_EXPAND_ROOT_BUFFER: u8 = 14;
+pub const TAG_SET_DEPOSITS_PAUSED: u8 = 15;
+pub const TAG_PROPOSE_AUTHORITY: u8 = 16;
+pub const TAG_ACCEPT_AUTHORITY: u8 = 17;
+
+/// Whether this build accepts the post-quantum upgrade path and Token-2022 mints.
+///
+/// The on-chain build does not. No post-quantum verifier exists yet, so activating one and then
+/// sunsetting Groth16 would lock every deposit in the vault for good; and Token-2022 mints can
+/// change their rules after deposits were made. Host builds keep both for simulation and tests.
+pub const UPGRADE_PATHS_ENABLED: bool = cfg!(not(target_os = "solana"));
+
+const fn is_post_quantum_tag(tag: u8) -> bool {
+    matches!(
+        tag,
+        TAG_PROPOSE_PQ_VERIFIER
+            | TAG_ACTIVATE_PQ_VERIFIER
+            | TAG_SUNSET_CLASSICAL
+            | TAG_EMERGENCY_TRIPWIRE_SUNSET
+            | TAG_INIT_PQ_PROOF_BUFFER
+            | TAG_UPLOAD_PQ_PROOF_CHUNK
+            | TAG_TRANSACT_PQ
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactTransactData {
@@ -311,6 +336,7 @@ pub enum PrivacyProgramInstruction {
         mint: [u8; 32],
         token_program: [u8; 32],
         allow_verified_fee_delta: u8,
+        limits: DepositLimits,
     },
     Transact(Box<CompactTransactData>),
     TransactVault(Box<CompactTransactVaultData>),
@@ -319,14 +345,15 @@ pub enum PrivacyProgramInstruction {
         chunk: alloc::vec::Vec<u8>,
     },
     ExpandRootBuffer,
-    AnchorEncryptedNotes {
-        tx_binding_hash: [u8; 32],
-        encrypted_notes: Box<[[u8; ENCRYPTED_NOTE_WIRE_LEN]; DEFAULT_N_OUT]>,
+    /// Part of the encrypted notes of a transfer. Changes no state: it puts the ciphertexts on
+    /// chain so a wallet can be rebuilt from its seed. Wallets authenticate by decrypting.
+    PublishNotes,
+    SetDepositLimits(DepositLimits),
+    SetDepositsPaused(bool),
+    ProposeAuthority {
+        new_authority: [u8; 32],
     },
-    AnchorNoteDigests {
-        tx_binding_hash: [u8; 32],
-        note_digests: [[u8; 32]; DEFAULT_N_OUT],
-    },
+    AcceptAuthority,
     ProposePqVerifier {
         pq_vk_hash: [u8; 32],
     },
@@ -352,6 +379,9 @@ impl PrivacyProgramInstruction {
         let (&tag, rest) = data
             .split_first()
             .ok_or(RingError::InvalidInstructionData)?;
+        if !UPGRADE_PATHS_ENABLED && is_post_quantum_tag(tag) {
+            return Err(RingError::PqVerifierNotActive);
+        }
         match tag {
             TAG_INITIALIZE => {
                 if rest.len() != 73 {
@@ -371,7 +401,7 @@ impl PrivacyProgramInstruction {
                 })
             }
             TAG_INITIALIZE_VAULT => {
-                if rest.len() != 65 {
+                if rest.len() != 65 + DepositLimits::WIRE_LEN {
                     return Err(RingError::InvalidInstructionData);
                 }
                 let mut mint = [0u8; 32];
@@ -382,42 +412,36 @@ impl PrivacyProgramInstruction {
                     mint,
                     token_program,
                     allow_verified_fee_delta: rest[64],
+                    limits: DepositLimits::from_bytes(&rest[65..])
+                        .ok_or(RingError::InvalidInstructionData)?,
                 })
             }
             TAG_TRANSACT => Ok(Self::Transact(Box::new(CompactTransactData::decode(rest)?))),
-            TAG_ANCHOR_NOTES => {
-                if rest.len() != ANCHOR_NOTES_BYTES {
+            TAG_PUBLISH_NOTES => {
+                let chunk_len = rest.len().saturating_sub(PUBLISH_NOTES_HEADER_BYTES);
+                if chunk_len == 0 || chunk_len > MAX_NOTE_CHUNK_BYTES {
                     return Err(RingError::InvalidInstructionData);
                 }
-                let mut tx_binding_hash = [0u8; 32];
-                tx_binding_hash.copy_from_slice(&rest[0..32]);
-                let mut encrypted_notes = [[0u8; ENCRYPTED_NOTE_WIRE_LEN]; DEFAULT_N_OUT];
-                let mut off = 32;
-                for slot in &mut encrypted_notes {
-                    slot.copy_from_slice(&rest[off..off + ENCRYPTED_NOTE_WIRE_LEN]);
-                    off += ENCRYPTED_NOTE_WIRE_LEN;
-                }
-                Ok(Self::AnchorEncryptedNotes {
-                    tx_binding_hash,
-                    encrypted_notes: Box::new(encrypted_notes),
-                })
+                Ok(Self::PublishNotes)
             }
-            TAG_ANCHOR_NOTE_DIGESTS => {
-                if rest.len() != ANCHOR_NOTE_DIGESTS_BYTES {
+            TAG_SET_DEPOSIT_LIMITS => DepositLimits::from_bytes(rest)
+                .map(Self::SetDepositLimits)
+                .ok_or(RingError::InvalidInstructionData),
+            TAG_SET_DEPOSITS_PAUSED => match rest {
+                [0] => Ok(Self::SetDepositsPaused(false)),
+                [1] => Ok(Self::SetDepositsPaused(true)),
+                _ => Err(RingError::InvalidInstructionData),
+            },
+            TAG_PROPOSE_AUTHORITY => Ok(Self::ProposeAuthority {
+                new_authority: rest
+                    .try_into()
+                    .map_err(|_| RingError::InvalidInstructionData)?,
+            }),
+            TAG_ACCEPT_AUTHORITY => {
+                if !rest.is_empty() {
                     return Err(RingError::InvalidInstructionData);
                 }
-                let mut tx_binding_hash = [0u8; 32];
-                tx_binding_hash.copy_from_slice(&rest[0..32]);
-                let mut note_digests = [[0u8; 32]; DEFAULT_N_OUT];
-                let mut off = 32;
-                for slot in &mut note_digests {
-                    slot.copy_from_slice(&rest[off..off + 32]);
-                    off += 32;
-                }
-                Ok(Self::AnchorNoteDigests {
-                    tx_binding_hash,
-                    note_digests,
-                })
+                Ok(Self::AcceptAuthority)
             }
             TAG_PROPOSE_PQ_VERIFIER => {
                 if rest.len() != 32 {

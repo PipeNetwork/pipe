@@ -3372,7 +3372,7 @@ impl EdgeServerHandle {
             ) {
                 Ok(st) => {
                     let st = Arc::new(st);
-                    if !opts.allow_loopback_origins {
+                    if !opts.allow_loopback_origins || st.l1_client().is_some() {
                         st.set_note_journal_path(
                             opts.cache_dir.join("privacy").join("notes.jsonl"),
                         )
@@ -3399,19 +3399,35 @@ impl EdgeServerHandle {
                         {
                             let st_bg = st.clone();
                             let l1_client = l1_client.clone();
+                            let relayer_key = l1_cfg.relayer_keypair.clone();
                             let poll = Duration::from_millis(l1_cfg.poll_interval_ms);
                             let mut l1_stop = shutdown_tx.subscribe();
                             tokio::spawn(async move {
                                 let mut report = throttled_reporter();
                                 loop {
+                                    let mut wait = poll;
                                     match st_bg.sync_from_l1_once(&l1_client).await {
-                                        Ok(_) => {
+                                        Ok(r) => {
+                                            if let Err(e) = st_bg.sync_note_board(&l1_client).await
+                                            {
+                                                report("note index", e);
+                                            }
+                                            if let Some(key) = &relayer_key {
+                                                let done =
+                                                    st_bg.publish_notes_to_l1(&l1_client, key);
+                                                if let Err(e) = done.await {
+                                                    report("note publication", e);
+                                                }
+                                            }
                                             st_bg.fetch_missing_notes_from_peers().await;
+                                            if !r.caught_up {
+                                                wait = Duration::ZERO;
+                                            }
                                         }
                                         Err(e) => report("sync", e),
                                     }
                                     tokio::select! {
-                                        _ = tokio::time::sleep(poll) => {}
+                                        _ = tokio::time::sleep(wait) => {}
                                         _ = l1_stop.changed() => break,
                                     }
                                 }

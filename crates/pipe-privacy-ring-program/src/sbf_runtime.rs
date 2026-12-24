@@ -9,23 +9,26 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::instruction::{CompactTransactData, PrivacyProgramInstruction};
+use crate::instruction::{CompactTransactData, PrivacyProgramInstruction, UPGRADE_PATHS_ENABLED};
+use crate::processor::process_initialize_vault;
+#[cfg(not(target_os = "solana"))]
 use crate::processor::{
     process_activate_pq_verifier, process_emergency_tripwire_sunset, process_init_pq_proof_buffer,
-    process_initialize_vault, process_propose_pq_verifier, process_sunset_classical,
-    process_upload_pq_proof_chunk,
+    process_propose_pq_verifier, process_sunset_classical, process_upload_pq_proof_chunk,
 };
 use crate::sbf_entry::build_spl_token_transfer_checked_ix;
+#[cfg(not(target_os = "solana"))]
+use pipe_privacy_ring::state::{PqProofBufferAccount, DISCRIMINATOR_PQ_PROOF_BUFFER};
 use pipe_privacy_ring::{
     error::RingError,
     field::Fr,
     state::{
-        MerkleRootRingBuffer, NullifierMarker, PqProofBackend, PqProofBufferAccount, RingState,
+        DepositLimits, MerkleRootRingBuffer, NullifierMarker, PqProofBackend, RingState,
         Token2022Extension, VaultAccountingState, DISCRIMINATOR_NULLIFIER,
-        DISCRIMINATOR_PQ_PROOF_BUFFER, DISCRIMINATOR_RING_STATE, DISCRIMINATOR_ROOT_BUFFER,
-        DISCRIMINATOR_VAULT, RING_STATE_WITH_VK_ACCOUNT_LEN, SEED_NULLIFIER, SEED_RING_STATE,
-        SEED_ROOT_BUFFER, SEED_VAULT, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
-        TOKEN_2022_PROGRAM_ID, VERIFIER_MODE_V2_PQ_ONLY,
+        DISCRIMINATOR_RING_STATE, DISCRIMINATOR_ROOT_BUFFER, DISCRIMINATOR_VAULT,
+        RING_STATE_WITH_VK_ACCOUNT_LEN, SEED_NULLIFIER, SEED_RING_STATE, SEED_ROOT_BUFFER,
+        SEED_VAULT, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+        VERIFIER_MODE_V2_PQ_ONLY,
     },
     utxo::{tx_binding_hash, DenominationPolicy, TxContext, DEFAULT_N_IN, DEFAULT_N_OUT},
     verifier::{verify_groth16_proof, Bn254Backend, Groth16VerifyingKey, VK_4X4_WIRE_BYTES},
@@ -484,7 +487,7 @@ fn create_pda_account<R: SolanaRuntime>(
     }
     let allocate = CpiInstruction {
         program_id: SYSTEM_PROGRAM_ID,
-        accounts: vec![signed_pda.clone()],
+        accounts: vec![signed_pda],
         data: build_system_allocate_ix(space as u64).to_vec(),
     };
     rt.invoke_signed(&allocate, &[pda_idx, system_idx], &[seeds])?;
@@ -743,6 +746,7 @@ fn handle_initialize_vault<R: SolanaRuntime>(
     mint: [u8; 32],
     token_program: [u8; 32],
     allow_verified_fee_delta: u8,
+    limits: &DepositLimits,
 ) -> Result<(), RingError> {
     require_idx(rt, 0)?;
     require_idx(rt, 1)?;
@@ -763,7 +767,9 @@ fn handle_initialize_vault<R: SolanaRuntime>(
     if rt.key(3) != mint || rt.key(5) != token_program {
         return Err(RingError::InvalidCpiProgram);
     }
-    if token_program != SPL_TOKEN_PROGRAM_ID && token_program != TOKEN_2022_PROGRAM_ID {
+    let allowed = token_program == SPL_TOKEN_PROGRAM_ID
+        || (UPGRADE_PATHS_ENABLED && token_program == TOKEN_2022_PROGRAM_ID);
+    if !allowed {
         return Err(RingError::InvalidCpiProgram);
     }
     let ring = rt.with_data(1, RingState::from_bytes_boxed)?;
@@ -813,8 +819,71 @@ fn handle_initialize_vault<R: SolanaRuntime>(
         rt.key(4),
         &exts,
         allow_verified_fee_delta != 0,
+        limits,
         vault_bump,
     )?;
+    let bytes = vault.to_bytes();
+    rt.with_data_mut(2, |d| {
+        d[..VaultAccountingState::SERIALIZED_LEN].copy_from_slice(&bytes)
+    });
+    Ok(())
+}
+
+/// Load the ring state at account 1 for an instruction signed by account 0.
+fn load_signed_ring<R: SolanaRuntime>(
+    rt: &R,
+    program_id: &[u8; 32],
+) -> Result<alloc::boxed::Box<RingState>, RingError> {
+    require_idx(rt, 0)?;
+    require_idx(rt, 1)?;
+    if !rt.is_signer(0) {
+        return Err(RingError::UnauthorizedAuthority);
+    }
+    let (ring_pda, _) = rt.find_pda(&[SEED_RING_STATE, program_id], program_id)?;
+    if rt.key(1) != ring_pda || rt.owner(1) != *program_id {
+        return Err(RingError::PdaMismatch);
+    }
+    let ring = rt.with_data(1, RingState::from_bytes_boxed)?;
+    if ring.initialized == 0 || ring.discriminator != DISCRIMINATOR_RING_STATE {
+        return Err(RingError::Uninitialized);
+    }
+    Ok(ring)
+}
+
+/// Accounts: [0]=current authority (s), [1]=ring_state (w).
+fn handle_authority_change<R: SolanaRuntime>(
+    rt: &mut R,
+    program_id: &[u8; 32],
+    change: impl FnOnce(&mut RingState, &[u8; 32]) -> Result<(), RingError>,
+) -> Result<(), RingError> {
+    let mut ring = load_signed_ring(rt, program_id)?;
+    if !rt.is_writable(1) {
+        return Err(RingError::InvalidInstructionData);
+    }
+    change(&mut ring, &rt.key(0))?;
+    rt.with_data_mut(1, |d| ring.write_to_slice(d))
+}
+
+/// Accounts: [0]=authority or guardian (s), [1]=ring_state, [2]=vault (w).
+fn handle_vault_change<R: SolanaRuntime>(
+    rt: &mut R,
+    program_id: &[u8; 32],
+    change: impl FnOnce(&mut VaultAccountingState, &RingState, &[u8; 32]) -> Result<(), RingError>,
+) -> Result<(), RingError> {
+    let ring = load_signed_ring(rt, program_id)?;
+    require_idx(rt, 2)?;
+    if !rt.is_writable(2) || rt.owner(2) != *program_id {
+        return Err(RingError::PdaMismatch);
+    }
+    let mut vault = rt.with_data(2, VaultAccountingState::from_bytes)?;
+    if vault.discriminator != DISCRIMINATOR_VAULT {
+        return Err(RingError::Uninitialized);
+    }
+    let (vault_pda, _) = rt.find_pda(&[SEED_VAULT, program_id, &vault.mint], program_id)?;
+    if rt.key(2) != vault_pda {
+        return Err(RingError::PdaMismatch);
+    }
+    change(&mut vault, &ring, &rt.key(0))?;
     let bytes = vault.to_bytes();
     rt.with_data_mut(2, |d| {
         d[..VaultAccountingState::SERIALIZED_LEN].copy_from_slice(&bytes)
@@ -1249,7 +1318,7 @@ fn handle_transact_inner<R: SolanaRuntime>(
     Ok(())
 }
 
-/// Complete live Solana SBF instruction dispatcher for all 15 instruction tags (`0..=14`).
+/// Complete live Solana SBF instruction dispatcher.
 pub fn execute_solana_instruction<R: SolanaRuntime>(
     rt: &mut R,
     program_id: &[u8; 32],
@@ -1278,12 +1347,14 @@ pub fn execute_solana_instruction<R: SolanaRuntime>(
             mint,
             token_program,
             allow_verified_fee_delta,
+            limits,
         } => handle_initialize_vault(
             rt,
             program_id,
             mint,
             token_program,
             allow_verified_fee_delta,
+            &limits,
         ),
         PrivacyProgramInstruction::Transact(compact) => {
             handle_transact_common(rt, program_id, &compact, false)
@@ -1292,19 +1363,52 @@ pub fn execute_solana_instruction<R: SolanaRuntime>(
             let compact = vault_ix.into_compact_transact([0u8; 32], [0u8; 32]);
             handle_transact_common(rt, program_id, &compact, true)
         }
-        PrivacyProgramInstruction::AnchorEncryptedNotes { .. }
-        | PrivacyProgramInstruction::AnchorNoteDigests { .. } => {
-            require_idx(rt, 0)?;
-            let (ring_pda, _) = rt.find_pda(&[SEED_RING_STATE, program_id], program_id)?;
-            if rt.key(0) != ring_pda || rt.owner(0) != *program_id {
-                return Err(RingError::PdaMismatch);
-            }
-            let ring = rt.with_data(0, RingState::from_bytes_boxed)?;
-            if ring.initialized == 0 || ring.discriminator != DISCRIMINATOR_RING_STATE {
-                return Err(RingError::Uninitialized);
-            }
-            Ok(())
+        PrivacyProgramInstruction::PublishNotes => Ok(()),
+        PrivacyProgramInstruction::SetDepositLimits(limits) => {
+            handle_vault_change(rt, program_id, |vault, ring, signer| {
+                if *signer != ring.upgrade_authority {
+                    return Err(RingError::UnauthorizedAuthority);
+                }
+                vault.set_deposit_limits(&limits);
+                Ok(())
+            })
         }
+        PrivacyProgramInstruction::SetDepositsPaused(paused) => {
+            handle_vault_change(rt, program_id, |vault, ring, signer| {
+                vault.set_deposits_paused(signer, &ring.upgrade_authority, paused)
+            })
+        }
+        PrivacyProgramInstruction::ProposeAuthority { new_authority } => {
+            handle_authority_change(rt, program_id, |ring, signer| {
+                ring.propose_authority(signer, new_authority)
+            })
+        }
+        PrivacyProgramInstruction::AcceptAuthority => {
+            handle_authority_change(rt, program_id, |ring, signer| ring.accept_authority(signer))
+        }
+        // `decode` already refuses these on chain; this also keeps their handlers out of the
+        // deployed binary.
+        #[cfg(target_os = "solana")]
+        PrivacyProgramInstruction::ProposePqVerifier { .. }
+        | PrivacyProgramInstruction::ActivatePqVerifier
+        | PrivacyProgramInstruction::SunsetClassical
+        | PrivacyProgramInstruction::EmergencyTripwireSunset { .. }
+        | PrivacyProgramInstruction::InitPqProofBuffer { .. }
+        | PrivacyProgramInstruction::UploadPqProofChunk { .. }
+        | PrivacyProgramInstruction::TransactPq(_) => Err(RingError::PqVerifierNotActive),
+        #[cfg(not(target_os = "solana"))]
+        _ => execute_post_quantum_instruction(rt, program_id, ix),
+    }
+}
+
+/// Post-quantum upgrade path. Simulation only, see `UPGRADE_PATHS_ENABLED`.
+#[cfg(not(target_os = "solana"))]
+fn execute_post_quantum_instruction<R: SolanaRuntime>(
+    rt: &mut R,
+    program_id: &[u8; 32],
+    ix: PrivacyProgramInstruction,
+) -> Result<(), RingError> {
+    match ix {
         PrivacyProgramInstruction::ProposePqVerifier { pq_vk_hash } => {
             require_idx(rt, 0)?;
             require_idx(rt, 1)?;
@@ -1449,9 +1553,11 @@ pub fn execute_solana_instruction<R: SolanaRuntime>(
             clear_in_flight(rt, 1);
             res
         }
+        _ => Err(RingError::InvalidInstructionData),
     }
 }
 
+#[cfg(not(target_os = "solana"))]
 fn handle_transact_pq_inner<R: SolanaRuntime>(
     rt: &mut R,
     program_id: &[u8; 32],

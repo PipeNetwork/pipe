@@ -615,6 +615,10 @@ async fn privacy_cli_admin_dry_run_and_direct_l1_shield() {
             "init-vault",
             "--mint",
             "So11111111111111111111111111111111111111112",
+            "--max-deposit",
+            "1000",
+            "--max-total",
+            "5000",
             "--dry-run",
         ],
     );
@@ -703,6 +707,9 @@ async fn privacy_cli_admin_dry_run_and_direct_l1_shield() {
                     "getLatestBlockhash" => serde_json::json!({
                         "value": { "blockhash": bs58::encode([0x33u8; 32]).into_string() }
                     }),
+                    "getSignatureStatuses" => serde_json::json!({ "value": [
+                        { "slot": 100, "confirmationStatus": "confirmed", "err": null }
+                    ] }),
                     "sendTransaction" => {
                         let b64 = v["params"][0].as_str().unwrap_or("").to_string();
                         sc.lock().unwrap().push(b64);
@@ -764,15 +771,20 @@ async fn privacy_cli_admin_dry_run_and_direct_l1_shield() {
     assert_eq!(s_json["result"]["direct_l1"], true);
     assert_eq!(s_json["result"]["submitted"], true);
     assert_eq!(s_json["result"]["l1_signature"], "mockDirectShieldSig111");
+    assert_eq!(s_json["result"]["notes_published"], true);
     // The deposit's opening is in the wallet before anything is broadcast, so the note can be
-    // found again even though no ciphertext is published for a direct shield.
+    // found again even if its ciphertext never gets published.
     assert!(s_json["result"]["pending_outputs"].as_u64().unwrap() >= 1);
     assert_eq!(
         balance(wallet_dir.path())["result"]["pending_output_atoms"],
         64
     );
     let captured = sent_txs.lock().unwrap().clone();
-    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured.len(),
+        1 + 6,
+        "the deposit, then its encrypted notes"
+    );
     let raw_tx =
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &captured[0]).unwrap();
     assert!(raw_tx.len() <= 1_232);

@@ -26,9 +26,9 @@ use zeroize::Zeroizing;
 pub const PRIVACY_DATA_DIR_ENV: &str = "PIPE_PRIVACY_DATA_DIR";
 pub const WALLET_FILE_NAME: &str = "wallet.enc";
 /// Default maximum slots from current head before a shielded transaction expires.
-pub const DEFAULT_MAX_EXPIRY_SLOT_DELTA: u64 = 150;
+pub const DEFAULT_MAX_EXPIRY_SLOT_DELTA: u64 = 300;
 /// Default Link-or-Wait delay (in slots) after restoring a wallet from backup/seed.
-pub const DEFAULT_RESTORE_WAIT_SLOTS: u64 = 150;
+pub const DEFAULT_RESTORE_WAIT_SLOTS: u64 = 300;
 
 const PIPEENC2_MAGIC: &[u8; 8] = b"PIPEENC2";
 const PIPEENC2_VERSION: u8 = 2;
@@ -438,6 +438,61 @@ impl PendingOutput {
     }
 }
 
+/// Encrypted notes of a transfer this wallet made. Its recipients need them, and the relayer may
+/// lose or withhold them, so the sender keeps a copy it can publish on L1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingNotes {
+    pub first_nullifier_hex: String,
+    pub note_version: u8,
+    pub bytes_hex: String,
+    pub expiry_slot: u64,
+}
+
+/// One transfer read from L1 itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L1Transfer {
+    pub nullifiers_hex: Vec<String>,
+    pub fee_payer_hex: String,
+}
+
+impl L1Transfer {
+    pub fn first_nullifier_hex(&self) -> &str {
+        self.nullifiers_hex.first().map_or("", String::as_str)
+    }
+}
+
+/// How a payment this wallet was waiting for ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SettledSpend {
+    pub tx_binding_hash_hex: String,
+    pub amount: u64,
+    /// False: it expired, so it can never land and may be made again.
+    pub landed: bool,
+}
+
+/// Keeps other processes from changing the wallet until it is dropped.
+pub struct WalletLock(#[allow(dead_code)] std::fs::File);
+
+/// Take the wallet's lock before loading it, and hold it until it is saved for the last time.
+/// Otherwise a command that ran for minutes would overwrite what another one has saved meanwhile,
+/// such as the only copy of a note's opening. Waits for the current holder.
+pub fn lock_wallet(data_dir: &Path) -> Result<WalletLock, StoreError> {
+    std::fs::create_dir_all(data_dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data_dir.join("wallet.lock"))?;
+    if file.try_lock().is_err() {
+        eprintln!("waiting for another `pipe privacy` command to finish with this wallet");
+        file.lock()?;
+    }
+    Ok(WalletLock(file))
+}
+
+/// Most `OutgoingNotes` a wallet keeps (about 10 KB each). The oldest go first.
+pub const MAX_OUTGOING_NOTES: usize = 256;
+
 /// Complete local encrypted privacy wallet state (`wallet.enc`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShieldedWalletState {
@@ -468,6 +523,31 @@ pub struct ShieldedWalletState {
     pub watch_only: bool,
     #[serde(default)]
     pub ivk_encoded: Option<String>,
+    /// Every transfer read from L1 itself, in leaf order (transfer `i` made leaves `4i..4i+4`), and
+    /// the last transaction read.
+    #[serde(default)]
+    pub l1_transfers: Vec<L1Transfer>,
+    /// Finalized slot of the last sync, whatever its source.
+    #[serde(default)]
+    pub last_synced_slot: u64,
+    #[serde(default)]
+    pub l1_cursor: Option<String>,
+    /// Where to resume reading encrypted notes published on L1.
+    #[serde(default)]
+    pub l1_board_cursor: Option<String>,
+    /// Leaves whose ciphertext was not available when they were synced.
+    #[serde(default)]
+    pub unread_leaves: BTreeSet<u64>,
+    /// Leaves for which Edge PoPs keep only some of the published ciphertexts, so that only a sync
+    /// from L1 is sure to find a note there.
+    #[serde(default)]
+    pub crowded_leaves: BTreeSet<u64>,
+    /// Last old bucket that was read again because of them.
+    #[serde(default)]
+    pub reread_cursor: u64,
+    /// Encrypted notes of this wallet's own transfers, until they are seen on L1.
+    #[serde(default)]
+    pub outgoing_notes: Vec<OutgoingNotes>,
 }
 
 impl Drop for ShieldedWalletState {
@@ -506,30 +586,25 @@ impl ShieldedWalletState {
             pinned_witness_mldsa65_hex: None,
             watch_only: false,
             ivk_encoded: None,
+            l1_transfers: Vec::new(),
+            last_synced_slot: 0,
+            l1_cursor: None,
+            l1_board_cursor: None,
+            unread_leaves: BTreeSet::new(),
+            crowded_leaves: BTreeSet::new(),
+            reread_cursor: 0,
+            outgoing_notes: Vec::new(),
         }
     }
 
     /// Create a watch-only wallet from an Incoming Viewing Key (`pivk1...`) with ZERO spend authority.
     pub fn new_watch_only(ivk_encoded: String, ring_program_id: [u8; 32]) -> Self {
-        Self {
-            version: 2,
-            master_seed_hex: String::new(),
-            ring_program_id_hex: hex::encode(ring_program_id),
-            synced_bucket_cursor: 0,
-            known_roots_hex: Vec::new(),
-            notes: Vec::new(),
-            spent_nullifiers_hex: BTreeSet::new(),
-            pending_spends: Vec::new(),
-            pending_outputs: Vec::new(),
-            restored_at_slot: None,
-            restore_wait_until_slot: 0,
-            synced_commitments_hex: Vec::new(),
-            synced_nullifier_bucket_cursor: 0,
-            pinned_witness_ed25519_hex: None,
-            pinned_witness_mldsa65_hex: None,
-            watch_only: true,
-            ivk_encoded: Some(ivk_encoded),
-        }
+        let mut w = Self::new([0u8; 32], ring_program_id);
+        w.version = 2;
+        w.master_seed_hex = String::new();
+        w.watch_only = true;
+        w.ivk_encoded = Some(ivk_encoded);
+        w
     }
 
     /// Rebuild the local depth-26 Poseidon Merkle tree strictly from synced leaf commitments
@@ -571,6 +646,101 @@ impl ShieldedWalletState {
         } else {
             Ok(())
         }
+    }
+
+    /// Keep the encrypted notes of a transfer. Call before broadcasting it.
+    pub fn record_outgoing_notes(&mut self, notes: OutgoingNotes) {
+        self.outgoing_notes.push(notes);
+        let excess = self.outgoing_notes.len().saturating_sub(MAX_OUTGOING_NOTES);
+        self.outgoing_notes.drain(..excess);
+    }
+
+    /// Forget openings and ciphertexts of transfers that expired without landing. Only call this
+    /// when the wallet has read all of L1 up to `slot`: an Edge PoP's word is not enough, because
+    /// an opening may be the only way to spend the note.
+    pub fn drop_failed_transfers(&mut self, slot: u64) -> usize {
+        let before = self.pending_outputs.len();
+        self.pending_outputs.retain(|p| p.expiry_slot >= slot);
+        let landed: BTreeSet<&str> = self
+            .l1_transfers
+            .iter()
+            .map(L1Transfer::first_nullifier_hex)
+            .collect();
+        self.outgoing_notes
+            .retain(|o| o.expiry_slot >= slot || landed.contains(o.first_nullifier_hex.as_str()));
+        before - self.pending_outputs.len()
+    }
+
+    /// The tree synced from an Edge PoP turned out wrong from `leaf` on: forget it, but keep the
+    /// openings of notes found there so they are matched again by commitment.
+    pub fn rewind_to_leaf(&mut self, leaf: u64) {
+        self.synced_commitments_hex.truncate(leaf as usize);
+        self.unread_leaves.split_off(&leaf);
+        let (keep, moved) = std::mem::take(&mut self.notes)
+            .into_iter()
+            .partition(|n| n.leaf_index < leaf);
+        self.notes = keep;
+        let moved: Vec<StoredNote> = moved;
+        // Read everything published on L1 again, too.
+        self.l1_board_cursor = None;
+        if self.watch_only {
+            return; // it cannot use an opening, but finds the note again by decrypting it
+        }
+        for n in moved {
+            self.pending_outputs.push(PendingOutput {
+                mint_hex: n.mint_hex,
+                owner_pk_hash_hex: n.owner_pk_hash_hex,
+                asset_hex: n.asset_hex,
+                amount: n.amount,
+                blinding_hex: n.blinding_hex,
+                ring_program_id_hex: n.ring_program_id_hex,
+                epk_x_hex: n.epk_x_hex,
+                epk_y_hex: n.epk_y_hex,
+                ciphertext_hash_hex: n.ciphertext_hash_hex,
+                commitment_hex: n.commitment_hex,
+                expiry_slot: u64::MAX,
+                recorded_at_unix: n.created_at_unix,
+            });
+        }
+    }
+
+    /// Replace what Edge PoPs said about spent notes by what L1 says, after reading all of it.
+    pub fn adopt_l1_nullifiers(&mut self) {
+        let spent: BTreeSet<String> = self
+            .l1_transfers
+            .iter()
+            .flat_map(|t| t.nullifiers_hex.iter().cloned())
+            .collect();
+        if !self.spent_nullifiers_hex.is_subset(&spent) {
+            self.synced_nullifier_bucket_cursor = 0;
+        }
+        for note in &mut self.notes {
+            note.spent = spent.contains(&note.nullifier_hex);
+        }
+        self.spent_nullifiers_hex = spent;
+    }
+
+    /// Buckets below `synced_bucket_cursor` to read again for ciphertexts that were missing or
+    /// doubtful: always the newest few, and the older ones in turn.
+    pub fn buckets_to_reread(&mut self) -> Vec<u64> {
+        const EACH: usize = 4;
+        let mut old: Vec<u64> = self
+            .unread_leaves
+            .iter()
+            .map(|leaf| leaf / crate::NOTE_SYNC_BUCKET_SIZE as u64)
+            .filter(|b| *b < self.synced_bucket_cursor)
+            .collect();
+        old.dedup();
+        let newest = old.split_off(old.len().saturating_sub(EACH));
+        let next = old.partition_point(|b| *b <= self.reread_cursor);
+        let start = if next == old.len() { 0 } else { next };
+        old.rotate_left(start);
+        old.truncate(EACH);
+        if let Some(last) = old.last() {
+            self.reread_cursor = *last;
+        }
+        old.extend(newest);
+        old
     }
 
     pub fn record_pending_spend(&mut self, spend: PendingSpend) {
@@ -655,7 +825,11 @@ impl ShieldedWalletState {
     /// - Any owned note whose nullifier appeared in `spent_nullifiers_hex` is permanently marked `spent = true`.
     /// - Any pending spend whose `expiry_slot` has passed without appearing on-chain is cleared,
     ///   unlocking those unspent notes again instead of stranding funds forever.
-    pub fn reconcile_pending_spends(&mut self, current_slot: u64) {
+    ///
+    /// Only call this after reading all spent nullifiers up to `current_slot`. Returns the payments
+    /// that were settled one way or the other; the user must learn which, or they may pay twice.
+    pub fn reconcile_pending_spends(&mut self, current_slot: u64) -> Vec<SettledSpend> {
+        let mut settled = Vec::new();
         for note in &mut self.notes {
             if self.spent_nullifiers_hex.contains(&note.nullifier_hex) {
                 note.spent = true;
@@ -666,8 +840,17 @@ impl ShieldedWalletState {
                 && p.nullifiers_hex
                     .iter()
                     .all(|nf| self.spent_nullifiers_hex.contains(nf));
-            !all_landed && p.expiry_slot >= current_slot
+            let waiting = !all_landed && p.expiry_slot >= current_slot;
+            if !waiting {
+                settled.push(SettledSpend {
+                    tx_binding_hash_hex: p.tx_binding_hash_hex.clone(),
+                    amount: p.amount,
+                    landed: all_landed,
+                });
+            }
+            waiting
         });
+        settled
     }
 
     /// Return true if `nullifier_hex` is currently locked by an unexpired in-flight spend.
@@ -751,5 +934,115 @@ impl ShieldedWalletState {
                     && asset_hex.is_none_or(|a| n.asset_hex == a)
             })
             .fold(0u64, |acc, n| acc.saturating_add(n.amount))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(leaf_index: u64, nullifier: &str) -> StoredNote {
+        StoredNote {
+            leaf_index,
+            mint_hex: String::new(),
+            owner_pk_hash_hex: String::new(),
+            asset_hex: "aa".into(),
+            amount: 5,
+            blinding_hex: String::new(),
+            ring_program_id_hex: String::new(),
+            epk_x_hex: String::new(),
+            epk_y_hex: String::new(),
+            ciphertext_hash_hex: String::new(),
+            commitment_hex: format!("cm{leaf_index}"),
+            nullifier_hex: nullifier.into(),
+            spent: false,
+            created_at_unix: 0,
+            created_slot: 0,
+        }
+    }
+
+    #[test]
+    fn l1_overrules_what_an_edge_said() {
+        let mut w = ShieldedWalletState::new([1; 32], [2; 32]);
+        w.notes = vec![note(0, "a"), note(1, "b")];
+        w.notes[0].spent = true;
+        w.spent_nullifiers_hex.insert("a".into()); // a lie
+        w.synced_nullifier_bucket_cursor = 7;
+        w.l1_transfers.push(L1Transfer {
+            nullifiers_hex: vec!["x".into(), "b".into()],
+            fee_payer_hex: String::new(),
+        });
+        w.adopt_l1_nullifiers();
+        assert!(!w.notes[0].spent && w.notes[1].spent);
+        assert_eq!(w.synced_nullifier_bucket_cursor, 0);
+
+        // Leaves that do not exist go, but not the openings of the notes found there.
+        w.synced_commitments_hex = vec!["cm0".into(), "cm1".into()];
+        let mut watching = w.clone();
+        watching.watch_only = true;
+        w.rewind_to_leaf(1);
+        assert_eq!((w.notes.len(), w.pending_outputs.len()), (1, 1));
+        watching.rewind_to_leaf(1);
+        assert_eq!(watching.pending_outputs.len(), 0);
+    }
+
+    #[test]
+    fn every_payment_is_reported_as_landed_or_expired() {
+        let mut w = ShieldedWalletState::new([1; 32], [2; 32]);
+        for (tx, expiry_slot) in [("landed", 10), ("expired", 10), ("open", 30)] {
+            w.record_pending_spend(PendingSpend {
+                tx_binding_hash_hex: tx.into(),
+                nullifiers_hex: vec![format!("nf-{tx}")],
+                expiry_slot,
+                submitted_at_unix: 0,
+                amount: 1,
+                asset_hex: "aa".into(),
+            });
+        }
+        w.spent_nullifiers_hex.insert("nf-landed".into());
+        let settled = w.reconcile_pending_spends(20);
+        let fates: Vec<_> = settled
+            .iter()
+            .map(|s| (s.tx_binding_hash_hex.as_str(), s.landed))
+            .collect();
+        assert_eq!(fates, [("landed", true), ("expired", false)]);
+        assert_eq!(w.pending_spends.len(), 1);
+    }
+
+    #[test]
+    fn old_buckets_are_read_again_in_turn() {
+        let mut w = ShieldedWalletState::new([1; 32], [2; 32]);
+        w.synced_bucket_cursor = 20;
+        w.unread_leaves = (0..21).flat_map(|b| [b * 64, b * 64 + 1]).collect();
+        let mut seen = BTreeSet::new();
+        for _ in 0..4 {
+            let buckets = w.buckets_to_reread();
+            assert_eq!(buckets.len(), 8);
+            assert!((16..20).all(|b| buckets.contains(&b)));
+            seen.extend(buckets);
+        }
+        assert_eq!(seen, (0..20).collect());
+        w.unread_leaves = [64 * 3].into();
+        assert_eq!(w.buckets_to_reread(), [3]);
+        assert!(ShieldedWalletState::new([1; 32], [2; 32])
+            .buckets_to_reread()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_locked_wallet_makes_others_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock_wallet(dir.path()).unwrap();
+        let path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let _lock = lock_wallet(&path).unwrap();
+            tx.send(()).unwrap();
+        });
+        let wait = std::time::Duration::from_millis(200);
+        assert!(rx.recv_timeout(wait).is_err());
+        drop(lock);
+        other.join().unwrap();
+        assert!(rx.try_recv().is_ok());
     }
 }

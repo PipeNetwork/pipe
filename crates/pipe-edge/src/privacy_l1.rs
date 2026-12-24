@@ -1,5 +1,8 @@
 //! Live Solana L1 JSON-RPC + Yellowstone/Pipe `SignedFrame` indexer and exit-relayer submitter.
 //!
+//! Everything read here is `finalized`: a shorter commitment can be rolled back, and an index built
+//! on it would hand out Merkle paths and spent notes that never existed.
+//!
 //! Security & isolation invariants:
 //! - Strictly anonymous HTTP client: `no_proxy()`, no redirects, ZERO Pipe auth/billing headers.
 //! - Exit-relayer fee-payer keypair is loaded strictly from `PIPE_PRIVACY_RELAYER_KEYPAIR`
@@ -8,15 +11,19 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use ed25519_dalek::SigningKey;
+use futures_util::stream::{StreamExt as _, TryStreamExt as _};
 use pipe_privacy_ring::{
+    field::Fr,
     solana_l1::{
         decode_nullifier_marker_account, decode_root_buffer_account, decode_transact_effects,
-        nullifier_pda, root_buffer_pda, TransactEffects,
+        nullifier_pda, root_buffer_pda, TransactEffects, IX_TAG_PUBLISH_NOTES,
     },
     state::{MerkleRootRingBuffer, DISCRIMINATOR_NULLIFIER, DISCRIMINATOR_ROOT_BUFFER},
+    utxo::MerkleFrontier,
 };
 use pipe_solana_grpc::{SignedFrame, PAYLOAD_KIND_GEYSER_UPDATE};
 use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +33,8 @@ pub const DEFAULT_COMPUTE_UNIT_LIMIT: u32 = 1_200_000;
 pub const DEFAULT_PRIORITY_FEE_MICROLAMPORTS: u64 = 1_000;
 pub const DEFAULT_L1_POLL_INTERVAL_MS: u64 = 2_000;
 pub const DEFAULT_EXIT_FLUSH_INTERVAL_MS: u64 = 500;
+/// `getTransaction` calls in flight at once.
+const FETCH_CONCURRENCY: usize = 16;
 
 #[derive(Clone)]
 pub struct PrivacyL1Config {
@@ -35,7 +44,12 @@ pub struct PrivacyL1Config {
     pub compute_unit_price_micro_lamports: u64,
     pub poll_interval_ms: u64,
     pub exit_flush_interval_ms: u64,
-    pub anchor_notes_on_l1: bool,
+    /// Put the encrypted notes of settled transfers on chain, so recipients can find them without
+    /// this PoP. Needs `relayer_keypair`, which pays about six signatures per transfer.
+    pub publish_notes: bool,
+    /// `(mint, atoms)`: transfers settled here must pay at least this. Empty accepts any fee, which
+    /// lets anybody spend this PoP's SOL.
+    pub min_relayer_fees: Vec<([u8; 32], u64)>,
 }
 
 impl Default for PrivacyL1Config {
@@ -47,9 +61,25 @@ impl Default for PrivacyL1Config {
             compute_unit_price_micro_lamports: DEFAULT_PRIORITY_FEE_MICROLAMPORTS,
             poll_interval_ms: DEFAULT_L1_POLL_INTERVAL_MS,
             exit_flush_interval_ms: DEFAULT_EXIT_FLUSH_INTERVAL_MS,
-            anchor_notes_on_l1: false,
+            publish_notes: true,
+            min_relayer_fees: Vec::new(),
         }
     }
+}
+
+/// Parse `MINT:ATOMS[,MINT:ATOMS...]`.
+pub fn parse_min_relayer_fees(raw: &str) -> Result<Vec<([u8; 32], u64)>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let parsed = part.split_once(':').and_then(|(mint, atoms)| {
+                let mint = bs58::decode(mint.trim()).into_vec().ok()?.try_into().ok()?;
+                Some((mint, atoms.trim().parse().ok()?))
+            });
+            parsed.ok_or_else(|| format!("expected MINT:ATOMS, got {part:?}"))
+        })
+        .collect()
 }
 
 impl PrivacyL1Config {
@@ -58,7 +88,7 @@ impl PrivacyL1Config {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let relayer_keypair = std::env::var("PIPE_PRIVACY_RELAYER_KEYPAIR")
+        let mut relayer_keypair = std::env::var("PIPE_PRIVACY_RELAYER_KEYPAIR")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -74,13 +104,25 @@ impl PrivacyL1Config {
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(DEFAULT_PRIORITY_FEE_MICROLAMPORTS);
-        let anchor_notes_on_l1 = matches!(
-            std::env::var("PIPE_PRIVACY_ANCHOR_NOTES")
+        let publish_notes = !matches!(
+            std::env::var("PIPE_PRIVACY_PUBLISH_NOTES")
                 .ok()
                 .as_deref()
                 .map(str::trim),
-            Some("1" | "true" | "TRUE" | "yes" | "YES")
+            Some("0" | "false" | "FALSE" | "no" | "NO")
         );
+        let min_fees = std::env::var("PIPE_PRIVACY_MIN_RELAYER_FEE").unwrap_or_default();
+        let min_relayer_fees = parse_min_relayer_fees(&min_fees).unwrap_or_else(|e| {
+            eprintln!("pipe-edge: not relaying: PIPE_PRIVACY_MIN_RELAYER_FEE: {e}");
+            relayer_keypair = None;
+            Vec::new()
+        });
+        if relayer_keypair.is_some() && min_relayer_fees.is_empty() {
+            eprintln!(
+                "pipe-edge: PIPE_PRIVACY_MIN_RELAYER_FEE is not set: transfers are settled at \
+                 this PoP's expense, whatever fee they pay"
+            );
+        }
         Self {
             rpc_url,
             relayer_keypair,
@@ -88,7 +130,8 @@ impl PrivacyL1Config {
             compute_unit_price_micro_lamports,
             poll_interval_ms: DEFAULT_L1_POLL_INTERVAL_MS,
             exit_flush_interval_ms: DEFAULT_EXIT_FLUSH_INTERVAL_MS,
-            anchor_notes_on_l1,
+            publish_notes,
+            min_relayer_fees,
         }
     }
 }
@@ -133,8 +176,10 @@ pub struct L1SyncReport {
     pub nullifiers_synced: usize,
     /// Successful ring transactions newly indexed into the commitment tree.
     pub transactions_indexed: usize,
-    /// False while the index is still catching up with L1.
+    /// False while listed transactions are still waiting to be indexed.
     pub caught_up: bool,
+    /// The tree has every leaf the ring had at `slot`.
+    pub complete: bool,
 }
 
 /// Failure of one JSON-RPC call.
@@ -192,18 +237,76 @@ impl RpcError {
     }
 }
 
-/// One successful transaction that referenced the ring's root buffer.
+/// One transaction that referenced the ring's root buffer (or its note board).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct L1SignatureInfo {
     pub signature: String,
     pub slot: u64,
+    /// It changed nothing. Still listed, so that the next listing can start after it.
+    pub failed: bool,
 }
 
-/// Extract every ring `Transact*` executed by a `getTransaction` (`encoding: "json"`) result, in
-/// execution order and including instructions invoked by other programs.
-pub fn parse_ring_transaction(tx: &Value, program_id: &[u8; 32]) -> Vec<TransactEffects> {
+/// What one successful Solana transaction did to the ring.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RingTransaction {
+    pub fee_payer: [u8; 32],
+    /// In execution order, including instructions invoked by other programs.
+    pub transacts: Vec<TransactEffects>,
+    /// Data of `PublishNotes` instructions.
+    pub note_chunks: Vec<Vec<u8>>,
+}
+
+/// One transfer that landed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettledTransact {
+    pub slot: u64,
+    pub fee_payer: [u8; 32],
+    pub effects: TransactEffects,
+}
+
+/// Put transfers (oldest first) into the order in which they changed the tree.
+///
+/// RPC order is only trusted between slots. Within one slot, the transfer whose resulting root is
+/// in the on-chain root history goes first. Returns them ordered, and the final frontier.
+pub fn order_by_onchain_roots(
+    mut frontier: MerkleFrontier,
+    txs: Vec<SettledTransact>,
+    known_roots: &HashSet<[u8; 32]>,
+) -> Result<(Vec<SettledTransact>, MerkleFrontier), String> {
+    let mut queue: VecDeque<SettledTransact> = txs.into();
+    let mut out = Vec::with_capacity(queue.len());
+    while let Some(slot) = queue.front().map(|t| t.slot) {
+        let mut chosen: Option<(usize, MerkleFrontier)> = None;
+        for (i, t) in queue.iter().enumerate().take_while(|(_, t)| t.slot == slot) {
+            let leaves = t
+                .effects
+                .out_commitments
+                .iter()
+                .map(Fr::from_be_bytes_canonical)
+                .collect::<Option<Vec<_>>>()
+                .ok_or("L1 transaction with non-canonical commitment")?;
+            let mut next = frontier.clone();
+            let root = next.append(&leaves).ok_or("commitment tree is full")?;
+            let verified = known_roots.contains(&root.to_be_bytes());
+            if verified || chosen.is_none() {
+                chosen = Some((i, next));
+            }
+            if verified {
+                break;
+            }
+        }
+        let (i, next) = chosen.expect("queue is not empty");
+        frontier = next;
+        out.push(queue.remove(i).expect("index in range"));
+    }
+    Ok((out, frontier))
+}
+
+/// Read a `getTransaction` (`encoding: "json"`) result.
+pub fn parse_ring_transaction(tx: &Value, program_id: &[u8; 32]) -> RingTransaction {
+    let mut out = RingTransaction::default();
     if !tx["meta"]["err"].is_null() || !tx["meta"].is_object() {
-        return Vec::new();
+        return out;
     }
     let program_b58 = bs58::encode(program_id).into_string();
     let message = &tx["transaction"]["message"];
@@ -218,31 +321,58 @@ pub fn parse_ring_transaction(tx: &Value, program_id: &[u8; 32]) -> Vec<Transact
     .flatten()
     .filter_map(Value::as_str)
     .collect();
-    let effects = |ix: &Value| -> Option<TransactEffects> {
+    let Some(fee_payer) = keys
+        .first()
+        .and_then(|k| bs58::decode(k).into_vec().ok()?.try_into().ok())
+    else {
+        return out;
+    };
+    out.fee_payer = fee_payer;
+    let ring_ix = |ix: &Value| -> Option<Vec<u8>> {
         let program = keys.get(ix["programIdIndex"].as_u64()? as usize)?;
         if *program != program_b58 {
             return None;
         }
-        decode_transact_effects(&bs58::decode(ix["data"].as_str()?).into_vec().ok()?)
+        bs58::decode(ix["data"].as_str()?).into_vec().ok()
+    };
+    let mut add = |ix: &Value| {
+        let Some(data) = ring_ix(ix) else { return };
+        if data.first() == Some(&IX_TAG_PUBLISH_NOTES) {
+            out.note_chunks.push(data);
+        } else {
+            out.transacts.extend(decode_transact_effects(&data));
+        }
     };
     let empty = Vec::new();
     let inner = tx["meta"]["innerInstructions"].as_array().unwrap_or(&empty);
-    let mut out = Vec::new();
     for (i, ix) in message["instructions"]
         .as_array()
         .unwrap_or(&empty)
         .iter()
         .enumerate()
     {
-        out.extend(effects(ix));
+        add(ix);
         for group in inner {
             if group["index"].as_u64() == Some(i as u64) {
                 let ixs = group["instructions"].as_array().unwrap_or(&empty);
-                out.extend(ixs.iter().filter_map(effects));
+                ixs.iter().for_each(&mut add);
             }
         }
     }
     out
+}
+
+fn account_data(account: &Value) -> Result<Option<Vec<u8>>, String> {
+    if account.is_null() {
+        return Ok(None);
+    }
+    let b64 = account["data"][0]
+        .as_str()
+        .ok_or_else(|| "Solana RPC account without base64 data".to_string())?;
+    BASE64_STD
+        .decode(b64)
+        .map(Some)
+        .map_err(|_| "invalid base64 account data".to_string())
 }
 
 /// Strictly anonymous Solana JSON-RPC client for L1 state indexing & exit submission.
@@ -376,18 +506,23 @@ impl SolanaL1Client {
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    /// Successful transactions touching `address` that are newer than `until`, oldest first.
+    /// Finalized transactions touching `address` that are newer than `until`, oldest first. Fails unless the node has finalized `min_slot`, so nothing up to there is missing.
     pub async fn get_signatures_since(
         &self,
         address: &[u8; 32],
         until: Option<&str>,
+        min_slot: u64,
     ) -> Result<Vec<L1SignatureInfo>, String> {
         const PAGE: usize = 1_000;
         let address = bs58::encode(address).into_string();
         let mut out = Vec::new();
         let mut before: Option<String> = None;
         loop {
-            let mut opts = json!({ "commitment": "confirmed", "limit": PAGE });
+            let mut opts = json!({
+                "commitment": "finalized",
+                "limit": PAGE,
+                "minContextSlot": min_slot
+            });
             if let Some(u) = until {
                 opts["until"] = json!(u);
             }
@@ -406,12 +541,11 @@ impl SolanaL1Client {
                     .ok_or_else(|| "getSignaturesForAddress entry without signature".to_string())?
                     .to_string();
                 before = Some(signature.clone());
-                if entry["err"].is_null() {
-                    out.push(L1SignatureInfo {
-                        signature,
-                        slot: entry["slot"].as_u64().unwrap_or(0),
-                    });
-                }
+                out.push(L1SignatureInfo {
+                    signature,
+                    slot: entry["slot"].as_u64().unwrap_or(0),
+                    failed: !entry["err"].is_null(),
+                });
             }
             if page.len() < PAGE {
                 break;
@@ -421,31 +555,59 @@ impl SolanaL1Client {
         Ok(out)
     }
 
-    /// Ring instructions executed by one confirmed transaction.
+    /// Fetch listed transactions, keeping their order.
+    pub async fn get_ring_transactions(
+        &self,
+        listed: &[L1SignatureInfo],
+        program_id: &[u8; 32],
+    ) -> Result<Vec<(u64, RingTransaction)>, String> {
+        let fetches: Vec<_> = listed
+            .iter()
+            .map(|s| async {
+                if s.failed {
+                    return Ok((s.slot, RingTransaction::default()));
+                }
+                let tx = self.get_ring_transaction(&s.signature, program_id).await?;
+                Ok((s.slot, tx))
+            })
+            .collect();
+        futures_util::stream::iter(fetches)
+            .buffered(FETCH_CONCURRENCY)
+            .try_collect()
+            .await
+    }
+
+    /// Ring instructions executed by one finalized transaction.
     pub async fn get_ring_transaction(
         &self,
         signature: &str,
         program_id: &[u8; 32],
-    ) -> Result<Vec<TransactEffects>, String> {
+    ) -> Result<RingTransaction, String> {
         let res = self
             .rpc_call(
                 "getTransaction",
                 json!([signature, {
                     "encoding": "json",
-                    "commitment": "confirmed",
-                    "maxSupportedTransactionVersion": 0
+                    "commitment": "finalized",
+                    // Any version: a node refuses to return newer ones, and one such transaction
+                    // that merely mentions the ring would then stop every index for good.
+                    "maxSupportedTransactionVersion": 255
                 }]),
             )
             .await?;
         if res.is_null() {
             return Err("getTransaction: listed transaction is not available yet".to_string());
         }
+        if !res["meta"].is_object() {
+            return Err("getTransaction: the node does not know the transaction's outcome".into());
+        }
         Ok(parse_ring_transaction(&res, program_id))
     }
 
+    /// The last finalized slot.
     pub async fn get_slot(&self) -> Result<u64, String> {
         let res = self
-            .rpc_call("getSlot", json!([{"commitment": "confirmed"}]))
+            .rpc_call("getSlot", json!([{"commitment": "finalized"}]))
             .await?;
         res.as_u64()
             .ok_or_else(|| "getSlot returned non-integer".to_string())
@@ -465,30 +627,52 @@ impl SolanaL1Client {
             .map_err(|_| "blockhash must be 32 bytes".to_string())
     }
 
-    pub async fn get_account_data(&self, pubkey: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
+    /// Finalized account data, from a node that has finalized `min_slot`.
+    pub async fn get_account_data(
+        &self,
+        pubkey: &[u8; 32],
+        min_slot: u64,
+    ) -> Result<Option<Vec<u8>>, String> {
         let key_b58 = bs58::encode(pubkey).into_string();
         let res = self
             .rpc_call(
                 "getAccountInfo",
-                json!([key_b58, {"encoding": "base64", "commitment": "confirmed"}]),
+                json!([key_b58, {
+                    "encoding": "base64",
+                    "commitment": "finalized",
+                    "minContextSlot": min_slot
+                }]),
             )
             .await?;
-        let val = &res["value"];
-        if val.is_null() {
-            return Ok(None);
-        }
-        let b64 = val["data"][0]
-            .as_str()
-            .ok_or_else(|| "getAccountInfo missing base64 data".to_string())?;
-        let bytes = BASE64_STD
-            .decode(b64)
-            .map_err(|_| "invalid base64 account data".to_string())?;
-        Ok(Some(bytes))
+        account_data(&res["value"])
+    }
+
+    /// Finalized data of several accounts, all as of the same slot.
+    pub async fn get_accounts_data(
+        &self,
+        pubkeys: &[[u8; 32]],
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        let keys: Vec<String> = pubkeys
+            .iter()
+            .map(|k| bs58::encode(k).into_string())
+            .collect();
+        let res = self
+            .rpc_call(
+                "getMultipleAccounts",
+                json!([keys, {"encoding": "base64", "commitment": "finalized"}]),
+            )
+            .await?;
+        let accounts = res["value"]
+            .as_array()
+            .filter(|a| a.len() == pubkeys.len())
+            .ok_or_else(|| "getMultipleAccounts returned a wrong number of accounts".to_string())?;
+        accounts.iter().map(account_data).collect()
     }
 
     pub async fn get_program_nullifiers(
         &self,
         program_id: &[u8; 32],
+        min_slot: u64,
     ) -> Result<Vec<[u8; 32]>, String> {
         let prog_b58 = bs58::encode(program_id).into_string();
         let disc_b58 = bs58::encode(DISCRIMINATOR_NULLIFIER).into_string();
@@ -499,7 +683,8 @@ impl SolanaL1Client {
                     prog_b58,
                     {
                         "encoding": "base64",
-                        "commitment": "confirmed",
+                        "commitment": "finalized",
+                        "minContextSlot": min_slot,
                         "filters": [
                             { "memcmp": { "offset": 0, "bytes": disc_b58 } }
                         ]
@@ -538,6 +723,54 @@ impl SolanaL1Client {
             }
         }
         Ok(out)
+    }
+
+    /// Slot and error of a transaction that is at least `confirmed`; `None` if it is not (yet).
+    pub async fn get_confirmed_status(
+        &self,
+        signature: &str,
+    ) -> Result<Option<(u64, Value)>, String> {
+        let res = self
+            .rpc_call("getSignatureStatuses", json!([[signature]]))
+            .await?;
+        let st = &res["value"][0];
+        let done = matches!(
+            st["confirmationStatus"].as_str(),
+            Some("confirmed" | "finalized")
+        );
+        Ok(done.then(|| (st["slot"].as_u64().unwrap_or(0), st["err"].clone())))
+    }
+
+    /// Send a transaction and wait until it is confirmed. Fails if it failed on chain, or was not
+    /// confirmed within about a minute, when its blockhash has expired.
+    pub async fn send_and_confirm(&self, signed_tx_wire: &[u8]) -> Result<String, String> {
+        let signature = match self.send_transaction(signed_tx_wire).await {
+            Ok(signature) => signature,
+            Err(e @ RpcError::Rpc { .. }) => return Err(e.into()),
+            // The node may have received it. Find out rather than have the caller send another.
+            Err(RpcError::Transport(e)) => match signed_tx_wire.get(1..65) {
+                Some(signature) => bs58::encode(signature).into_string(),
+                None => return Err(e),
+            },
+        };
+        for attempt in 0..120u32 {
+            // A failed poll says nothing about the transaction: keep asking.
+            if let Ok(Some((_, err))) = self.get_confirmed_status(&signature).await {
+                return if err.is_null() {
+                    Ok(signature)
+                } else {
+                    Err(format!("transaction {signature} failed: {err}"))
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if attempt % 10 == 9 {
+                // Leaders drop transactions under load; resending the same one is harmless.
+                let _ = self.send_transaction(signed_tx_wire).await;
+            }
+        }
+        Err(format!(
+            "transaction {signature} was not confirmed in time; it may still have landed, so check it before trying again"
+        ))
     }
 
     pub async fn send_transaction(&self, signed_tx_wire: &[u8]) -> Result<String, RpcError> {

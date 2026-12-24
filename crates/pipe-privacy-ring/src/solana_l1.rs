@@ -1,19 +1,20 @@
 //! Live Solana L1 wire transaction builder, Ed25519 signer, canonical PDA derivation,
-//! and zero-`unsafe` account state decoders (`RingState`, `MerkleRootRingBuffer`, `NullifierMarker`).
+//! note publication, and zero-`unsafe` account state decoders.
 //!
 //! Compact `Transact` instruction layout (`634` bytes, fits comfortably inside Solana's `1232`-byte MTU):
 //!   `tag(1=2) || proof(256) || merkle_root(32) || nullifiers(128) || out_commitments(128)`
 //!   `|| tx_binding_hash(32) || relayer_fee(8) || public_delta_amount(8) || public_delta_asset(32)`
 //!   `|| expiry_slot(8) || is_shield(1)`
 
-use crate::encryption::ENCRYPTED_NOTE_WIRE_LEN;
+use crate::encryption::{ENCRYPTED_NOTE_WIRE_LEN, HYBRID_NOTE_WIRE_LEN};
 use crate::error::RingError;
 use crate::field::Fr;
 use crate::state::{
-    Groth16ProofBytes, MerkleRootRingBuffer, NullifierMarker, ShieldedTransferInstruction,
-    BPF_LOADER_UPGRADEABLE_PROGRAM_ID, DISCRIMINATOR_NULLIFIER, DISCRIMINATOR_RING_STATE,
-    DISCRIMINATOR_ROOT_BUFFER, SEED_NULLIFIER, SEED_RING_STATE, SEED_ROOT_BUFFER, SEED_VAULT,
-    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    DepositLimits, Groth16ProofBytes, MerkleRootRingBuffer, NullifierMarker, RingState,
+    ShieldedTransferInstruction, VaultAccountingState, BPF_LOADER_UPGRADEABLE_PROGRAM_ID,
+    DISCRIMINATOR_NULLIFIER, DISCRIMINATOR_RING_STATE, DISCRIMINATOR_ROOT_BUFFER,
+    DISCRIMINATOR_VAULT, MAX_NOTE_CHUNK_BYTES, SEED_NOTE_BOARD, SEED_NULLIFIER, SEED_RING_STATE,
+    SEED_ROOT_BUFFER, SEED_VAULT, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
 };
 use crate::utxo::{DEFAULT_N_IN, DEFAULT_N_OUT, MERKLE_DEPTH, ROOT_HISTORY_SIZE};
 use crate::verifier::Groth16VerifyingKey;
@@ -21,9 +22,13 @@ use curve25519_dalek::edwards::CompressedEdwardsY;
 pub use ed25519_dalek::SigningKey;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// Maximum Solana UDP/QUIC serialized transaction wire length.
 pub const SOLANA_WIRE_MAX_BYTES: usize = 1232;
+
+/// Compute limit requested for one `PublishNotes` transaction (it costs a few hundred units).
+pub const PUBLISH_NOTES_COMPUTE_UNITS: u32 = 5_000;
 
 /// Well-known Solana ComputeBudget program ID (`ComputeBudget111111111111111111111111111111`).
 pub const COMPUTE_BUDGET_PROGRAM_ID: [u8; 32] = [
@@ -39,8 +44,8 @@ pub const ASSOCIATED_TOKEN_PROGRAM_ID: [u8; 32] = [
 pub const IX_TAG_INITIALIZE: u8 = 0;
 pub const IX_TAG_INITIALIZE_VAULT: u8 = 1;
 pub const IX_TAG_TRANSACT: u8 = 2;
-pub const IX_TAG_ANCHOR_NOTES: u8 = 3;
-pub const IX_TAG_ANCHOR_NOTE_DIGESTS: u8 = 4;
+pub const IX_TAG_PUBLISH_NOTES: u8 = 3;
+pub const IX_TAG_SET_DEPOSIT_LIMITS: u8 = 4;
 pub const IX_TAG_PROPOSE_PQ_VERIFIER: u8 = 5;
 pub const IX_TAG_SUNSET_CLASSICAL: u8 = 6;
 pub const IX_TAG_TRANSACT_PQ: u8 = 10;
@@ -48,6 +53,9 @@ pub const IX_TAG_ACTIVATE_PQ_VERIFIER: u8 = 11;
 pub const IX_TAG_TRANSACT_VAULT: u8 = 12;
 pub const IX_TAG_UPLOAD_VK_CHUNK: u8 = 13;
 pub const IX_TAG_EXPAND_ROOT_BUFFER: u8 = 14;
+pub const IX_TAG_SET_DEPOSITS_PAUSED: u8 = 15;
+pub const IX_TAG_PROPOSE_AUTHORITY: u8 = 16;
+pub const IX_TAG_ACCEPT_AUTHORITY: u8 = 17;
 
 /// Compact on-chain `Transact` instruction payload (633 bytes + 1-byte tag = 634 bytes).
 pub const COMPACT_TRANSACT_DATA_BYTES: usize = 256 + 32 + 128 + 128 + 32 + 8 + 8 + 32 + 8 + 1;
@@ -60,11 +68,6 @@ pub const COMPACT_TRANSACT_VAULT_DATA_BYTES: usize = 256 + 32 + 128 + 128 + 8 + 
 pub const COMPACT_TRANSACT_PQ_DATA_BYTES: usize = COMPACT_TRANSACT_DATA_BYTES - 256;
 /// Maximum VK chunk payload per `UploadVkChunk` transaction (fits inside 1232-byte MTU).
 pub const MAX_VK_CHUNK_BYTES: usize = 960;
-/// Companion encrypted-notes anchor payload: `tag(1) + tx_binding_hash(32) + 4*236(944) = 977` bytes.
-pub const ANCHOR_NOTES_DATA_BYTES: usize = 1 + 32 + DEFAULT_N_OUT * ENCRYPTED_NOTE_WIRE_LEN;
-/// Compact v2 hybrid-note digest anchor payload: `tag(1) + tx_binding_hash(32) + 4*32(128) = 161` bytes.
-pub const ANCHOR_NOTE_DIGESTS_DATA_BYTES: usize = 1 + 32 + DEFAULT_N_OUT * 32;
-
 #[derive(Debug, thiserror::Error)]
 pub enum SolanaTxError {
     #[error("could not derive off-curve Solana PDA")]
@@ -738,6 +741,7 @@ pub fn build_upload_vk_chunk_solana_txs(
 }
 
 /// Build and sign an `InitializeVault` setup transaction for an SPL Token or Token-2022 mint.
+#[allow(clippy::too_many_arguments)]
 pub fn build_initialize_vault_solana_tx(
     authority_payer: &SigningKey,
     recent_blockhash: [u8; 32],
@@ -746,15 +750,17 @@ pub fn build_initialize_vault_solana_tx(
     vault_token_account: [u8; 32],
     token_program: [u8; 32],
     allow_verified_fee_delta: bool,
+    limits: &DepositLimits,
 ) -> Result<Vec<u8>, SolanaTxError> {
     let payer_pk = authority_payer.verifying_key().to_bytes();
     let (ring_state, _) = ring_state_pda(&program_id)?;
     let (vault_addr, _) = vault_pda(&program_id, &mint)?;
-    let mut data = Vec::with_capacity(66);
+    let mut data = Vec::with_capacity(66 + DepositLimits::WIRE_LEN);
     data.push(IX_TAG_INITIALIZE_VAULT);
     data.extend_from_slice(&mint);
     data.extend_from_slice(&token_program);
     data.push(u8::from(allow_verified_fee_delta));
+    data.extend_from_slice(&limits.to_bytes());
     let ix = SolanaInstruction {
         program_id,
         accounts: vec![
@@ -799,60 +805,202 @@ pub fn build_initialize_vault_solana_tx(
     build_and_sign_legacy_tx(authority_payer, recent_blockhash, &[ix])
 }
 
-/// Build and sign a companion `<= 1232`-byte `AnchorEncryptedNotes` availability transaction.
-pub fn build_notes_anchor_solana_tx(
-    fee_payer: &SigningKey,
-    recent_blockhash: [u8; 32],
-    program_id: [u8; 32],
-    tx_binding_hash: &[u8; 32],
-    encrypted_notes: &[[u8; ENCRYPTED_NOTE_WIRE_LEN]; DEFAULT_N_OUT],
-) -> Result<Vec<u8>, SolanaTxError> {
-    let (ring_state, _) = ring_state_pda(&program_id)?;
-    let mut data = Vec::with_capacity(ANCHOR_NOTES_DATA_BYTES);
-    data.push(IX_TAG_ANCHOR_NOTES);
-    data.extend_from_slice(tx_binding_hash);
-    for note in encrypted_notes {
-        data.extend_from_slice(note);
-    }
-    let ix = SolanaInstruction {
-        program_id,
-        accounts: vec![SolanaAccountMeta {
-            pubkey: ring_state,
-            is_signer: false,
-            is_writable: false,
-        }],
-        data,
-    };
-    build_and_sign_legacy_tx(fee_payer, recent_blockhash, &[ix])
+/// Instructions reserved to the ring authority. (The guardian may pause, the pending authority
+/// accepts.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminAction {
+    SetDepositLimits {
+        mint: [u8; 32],
+        limits: DepositLimits,
+    },
+    SetDepositsPaused {
+        mint: [u8; 32],
+        paused: bool,
+    },
+    /// Offer control of the ring to another key; all zeros withdraws the offer.
+    ProposeAuthority([u8; 32]),
+    AcceptAuthority,
 }
 
-/// Build and sign a compact `<= 1232`-byte v2 `AnchorNoteDigests` transaction committing
-/// four 32-byte hybrid `ML-KEM-768 + X25519` note ciphertext digests on Solana L1 while full
-/// ciphertexts are served in fixed 64-note buckets over Pipe Edge CDN.
-pub fn build_note_digests_anchor_solana_tx(
+impl AdminAction {
+    /// The instruction for `signer`, e.g. to propose it to a multisig.
+    pub fn instruction(
+        &self,
+        program_id: &[u8; 32],
+        signer: &[u8; 32],
+    ) -> Result<SolanaInstruction, SolanaTxError> {
+        let ring = ring_state_pda(program_id)?.0;
+        let (vault_mint, data) = match self {
+            Self::SetDepositLimits { mint, limits } => (
+                Some(mint),
+                [&[IX_TAG_SET_DEPOSIT_LIMITS][..], &limits.to_bytes()].concat(),
+            ),
+            Self::SetDepositsPaused { mint, paused } => (
+                Some(mint),
+                vec![IX_TAG_SET_DEPOSITS_PAUSED, u8::from(*paused)],
+            ),
+            Self::ProposeAuthority(key) => (None, [&[IX_TAG_PROPOSE_AUTHORITY][..], key].concat()),
+            Self::AcceptAuthority => (None, vec![IX_TAG_ACCEPT_AUTHORITY]),
+        };
+        let meta = |pubkey, is_signer, is_writable| SolanaAccountMeta {
+            pubkey,
+            is_signer,
+            is_writable,
+        };
+        let mut accounts = vec![
+            meta(*signer, true, false),
+            meta(ring, false, vault_mint.is_none()),
+        ];
+        if let Some(mint) = vault_mint {
+            accounts.push(meta(vault_pda(program_id, mint)?.0, false, true));
+        }
+        Ok(SolanaInstruction {
+            program_id: *program_id,
+            accounts,
+            data,
+        })
+    }
+}
+
+/// Address under which `PublishNotes` transactions can be listed.
+pub fn note_board_address(program_id: &[u8; 32]) -> Result<[u8; 32], SolanaTxError> {
+    Ok(find_program_address(&[SEED_NOTE_BOARD, program_id], program_id)?.0)
+}
+
+/// The encrypted notes of one transfer: `DEFAULT_N_OUT` equally long ciphertexts in output order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteBundle {
+    /// First nullifier of the transfer. Unique per successful transfer.
+    pub first_nullifier: [u8; 32],
+    /// `1`: X25519 (`EncryptedNotePayload`), `2`: hybrid (`HybridEncryptedNotePayload`).
+    pub note_version: u8,
+    pub bytes: Vec<u8>,
+}
+
+impl NoteBundle {
+    fn note_len(note_version: u8) -> Option<usize> {
+        match note_version {
+            1 => Some(ENCRYPTED_NOTE_WIRE_LEN),
+            2 => Some(HYBRID_NOTE_WIRE_LEN),
+            _ => None,
+        }
+    }
+
+    /// Wire bytes of the ciphertext for output `i`.
+    pub fn note(&self, i: usize) -> Option<&[u8]> {
+        let len = Self::note_len(self.note_version)?;
+        self.bytes.get(i * len..(i + 1) * len)
+    }
+}
+
+/// Collects `PublishNotes` chunks until a bundle is complete.
+///
+/// Anybody can publish chunks for any transfer, so chunks of different fee payers are never mixed
+/// and a bundle proves nothing by itself: only decryption against the commitment does.
+#[derive(Default)]
+pub struct NoteBundleAssembler {
+    partial: HashMap<BundleKey, BTreeMap<u8, Vec<u8>>>,
+    order: VecDeque<BundleKey>,
+}
+
+/// `(fee payer, first nullifier, note version)`.
+type BundleKey = ([u8; 32], [u8; 32], u8);
+
+impl NoteBundleAssembler {
+    /// Bound on incomplete bundles kept. The oldest is dropped first.
+    pub const MAX_PARTIAL: usize = 16_384;
+
+    /// Add one instruction. Returns the bundle when this was its last missing chunk.
+    pub fn push(&mut self, fee_payer: &[u8; 32], ix_data: &[u8]) -> Option<NoteBundle> {
+        let body = ix_data.strip_prefix(&[IX_TAG_PUBLISH_NOTES])?;
+        let first_nullifier: [u8; 32] = body.get(..32)?.try_into().ok()?;
+        let (&note_version, &index) = (body.get(32)?, body.get(33)?);
+        let chunk = &body[34..];
+        let total = NoteBundle::note_len(note_version)? * DEFAULT_N_OUT;
+        let start = usize::from(index) * MAX_NOTE_CHUNK_BYTES;
+        if start >= total || chunk.len() != MAX_NOTE_CHUNK_BYTES.min(total - start) {
+            return None;
+        }
+        let key = (*fee_payer, first_nullifier, note_version);
+        if !self.partial.contains_key(&key) {
+            self.order.push_back(key);
+            while self.order.len() > Self::MAX_PARTIAL {
+                if let Some(old) = self.order.pop_front() {
+                    self.partial.remove(&old);
+                }
+            }
+        }
+        let chunks = self.partial.entry(key).or_default();
+        chunks.insert(index, chunk.to_vec());
+        if chunks.len() != total.div_ceil(MAX_NOTE_CHUNK_BYTES) {
+            return None;
+        }
+        let bytes = self.partial.remove(&key)?.into_values().flatten().collect();
+        self.order.retain(|k| *k != key);
+        Some(NoteBundle {
+            first_nullifier,
+            note_version,
+            bytes,
+        })
+    }
+}
+
+/// Build the transactions that put a transfer's encrypted notes on chain. They are independent of
+/// each other and may land in any order.
+pub fn build_publish_notes_solana_txs(
     fee_payer: &SigningKey,
     recent_blockhash: [u8; 32],
     program_id: [u8; 32],
-    tx_binding_hash: &[u8; 32],
-    note_digests: &[[u8; 32]; DEFAULT_N_OUT],
-) -> Result<Vec<u8>, SolanaTxError> {
-    let (ring_state, _) = ring_state_pda(&program_id)?;
-    let mut data = Vec::with_capacity(ANCHOR_NOTE_DIGESTS_DATA_BYTES);
-    data.push(IX_TAG_ANCHOR_NOTE_DIGESTS);
-    data.extend_from_slice(tx_binding_hash);
-    for d in note_digests {
-        data.extend_from_slice(d);
+    bundle: &NoteBundle,
+    compute_unit_price_micro_lamports: u64,
+) -> Result<Vec<Vec<u8>>, SolanaTxError> {
+    let expected = NoteBundle::note_len(bundle.note_version).map(|n| n * DEFAULT_N_OUT);
+    if expected != Some(bundle.bytes.len()) {
+        return Err(SolanaTxError::InvalidField("note bundle length"));
     }
-    let ix = SolanaInstruction {
-        program_id,
-        accounts: vec![SolanaAccountMeta {
-            pubkey: ring_state,
-            is_signer: false,
-            is_writable: false,
-        }],
+    let board = note_board_address(&program_id)?;
+    let mut price = vec![3u8]; // SetComputeUnitPrice
+    price.extend_from_slice(&compute_unit_price_micro_lamports.to_le_bytes());
+    let mut limit = vec![2u8]; // SetComputeUnitLimit
+    limit.extend_from_slice(&PUBLISH_NOTES_COMPUTE_UNITS.to_le_bytes());
+    let compute_budget = |data| SolanaInstruction {
+        program_id: COMPUTE_BUDGET_PROGRAM_ID,
+        accounts: Vec::new(),
         data,
     };
-    build_and_sign_legacy_tx(fee_payer, recent_blockhash, &[ix])
+    let budget = [compute_budget(limit), compute_budget(price)];
+    bundle
+        .bytes
+        .chunks(MAX_NOTE_CHUNK_BYTES)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let mut data = Vec::with_capacity(35 + chunk.len());
+            data.push(IX_TAG_PUBLISH_NOTES);
+            data.extend_from_slice(&bundle.first_nullifier);
+            data.push(bundle.note_version);
+            data.push(index as u8);
+            data.extend_from_slice(chunk);
+            let publish = SolanaInstruction {
+                program_id,
+                accounts: vec![SolanaAccountMeta {
+                    pubkey: board,
+                    is_signer: false,
+                    is_writable: false,
+                }],
+                data,
+            };
+            let [limit, price] = budget.clone();
+            build_and_sign_legacy_tx(fee_payer, recent_blockhash, &[limit, price, publish])
+        })
+        .collect()
+}
+
+/// Decode a vault account.
+pub fn decode_vault_account(bytes: &[u8]) -> Result<VaultAccountingState, SolanaTxError> {
+    VaultAccountingState::from_bytes(bytes)
+        .ok()
+        .filter(|v| v.discriminator == DISCRIMINATOR_VAULT)
+        .ok_or(SolanaTxError::InvalidAccount("vault account"))
 }
 
 /// Decode on-chain `MerkleRootRingBuffer` account bytes (zero `unsafe`).
@@ -916,11 +1064,11 @@ pub struct DecodedRingStateSummary {
     pub next_leaf_index: u64,
     pub total_nullifiers_spent: u64,
     pub current_root: [u8; 32],
+    pub pending_authority: [u8; 32],
 }
 
 pub fn decode_ring_state_account(bytes: &[u8]) -> Result<DecodedRingStateSummary, SolanaTxError> {
-    const EXPECTED: usize = 8 + 8 + 32 * 6 + 8 * 5 + 32 * (MERKLE_DEPTH + 1);
-    if bytes.len() < EXPECTED {
+    if bytes.len() < RingState::SERIALIZED_LEN {
         return Err(SolanaTxError::InvalidAccount("ring state truncated"));
     }
     if bytes[0..8] != DISCRIMINATOR_RING_STATE {
@@ -950,6 +1098,7 @@ pub fn decode_ring_state_account(bytes: &[u8]) -> Result<DecodedRingStateSummary
         next_leaf_index: read64(232),
         total_nullifiers_spent: read64(240),
         current_root: read32(248 + 32 * MERKLE_DEPTH),
+        pending_authority: read32(280 + 32 * MERKLE_DEPTH),
     })
 }
 

@@ -10,8 +10,8 @@
 //!    fee-payer transactions directly).
 
 use crate::privacy_l1::{
-    parse_geyser_privacy_update, GeyserPrivacyUpdate, L1SyncReport, PrivacyL1Config, SendFailure,
-    SolanaL1Client,
+    order_by_onchain_roots, parse_geyser_privacy_update, GeyserPrivacyUpdate, L1SyncReport,
+    PrivacyL1Config, SendFailure, SettledTransact, SolanaL1Client,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use bytes::Bytes;
@@ -24,7 +24,7 @@ use pipe_privacy_ring::{
     encryption::{
         compute_note_bucket_digest, compute_nullifier_bucket_digest, note_bucket_sign_message,
         nullifier_bucket_sign_message, EncryptedNotePayload, HybridEncryptedNotePayload,
-        NoteBucketDigestEntry, ENCRYPTED_NOTE_WIRE_LEN,
+        NoteBucketDigestEntry, ENCRYPTED_NOTE_WIRE_LEN, HYBRID_NOTE_WIRE_LEN,
     },
     field::Fr,
     onion::{
@@ -42,13 +42,13 @@ use pipe_privacy_ring::{
         METHOD_FORWARD_ONION_HOP, METHOD_GET_MERKLE_ROOTS, METHOD_GET_MERKLE_WITNESS,
         METHOD_RELAY_SHIELDED_ENVELOPE, METHOD_SYNC_ENCRYPTED_NOTES, PRIVACY_SVC_PREFIX,
     },
-    prover::{PaddedProofEnvelope, PaddedProofEnvelopeV2, PADDED_ENVELOPE_BYTES},
+    prover::{mint_to_asset_fr, PaddedProofEnvelope, PaddedProofEnvelopeV2, PADDED_ENVELOPE_BYTES},
     sbpf_preverify::{EdgeSbpfPreVerifier, PreVerifyError},
     solana_l1::{
-        associated_token_address_for_program, build_note_digests_anchor_solana_tx,
-        build_notes_anchor_solana_tx, build_transact_solana_tx, build_transact_vault_solana_tx,
-        decode_root_buffer_account, root_buffer_pda, vault_pda, TransactEffects,
-        TransactVaultAccounts,
+        associated_token_address_for_program, build_publish_notes_solana_txs,
+        build_transact_solana_tx, build_transact_vault_solana_tx, decode_ring_state_account,
+        decode_root_buffer_account, note_board_address, ring_state_pda, root_buffer_pda, vault_pda,
+        NoteBundle, NoteBundleAssembler, TransactEffects, TransactVaultAccounts,
     },
     state::{MerkleRootRingBuffer, SPL_TOKEN_PROGRAM_ID},
     utxo::{MerkleFrontier, MerkleTree, DEFAULT_N_IN, DEFAULT_N_OUT, ROOT_HISTORY_SIZE},
@@ -69,7 +69,6 @@ pub const PRIVACY_HTTP_PREFIX: &str = "/_pipe/privacy/v1/";
 pub const PRIVACY_ROOTS_DOMAIN: &[u8] = b"pipe-privacy-roots-v1\n";
 pub const PRIVACY_WITNESS_MLDSA_DOMAIN: &str = "pipe-privacy-witness-mldsa65-v1\n";
 pub const MAX_PRIVACY_BODY_BYTES: usize = 64 * 1024;
-pub const MAX_STORED_NOTES: usize = 65_536;
 pub const MAX_ONION_REPLAY_TAGS: usize = 131_072;
 /// Accepted transactions waiting for L1 confirmation; further envelopes get `503` beyond this.
 pub const MAX_PENDING_TRANSACTIONS: usize = 4_096;
@@ -80,10 +79,13 @@ pub const MAX_L1_TXS_PER_SYNC: usize = 256;
 /// Refusals by the RPC node before an envelope is dropped. More than one, because a lagging node
 /// can refuse a valid transaction (e.g. it has not seen a recent Merkle root yet).
 pub const MAX_SUBMIT_ATTEMPTS: u32 = 3;
-/// Re-sign and resend a broadcast transaction that has not been confirmed after this many slots.
-pub const RESEND_AFTER_SLOTS: u64 = 40;
+/// Re-sign and resend a broadcast transaction that has not been finalized after this many slots
+/// (finality itself takes about 32).
+pub const RESEND_AFTER_SLOTS: u64 = 80;
+/// A broadcast transaction this old that is still not settled counts as stuck.
+const RELAY_STUCK_SLOTS: u64 = 2 * RESEND_AFTER_SLOTS;
 /// Furthest `expiry_slot` (relative to the current slot) accepted for L1 settlement. Bounds how
-/// long an envelope can hold a pending reservation. Wallets default to 150 slots.
+/// long an envelope can hold a pending reservation. Wallets default to 300 slots.
 pub const MAX_ACCEPT_EXPIRY_HORIZON_SLOTS: u64 = 9_000;
 /// After an index/root mismatch, wait this many slots (doubling up to 64x) before rebuilding.
 const REBUILD_BACKOFF_SLOTS: u64 = 150;
@@ -92,6 +94,19 @@ pub const PENDING_EXPIRY_MARGIN_SLOTS: u64 = 64;
 /// Rounds of asking peers for the ciphertext of a leaf before giving up (direct L1 deposits may
 /// never publish one).
 const MAX_NOTE_PEER_ATTEMPTS: u32 = 30;
+/// Different ciphertexts from strangers kept for one leaf besides the one served first.
+const MAX_ALTERNATE_CIPHERTEXTS: usize = 3;
+/// Places beyond those, for the fee payer's and for one that a peer vouches for.
+const RESERVED_ALTERNATES: usize = 2;
+/// Wallets are asked to read the notes of a new transfer again for this long (about ten minutes),
+/// because the genuine ones may be published after garbage.
+const RECENT_TRANSFER_SLOTS: u64 = 1_500;
+/// Publish again if the notes are still not on chain after this many slots.
+const PUBLISH_NOTES_RETRY_SLOTS: u64 = 150;
+/// Transfers whose notes are published per round.
+const MAX_PUBLISH_PER_ROUND: usize = 4;
+/// The note journal is compacted once this many lines beyond the live ones have accumulated.
+const JOURNAL_SLACK_LINES: usize = 4_096;
 
 type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 
@@ -246,6 +261,22 @@ fn default_note_version() -> u8 {
     1
 }
 
+/// One version of a note's ciphertext.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCiphertext {
+    #[serde(default = "default_note_version")]
+    pub note_version: u8,
+    pub epk_hex: String,
+    #[serde(default)]
+    pub mlkem768_ct_hex: String,
+    pub nonce_hex: String,
+    pub ciphertext_hex: String,
+}
+
+/// A leaf of the tree and its encrypted note.
+///
+/// The proof does not cover ciphertexts and only the recipient can tell whether one is genuine, so
+/// anybody can offer garbage. Whatever is offered is kept (up to a limit) and wallets try it all.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredEncryptedNote {
     pub leaf_index: u64,
@@ -257,6 +288,18 @@ pub struct StoredEncryptedNote {
     pub mlkem768_ct_hex: String,
     pub nonce_hex: String,
     pub ciphertext_hex: String,
+    /// Neither submitted by this PoP nor published by the transfer's fee payer, or very recent: it
+    /// may be garbage, and the genuine one may still come. Wallets should look again later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
+    /// Other ciphertexts offered for this leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<NoteCiphertext>,
+    /// More were offered than are kept here, so the genuine one may be missing. L1 has them all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crowded: bool,
+    #[serde(skip)]
+    settled_slot: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,6 +329,22 @@ pub struct PrivacyCapability {
     pub witness_mldsa65_pubkey_hex: String,
     #[serde(default)]
     pub l1_relayer_pubkey_hex: String,
+    /// The tree served here is complete up to the finalized slot in `/roots`.
+    #[serde(default)]
+    pub l1_index_current: bool,
+    /// A broadcast transaction has not settled for much longer than it should. (Deliberately no
+    /// queue length or timing: those would help link senders to transactions.)
+    #[serde(default)]
+    pub l1_relay_stuck: bool,
+    /// What a transfer has to pay to be settled here.
+    #[serde(default)]
+    pub min_relayer_fees: Vec<MinRelayerFee>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinRelayerFee {
+    pub mint: String,
+    pub atoms: u64,
 }
 
 /// Ciphertext of a note whose commitment is not (yet) in the tree.
@@ -298,12 +357,33 @@ struct StagedEncryptedNote {
     mlkem768_ct_hex: String,
     nonce_hex: String,
     ciphertext_hex: String,
+    /// The transfer cannot land after this slot.
+    #[serde(default = "no_expiry")]
+    expiry_slot: u64,
 }
 
-/// Data the exit relayer may anchor on L1 next to the transaction.
-enum AnchorPayload {
-    V1(Box<[[u8; ENCRYPTED_NOTE_WIRE_LEN]; DEFAULT_N_OUT]>),
-    V2([[u8; 32]; DEFAULT_N_OUT]),
+/// Expiry of journal lines that do not say: never.
+fn no_expiry() -> u64 {
+    u64::MAX
+}
+
+/// Where the encrypted notes of a settled transfer stand.
+struct TransferNotes {
+    first_leaf: u64,
+    fee_payer: [u8; 32],
+    /// This PoP broadcast the transfer before it landed, so it has the genuine notes, even if
+    /// somebody copied the transaction and got it in first.
+    sent_here: bool,
+    /// The notes served here, or the fee payer's, are on chain.
+    published: bool,
+    publish_sent: Option<u64>,
+}
+
+struct NoteJournal {
+    path: std::path::PathBuf,
+    lines: usize,
+    /// Lines left by the last compaction.
+    live: usize,
 }
 
 /// An envelope this PoP accepted but has not seen on L1. Its nullifiers are only *reserved*: they
@@ -311,10 +391,11 @@ enum AnchorPayload {
 struct PendingTransaction {
     nullifiers: [[u8; 32]; DEFAULT_N_IN],
     expiry_slot: u64,
-    anchor: AnchorPayload,
     attempts: u32,
     /// Slot and envelope of the last broadcast, kept so it can be resent.
     sent: Option<(u64, PaddedProofEnvelope)>,
+    /// Slot of the first broadcast.
+    first_sent: Option<u64>,
 }
 
 struct PrivacyInner {
@@ -333,11 +414,20 @@ struct PrivacyInner {
     /// Ciphertexts by commitment.
     staged_notes: HashMap<[u8; 32], StagedEncryptedNote>,
     staged_notes_order: VecDeque<[u8; 32]>,
-    /// Ciphertexts from this PoP's journal or from a tree being rebuilt: already trusted, so not
-    /// subject to the `MAX_STAGED_NOTES` cap that bounds unconfirmed submissions.
+    /// Ciphertexts of transfers this PoP settles, from its journal, or from a tree being rebuilt.
+    /// Not subject to the `MAX_STAGED_NOTES` cap that bounds what anybody can send for free.
     known_notes: HashMap<[u8; 32], StagedEncryptedNote>,
     /// Leaves whose ciphertext this PoP does not have, with the number of peer lookups so far.
     missing_notes: BTreeMap<u64, u32>,
+    /// By first nullifier.
+    transfers: HashMap<[u8; 32], TransferNotes>,
+    /// Public key this PoP pays for transactions with.
+    relayer: Option<[u8; 32]>,
+    /// Progress through the `PublishNotes` transactions, like `l1_*` below for transfers.
+    board_backlog: VecDeque<crate::privacy_l1::L1SignatureInfo>,
+    board_listed_until: Option<String>,
+    board_caught_up: bool,
+    board_bundles: NoteBundleAssembler,
     /// Last L1 transaction applied to `tree`.
     l1_cursor: Option<String>,
     /// Listed on L1 but not applied yet, oldest first, and the newest signature ever listed.
@@ -348,6 +438,8 @@ struct PrivacyInner {
     /// Consecutive index/root mismatches, and the slot before which no rebuild starts.
     l1_mismatches: u32,
     l1_rebuild_not_before: u64,
+    /// `(slot, leaves)`: L1 had this many leaves at that slot, but they have not all been found.
+    l1_checkpoints: VecDeque<(u64, u64)>,
     forwarded_packets_count: u64,
     cover_packets_absorbed: u64,
     l1_txs_submitted: u64,
@@ -417,7 +509,7 @@ impl PrivacyInner {
                 .remove(cm)
                 .or_else(|| self.staged_notes.remove(cm))
             {
-                Some(n) => stored.fill_from(n),
+                Some(n) => stored.set_ciphertext(n.into_ciphertext()),
                 None => {
                     self.missing_notes.insert(idx, 0);
                 }
@@ -435,10 +527,102 @@ impl PrivacyInner {
         }
     }
 
-    fn release_pending(&mut self, key: &[u8; 32]) {
-        if let Some(tx) = self.pending_txs.remove(key) {
-            for nf in &tx.nullifiers {
-                self.pending_nullifiers.remove(nf);
+    /// Forget a transaction this PoP accepted, if it did.
+    fn release_pending(&mut self, key: &[u8; 32]) -> Option<PendingTransaction> {
+        let tx = self.pending_txs.remove(key)?;
+        for nf in &tx.nullifiers {
+            self.pending_nullifiers.remove(nf);
+        }
+        Some(tx)
+    }
+
+    fn apply_settled(&mut self, t: &SettledTransact) {
+        let key = t.effects.nullifiers[0];
+        // Not merely "accepted here": a landed transaction can be copied from the chain and sent
+        // to any PoP with garbage notes, but it cannot be broadcast again.
+        let sent_here = self
+            .release_pending(&key)
+            .is_some_and(|tx| tx.first_sent.is_some());
+        let first_leaf = self.notes.len();
+        self.apply_final_transaction(&t.effects);
+        let paid_here = self.relayer == Some(t.fee_payer);
+        for n in &mut self.notes[first_leaf..] {
+            n.provisional = !paid_here && !n.is_unknown();
+            n.settled_slot = Some(t.slot);
+        }
+        self.transfers.insert(
+            key,
+            TransferNotes {
+                first_leaf: first_leaf as u64,
+                fee_payer: t.fee_payer,
+                sent_here,
+                published: false,
+                publish_sent: None,
+            },
+        );
+    }
+
+    /// The notes this PoP serves for a transfer, as they would look on chain. `None` if any is
+    /// missing.
+    fn bundle_of(&self, first_nullifier: &[u8; 32], first_leaf: u64) -> Option<NoteBundle> {
+        let first = first_leaf as usize;
+        let notes = self.notes.get(first..first + DEFAULT_N_OUT)?;
+        let note_version = notes[0].note_version;
+        let mut bytes = Vec::new();
+        for n in notes {
+            if n.is_unknown() || n.note_version != note_version {
+                return None;
+            }
+            for part in [
+                &n.epk_hex,
+                &n.mlkem768_ct_hex,
+                &n.nonce_hex,
+                &n.ciphertext_hex,
+            ] {
+                bytes.extend(hex::decode(part).ok()?);
+            }
+        }
+        Some(NoteBundle {
+            first_nullifier: *first_nullifier,
+            note_version,
+            bytes,
+        })
+    }
+
+    /// Use a bundle found on chain. Notes this PoP submitted itself come first, then the fee
+    /// payer's, then anybody's.
+    fn apply_bundle(&mut self, publisher: &[u8; 32], bundle: &NoteBundle) {
+        let key = bundle.first_nullifier;
+        let Some(tx) = self.transfers.get(&key) else {
+            return;
+        };
+        let first_leaf = tx.first_leaf;
+        let by_fee_payer = tx.fee_payer == *publisher;
+        let ours = tx.sent_here || self.relayer == Some(tx.fee_payer);
+        for i in 0..DEFAULT_N_OUT {
+            let leaf = first_leaf + i as u64;
+            let (Some(slot), Some(note)) =
+                (self.notes.get_mut(leaf as usize), split_note(bundle, i))
+            else {
+                return;
+            };
+            if slot.is_unknown() {
+                slot.provisional = true;
+            }
+            let from = match (by_fee_payer, ours) {
+                (true, false) => Source::Preferred,
+                (true, true) => Source::Vouched,
+                _ => Source::Anybody,
+            };
+            slot.offer(note, from);
+            if by_fee_payer {
+                slot.provisional = false;
+                self.missing_notes.remove(&leaf);
+            }
+        }
+        if (by_fee_payer && !ours) || self.bundle_of(&key, first_leaf).as_ref() == Some(bundle) {
+            if let Some(tx) = self.transfers.get_mut(&key) {
+                tx.published = true;
             }
         }
     }
@@ -447,19 +631,42 @@ impl PrivacyInner {
     fn reset_tree(&mut self) {
         self.tree = MerkleTree::new();
         self.missing_notes.clear();
+        self.transfers.clear();
+        self.board_backlog.clear();
+        self.board_listed_until = None;
+        self.board_caught_up = false;
+        self.board_bundles = NoteBundleAssembler::default();
         for n in std::mem::take(&mut self.notes) {
             if !n.is_unknown() {
-                self.remember_note(StagedEncryptedNote {
-                    commitment_hex: n.commitment_hex,
-                    note_version: n.note_version,
-                    epk_hex: n.epk_hex,
-                    mlkem768_ct_hex: n.mlkem768_ct_hex,
-                    nonce_hex: n.nonce_hex,
-                    ciphertext_hex: n.ciphertext_hex,
-                });
+                let ciphertext = n.ciphertext();
+                self.remember_note(StagedEncryptedNote::new(
+                    n.commitment_hex,
+                    ciphertext,
+                    no_expiry(),
+                ));
             }
         }
     }
+}
+
+/// Ciphertext of output `i`.
+fn split_note(bundle: &NoteBundle, i: usize) -> Option<NoteCiphertext> {
+    let note = bundle.note(i)?;
+    let mlkem_len = if bundle.note_version == 2 {
+        HYBRID_NOTE_WIRE_LEN - ENCRYPTED_NOTE_WIRE_LEN
+    } else {
+        0
+    };
+    let (epk, rest) = note.split_at(32);
+    let (mlkem_ct, rest) = rest.split_at(mlkem_len);
+    let (nonce, ciphertext) = rest.split_at(12);
+    Some(NoteCiphertext {
+        note_version: bundle.note_version,
+        epk_hex: hex::encode(epk),
+        mlkem768_ct_hex: hex::encode(mlkem_ct),
+        nonce_hex: hex::encode(nonce),
+        ciphertext_hex: hex::encode(ciphertext),
+    })
 }
 
 fn decode_hex32(h: &str) -> Option<[u8; 32]> {
@@ -477,7 +684,21 @@ fn unknown_note(leaf_index: u64, commitment_hex: String) -> StoredEncryptedNote 
         mlkem768_ct_hex: String::new(),
         nonce_hex: "00".repeat(12),
         ciphertext_hex: "00".repeat(ENCRYPTED_NOTE_WIRE_LEN - 44),
+        provisional: false,
+        alternates: Vec::new(),
+        crowded: false,
+        settled_slot: None,
     }
+}
+
+/// Who offered a ciphertext.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Anybody,
+    /// The transfer's fee payer, or a peer that does not doubt it.
+    Vouched,
+    /// Serve it first.
+    Preferred,
 }
 
 impl StoredEncryptedNote {
@@ -485,50 +706,78 @@ impl StoredEncryptedNote {
         self.epk_hex.bytes().all(|b| b == b'0')
     }
 
-    fn fill_from(&mut self, n: StagedEncryptedNote) {
-        self.note_version = n.note_version;
-        self.epk_hex = n.epk_hex;
-        self.mlkem768_ct_hex = n.mlkem768_ct_hex;
-        self.nonce_hex = n.nonce_hex;
-        self.ciphertext_hex = n.ciphertext_hex;
+    fn set_ciphertext(&mut self, c: NoteCiphertext) {
+        self.note_version = c.note_version;
+        self.epk_hex = c.epk_hex;
+        self.mlkem768_ct_hex = c.mlkem768_ct_hex;
+        self.nonce_hex = c.nonce_hex;
+        self.ciphertext_hex = c.ciphertext_hex;
+    }
+
+    fn ciphertext(&self) -> NoteCiphertext {
+        NoteCiphertext {
+            note_version: self.note_version,
+            epk_hex: self.epk_hex.clone(),
+            mlkem768_ct_hex: self.mlkem768_ct_hex.clone(),
+            nonce_hex: self.nonce_hex.clone(),
+            ciphertext_hex: self.ciphertext_hex.clone(),
+        }
+    }
+
+    /// Add a ciphertext.
+    fn offer(&mut self, c: NoteCiphertext, from: Source) {
+        let limit = match from {
+            Source::Anybody => MAX_ALTERNATE_CIPHERTEXTS,
+            _ => MAX_ALTERNATE_CIPHERTEXTS + RESERVED_ALTERNATES,
+        };
+        if self.is_unknown() {
+            self.set_ciphertext(c);
+            return;
+        }
+        let current = self.ciphertext();
+        if c == current {
+            return;
+        }
+        let other = if from == Source::Preferred {
+            self.alternates.retain(|a| *a != c);
+            self.set_ciphertext(c);
+            current
+        } else {
+            c
+        };
+        if self.alternates.contains(&other) {
+            return;
+        }
+        if self.alternates.len() < limit {
+            self.alternates.push(other);
+        } else {
+            self.crowded = true;
+        }
     }
 }
 
-/// Put `(slot, effects)` pairs (oldest first) into the order in which they changed the tree.
-///
-/// RPC order is only trusted between slots. Within one slot, the transaction whose resulting root
-/// is in the on-chain root history goes first. Returns the ordered effects and the final frontier.
-fn order_by_onchain_roots(
-    mut frontier: MerkleFrontier,
-    txs: Vec<(u64, TransactEffects)>,
-    known_roots: &HashSet<[u8; 32]>,
-) -> Result<(Vec<TransactEffects>, MerkleFrontier), String> {
-    let mut queue: VecDeque<(u64, TransactEffects)> = txs.into();
-    let mut out = Vec::with_capacity(queue.len());
-    while let Some(&(slot, _)) = queue.front() {
-        let mut chosen: Option<(usize, MerkleFrontier)> = None;
-        for (i, (_, fx)) in queue.iter().enumerate().take_while(|(_, t)| t.0 == slot) {
-            let leaves = fx
-                .out_commitments
-                .iter()
-                .map(Fr::from_be_bytes_canonical)
-                .collect::<Option<Vec<_>>>()
-                .ok_or("L1 transaction with non-canonical commitment")?;
-            let mut next = frontier.clone();
-            let root = next.append(&leaves).ok_or("commitment tree is full")?;
-            let verified = known_roots.contains(&root.to_be_bytes());
-            if verified || chosen.is_none() {
-                chosen = Some((i, next));
-            }
-            if verified {
-                break;
-            }
+impl StagedEncryptedNote {
+    fn new(commitment_hex: String, c: NoteCiphertext, expiry_slot: u64) -> Self {
+        Self {
+            commitment_hex,
+            note_version: c.note_version,
+            epk_hex: c.epk_hex,
+            mlkem768_ct_hex: c.mlkem768_ct_hex,
+            nonce_hex: c.nonce_hex,
+            ciphertext_hex: c.ciphertext_hex,
+            expiry_slot,
         }
-        let (i, next) = chosen.expect("queue is not empty");
-        frontier = next;
-        out.push(queue.remove(i).expect("index in range").1);
     }
-    Ok((out, frontier))
+
+    fn into_ciphertext(self) -> NoteCiphertext {
+        NoteCiphertext {
+            note_version: self.note_version,
+            epk_hex: self.epk_hex,
+            mlkem768_ct_hex: self.mlkem768_ct_hex,
+            nonce_hex: self.nonce_hex,
+            ciphertext_hex: self.ciphertext_hex,
+        }
+    }
 }
 
 struct BuiltNoteBucket {
@@ -554,7 +803,7 @@ pub struct PrivacyEdgeState {
     operator_id: String,
     cpu_hardening: &'static str,
     l1_config: PrivacyL1Config,
-    anchor_notes_on_l1: AtomicBool,
+    publish_notes: AtomicBool,
     strict_l1_confirmed_tree: AtomicBool,
     allow_relayer_funded_shields: AtomicBool,
     l1_client: Option<SolanaL1Client>,
@@ -565,8 +814,8 @@ pub struct PrivacyEdgeState {
     prev_mix_identity: Mutex<Option<Arc<MixNodeIdentity>>>,
     hop_forward_jitter_ms: Mutex<(u64, u64)>,
     hop_http: reqwest::Client,
-    /// Append-only file of accepted note ciphertexts. L1 has the commitments but not these.
-    note_journal_path: Mutex<Option<std::path::PathBuf>>,
+    /// File of accepted note ciphertexts, kept until they are on chain.
+    note_journal: Mutex<Option<NoteJournal>>,
     note_peers: Vec<String>,
     inner: Mutex<PrivacyInner>,
 }
@@ -619,6 +868,10 @@ impl PrivacyEdgeState {
         })?;
         let operator_id =
             operator_id_override.unwrap_or_else(|| mix_identity.descriptor().operator_id);
+        let relayer_pubkey = l1_config
+            .relayer_keypair
+            .as_ref()
+            .map(|k| k.verifying_key().to_bytes());
         let l1_client = l1_config
             .rpc_url
             .clone()
@@ -662,7 +915,7 @@ impl PrivacyEdgeState {
             vk_sha256,
             operator_id,
             cpu_hardening,
-            anchor_notes_on_l1: AtomicBool::new(l1_config.anchor_notes_on_l1),
+            publish_notes: AtomicBool::new(l1_config.publish_notes),
             // Treating acceptance as final is only sound on a PoP that has no chain behind it,
             // i.e. local development. Everywhere else only L1 decides what is spent.
             strict_l1_confirmed_tree: AtomicBool::new(
@@ -699,7 +952,7 @@ impl PrivacyEdgeState {
                 (50, 250)
             }),
             hop_http,
-            note_journal_path: Mutex::new(None),
+            note_journal: Mutex::new(None),
             note_peers: std::env::var("PIPE_PRIVACY_NOTE_PEERS")
                 .unwrap_or_default()
                 .split(',')
@@ -721,12 +974,19 @@ impl PrivacyEdgeState {
                 staged_notes_order: VecDeque::new(),
                 known_notes: HashMap::new(),
                 missing_notes: BTreeMap::new(),
+                transfers: HashMap::new(),
+                relayer: relayer_pubkey,
+                board_backlog: VecDeque::new(),
+                board_listed_until: None,
+                board_caught_up: false,
+                board_bundles: NoteBundleAssembler::default(),
                 l1_cursor: None,
                 l1_backlog: VecDeque::new(),
                 l1_listed_until: None,
                 l1_caught_up: false,
                 l1_mismatches: 0,
                 l1_rebuild_not_before: 0,
+                l1_checkpoints: VecDeque::new(),
                 forwarded_packets_count: 0,
                 cover_packets_absorbed: 0,
                 l1_txs_submitted: 0,
@@ -984,8 +1244,8 @@ impl PrivacyEdgeState {
         Ok(())
     }
 
-    pub fn set_anchor_notes_on_l1(&self, enabled: bool) {
-        self.anchor_notes_on_l1.store(enabled, Ordering::Relaxed);
+    pub fn set_publish_notes(&self, enabled: bool) {
+        self.publish_notes.store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_l1_confirmed_only_mode(&self, enabled: bool) {
@@ -1012,31 +1272,31 @@ impl PrivacyEdgeState {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("create note journal dir: {e}"))?;
         }
+        let mut lines = 0;
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 // A torn last line after a crash is skipped.
                 for note in raw.lines().filter_map(|l| serde_json::from_str(l).ok()) {
+                    lines += 1;
                     g.remember_note(note);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("read note journal: {e}")),
         }
-        *self
-            .note_journal_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(path);
+        *self.note_journal.lock().unwrap_or_else(|e| e.into_inner()) = Some(NoteJournal {
+            path,
+            lines,
+            live: 0,
+        });
         Ok(())
     }
 
     fn journal_notes(&self, notes: &[StagedEncryptedNote]) -> Result<(), String> {
         use std::io::Write;
-        let path = self
-            .note_journal_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(path) = path.as_ref() else {
+        let mut journal = self.note_journal.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = journal.as_mut() else {
             return Ok(());
         };
         let mut buf = String::from("\n"); // terminates a line torn by a crash
@@ -1047,11 +1307,73 @@ impl PrivacyEdgeState {
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(path)
+            .open(&journal.path)
             .map_err(|e| format!("open note journal: {e}"))?;
         f.write_all(buf.as_bytes())
             .and_then(|()| f.sync_data())
-            .map_err(|e| format!("write note journal: {e}"))
+            .map_err(|e| format!("write note journal: {e}"))?;
+        journal.lines += notes.len();
+        Ok(())
+    }
+
+    /// Drop journal lines whose ciphertext is on chain, or whose transfer can no longer land. Only
+    /// runs when both can be told, and when enough lines have piled up.
+    fn compact_note_journal(&self, slack: usize) -> Result<(), String> {
+        use std::io::Write;
+        let mut journal = self.note_journal.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(journal) = journal.as_mut() else {
+            return Ok(());
+        };
+        if journal.lines <= 2 * journal.live + slack {
+            return Ok(());
+        }
+        // An envelope is written here before it reaches `inner`, so a line that `inner` does not
+        // know is judged by its own expiry.
+        let (settled, wanted, slot) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.l1_caught_up || !g.board_caught_up {
+                return Ok(());
+            }
+            let slot = g.current_slot;
+            let settled: HashSet<String> =
+                g.notes.iter().map(|n| n.commitment_hex.clone()).collect();
+            let mut wanted = HashSet::new();
+            for tx in g.transfers.values().filter(|t| !t.published) {
+                let first = tx.first_leaf as usize;
+                let notes = g.notes.iter().skip(first).take(DEFAULT_N_OUT);
+                wanted.extend(notes.map(|n| n.commitment_hex.clone()));
+            }
+            g.known_notes
+                .retain(|_, n| n.expiry_slot.saturating_add(PENDING_EXPIRY_MARGIN_SLOTS) >= slot);
+            (settled, wanted, slot)
+        };
+        let raw = std::fs::read_to_string(&journal.path)
+            .map_err(|e| format!("read note journal: {e}"))?;
+        let mut seen = HashSet::new();
+        let mut kept = String::new();
+        for line in raw.lines() {
+            let Ok(n) = serde_json::from_str::<StagedEncryptedNote>(line) else {
+                continue;
+            };
+            let can_land = n.expiry_slot.saturating_add(PENDING_EXPIRY_MARGIN_SLOTS) >= slot;
+            let keep = if settled.contains(&n.commitment_hex) {
+                wanted.contains(&n.commitment_hex)
+            } else {
+                can_land
+            };
+            if keep && seen.insert(n.commitment_hex) {
+                kept.push_str(line);
+                kept.push('\n');
+            }
+        }
+        let tmp = journal.path.with_extension("jsonl.new");
+        std::fs::File::create(&tmp)
+            .and_then(|mut f| f.write_all(kept.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp, &journal.path))
+            .map_err(|e| format!("compact note journal: {e}"))?;
+        journal.live = seen.len();
+        journal.lines = seen.len();
+        Ok(())
     }
 
     pub fn is_nullifier_spent(&self, nf: &[u8; 32]) -> bool {
@@ -1094,9 +1416,18 @@ impl PrivacyEdgeState {
     }
 
     pub fn capability(&self) -> PrivacyCapability {
-        let (cover_packets_absorbed, l1_txs_submitted) = {
+        let (cover_packets_absorbed, l1_txs_submitted, l1_index_current, l1_relay_stuck) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (g.cover_packets_absorbed, g.l1_txs_submitted)
+            let stuck = g.pending_txs.values().any(|t| {
+                t.first_sent
+                    .is_some_and(|at| at + RELAY_STUCK_SLOTS < g.current_slot)
+            });
+            (
+                g.cover_packets_absorbed,
+                g.l1_txs_submitted,
+                g.l1_caught_up,
+                stuck,
+            )
         };
         let l1_relayer_pubkey_hex = self
             .l1_config
@@ -1129,6 +1460,17 @@ impl PrivacyEdgeState {
             witness_ed25519_pubkey_hex: self.witness_ed25519_pubkey_hex(),
             witness_mldsa65_pubkey_hex: self.mldsa_pubkey_hex.clone(),
             l1_relayer_pubkey_hex,
+            l1_index_current,
+            l1_relay_stuck,
+            min_relayer_fees: self
+                .l1_config
+                .min_relayer_fees
+                .iter()
+                .map(|(mint, atoms)| MinRelayerFee {
+                    mint: bs58::encode(mint).into_string(),
+                    atoms: *atoms,
+                })
+                .collect(),
         }
     }
 
@@ -1148,9 +1490,6 @@ impl PrivacyEdgeState {
         note: &EncryptedNotePayload,
     ) -> Option<(u64, [u8; 32])> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.notes.len() >= MAX_STORED_NOTES {
-            return None;
-        }
         let (idx, root) = g.tree.insert(commitment)?;
         let root_be = root.to_be_bytes();
         g.root_history.push_root(root_be);
@@ -1162,6 +1501,10 @@ impl PrivacyEdgeState {
             mlkem768_ct_hex: String::new(),
             nonce_hex: hex::encode(note.nonce),
             ciphertext_hex: hex::encode(note.ciphertext),
+            provisional: false,
+            alternates: Vec::new(),
+            crowded: false,
+            settled_slot: None,
         });
         Some((idx, root_be))
     }
@@ -1172,9 +1515,6 @@ impl PrivacyEdgeState {
         note: &HybridEncryptedNotePayload,
     ) -> Option<(u64, [u8; 32])> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.notes.len() >= MAX_STORED_NOTES {
-            return None;
-        }
         let (idx, root) = g.tree.insert(commitment)?;
         let root_be = root.to_be_bytes();
         g.root_history.push_root(root_be);
@@ -1186,6 +1526,10 @@ impl PrivacyEdgeState {
             mlkem768_ct_hex: hex::encode(note.mlkem_ct),
             nonce_hex: hex::encode(note.nonce),
             ciphertext_hex: hex::encode(note.ciphertext),
+            provisional: false,
+            alternates: Vec::new(),
+            crowded: false,
+            settled_slot: None,
         });
         Some((idx, root_be))
     }
@@ -1225,37 +1569,6 @@ impl PrivacyEdgeState {
         g.l1_tx_signatures.clone()
     }
 
-    /// Pull only live slot and `MerkleRootRingBuffer` from Solana L1 (recommended steady-state
-    /// companion to Yellowstone Geyser `ingest_geyser_signed_frame`, avoiding O(N) `getProgramAccounts`).
-    pub async fn sync_roots_only_from_l1(
-        &self,
-        client: &SolanaL1Client,
-    ) -> Result<L1SyncReport, String> {
-        let slot = client.get_slot().await?;
-        let (root_pda, _) = root_buffer_pda(&self.ring_program_id).map_err(|e| e.to_string())?;
-        let mut root_buffer_loaded = false;
-        let loaded_roots = match client.get_account_data(&root_pda).await? {
-            Some(bytes) => {
-                let buf = decode_root_buffer_account(&bytes).map_err(|e| e.to_string())?;
-                root_buffer_loaded = true;
-                Some(buf)
-            }
-            None => None,
-        };
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.current_slot = g.current_slot.max(slot);
-        if let Some(buf) = loaded_roots {
-            g.root_history = buf;
-        }
-        Ok(L1SyncReport {
-            slot,
-            root_buffer_loaded,
-            nullifiers_synced: 0,
-            transactions_indexed: 0,
-            caught_up: false,
-        })
-    }
-
     /// Bring this PoP up to date with L1: index new ring transactions into the commitment tree,
     /// then refresh slot, root history and spent nullifiers.
     pub async fn sync_from_l1_once(&self, client: &SolanaL1Client) -> Result<L1SyncReport, String> {
@@ -1265,16 +1578,39 @@ impl PrivacyEdgeState {
         let (root_pda, _) = root_buffer_pda(&self.ring_program_id).map_err(|e| e.to_string())?;
         let index_tree = self.strict_l1_confirmed_tree.load(Ordering::Relaxed);
 
-        let (cursor, listed_until, backing_off) = {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let backing_off = g.l1_cursor.is_none() && slot < g.l1_rebuild_not_before;
-            (g.l1_cursor.clone(), g.l1_listed_until.clone(), backing_off)
+        // How many leaves there must be. The listing alone cannot tell that something is missing
+        // from it, e.g. because the node has pruned old transactions or indexes them late.
+        let ring_pda = ring_state_pda(&self.ring_program_id)
+            .map_err(|e| e.to_string())?
+            .0;
+        let expected_leaves = if index_tree {
+            match client.get_account_data(&ring_pda, slot).await? {
+                Some(ring) => {
+                    decode_ring_state_account(&ring)
+                        .map_err(|e| e.to_string())?
+                        .next_leaf_index
+                }
+                None => 0,
+            }
+        } else {
+            0
         };
-        // After a mismatch, wait before listing everything again: that is the expensive part.
-        let index_tree = index_tree && !backing_off;
+
+        let (cursor, listed_until) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // After a mismatch, wait before listing everything again: that is the expensive part.
+            // Until then the slot stands still, so nobody trusts this PoP with a conclusion.
+            if index_tree && g.l1_cursor.is_none() && slot < g.l1_rebuild_not_before {
+                return Err(format!(
+                    "waiting until slot {} before rebuilding the commitment tree from L1",
+                    g.l1_rebuild_not_before
+                ));
+            }
+            (g.l1_cursor.clone(), g.l1_listed_until.clone())
+        };
         let listed = if index_tree {
             client
-                .get_signatures_since(&root_pda, listed_until.as_deref())
+                .get_signatures_since(&root_pda, listed_until.as_deref(), slot)
                 .await?
         } else {
             Vec::new()
@@ -1287,81 +1623,132 @@ impl PrivacyEdgeState {
             if let Some(last) = listed.last() {
                 g.l1_listed_until = Some(last.signature.clone());
             }
-            g.l1_backlog.extend(listed);
+            g.l1_backlog
+                .extend(listed.into_iter().filter(|s| !s.failed));
+            // Anybody can mention the ring's accounts in a transaction. With every leaf in place,
+            // whatever else was listed up to `slot` is no transfer and need not be fetched.
+            let leaves = g.tree.next_index();
+            if leaves == expected_leaves && (cursor.is_some() || leaves == 0) {
+                g.l1_backlog.retain(|s| s.slot > slot);
+            }
+            // Only up to `slot`: the root history read below is at least that recent, but it may
+            // come from a node that has not seen what is newer.
+            let ready = g.l1_backlog.partition_point(|s| s.slot <= slot);
             // Never split a slot between rounds: ordering inside a slot is checked per batch.
-            let mut take = g.l1_backlog.len().min(MAX_L1_TXS_PER_SYNC);
-            while take > 0
-                && take < g.l1_backlog.len()
-                && g.l1_backlog[take].slot == g.l1_backlog[take - 1].slot
+            let mut take = ready.min(MAX_L1_TXS_PER_SYNC);
+            while take > 0 && take < ready && g.l1_backlog[take].slot == g.l1_backlog[take - 1].slot
             {
                 take += 1;
             }
             g.l1_backlog.iter().take(take).cloned().collect::<Vec<_>>()
         };
-        let mut txs = Vec::with_capacity(new_sigs.len());
-        for sig in &new_sigs {
-            let effects = client
-                .get_ring_transaction(&sig.signature, &self.ring_program_id)
-                .await?;
-            txs.extend(effects.into_iter().map(|fx| (sig.slot, fx)));
-        }
+        let txs: Vec<SettledTransact> = client
+            .get_ring_transactions(&new_sigs, &self.ring_program_id)
+            .await?
+            .into_iter()
+            .flat_map(|(slot, tx)| {
+                let fee_payer = tx.fee_payer;
+                tx.transacts
+                    .into_iter()
+                    .map(move |effects| SettledTransact {
+                        slot,
+                        fee_payer,
+                        effects,
+                    })
+            })
+            .collect();
         // Read the root buffer after listing: it then covers every transaction listed above.
-        let loaded_roots = match client.get_account_data(&root_pda).await? {
+        let loaded_roots = match client.get_account_data(&root_pda, slot).await? {
             Some(bytes) => Some(decode_root_buffer_account(&bytes).map_err(|e| e.to_string())?),
             None => None,
         };
-        let nullifiers = client.get_program_nullifiers(&self.ring_program_id).await?;
+        // The index yields spent nullifiers too. Listing all of them grows without bound, so that is
+        // only the fallback for when there is no index.
+        let nullifiers = if index_tree {
+            Vec::new()
+        } else {
+            client
+                .get_program_nullifiers(&self.ring_program_id, slot)
+                .await?
+        };
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if g.l1_backlog.front().map(|s| &s.signature) != new_sigs.first().map(|s| &s.signature) {
             return Err("L1 index changed during sync".to_string());
         }
-        let caught_up = g.l1_backlog.len() == new_sigs.len();
+        let caught_up = g
+            .l1_backlog
+            .get(new_sigs.len())
+            .is_none_or(|next| next.slot > slot);
         let mut transactions_indexed = txs.len();
-        // An indexing failure is reported, but slot, roots and spent nullifiers are still applied:
-        // they come from separate queries and keep double-spend filtering current.
         let mut index_error = None;
-        if !txs.is_empty() {
+        // The slot up to which every transfer is known to be in the tree.
+        let mut complete_to = None;
+        if index_tree {
             let known: HashSet<[u8; 32]> =
                 loaded_roots.iter().flat_map(|b| b.recent_roots()).collect();
-            let base = if cursor.is_none() {
-                MerkleFrontier::empty()
+            let (base, base_leaves) = if cursor.is_none() {
+                (MerkleFrontier::empty(), 0)
             } else {
-                g.tree.frontier()
+                (g.tree.frontier(), g.tree.next_index())
             };
+            let leaves = base_leaves + (txs.len() * DEFAULT_N_OUT) as u64;
+            let nothing_new = txs.is_empty();
             let (ordered, end) = order_by_onchain_roots(base, txs, &known)?;
+            let root_known = known.contains(&end.root().to_be_bytes()) || leaves == 0;
             // While catching up, intermediate roots may have left the 1024-entry history already.
-            let mismatch = caught_up && !known.contains(&end.root().to_be_bytes());
-            if mismatch {
+            let short = caught_up && leaves < expected_leaves;
+            let wrong = caught_up && !root_known && !(short && nothing_new);
+            // The node may list transfers a little late, so give it a moment.
+            g.l1_checkpoints.push_back((slot, expected_leaves));
+            let overdue = |&(at, n): &(u64, u64)| leaves < n && slot >= at + REBUILD_BACKOFF_SLOTS;
+            let missing = caught_up && g.l1_checkpoints.front().is_some_and(overdue);
+            if wrong || missing {
                 // Missed or rolled-back transactions. Rebuild from the first one next round
                 // rather than serve Merkle paths the program would reject.
                 g.l1_cursor = None;
                 g.l1_backlog.clear();
                 g.l1_listed_until = None;
                 g.l1_caught_up = false;
+                g.l1_checkpoints.clear();
                 g.l1_mismatches = g.l1_mismatches.saturating_add(1);
                 let backoff = REBUILD_BACKOFF_SLOTS << (g.l1_mismatches - 1).min(6);
                 g.l1_rebuild_not_before = slot.saturating_add(backoff);
+                let problem = if missing {
+                    format!(
+                        "the RPC node lists {leaves} of {expected_leaves} leaves; it must keep all \
+                         transactions of the ring"
+                    )
+                } else {
+                    "indexed commitments do not match the on-chain root".to_string()
+                };
                 index_error = Some(format!(
-                    "indexed commitments do not match the on-chain root; rebuilding after slot {}",
+                    "{problem}; rebuilding after slot {}",
                     g.l1_rebuild_not_before
                 ));
                 transactions_indexed = 0;
             } else {
-                if cursor.is_none() {
+                if cursor.is_none() && g.tree.next_index() > 0 {
                     g.reset_tree();
                 }
-                for fx in &ordered {
-                    g.release_pending(&fx.nullifiers[0]);
-                    g.apply_final_transaction(fx);
+                for t in &ordered {
+                    g.apply_settled(t);
+                }
+                if let Some(last) = new_sigs.last() {
+                    g.l1_cursor = Some(last.signature.clone());
+                }
+                g.l1_backlog.drain(..new_sigs.len());
+                if !caught_up {
+                    g.l1_checkpoints.clear();
+                }
+                while let Some(&(at, n)) = g.l1_checkpoints.front() {
+                    if n > leaves {
+                        break;
+                    }
+                    complete_to = Some(at);
+                    g.l1_checkpoints.pop_front();
                 }
             }
-        }
-        if index_error.is_none() {
-            if let Some(last) = new_sigs.last() {
-                g.l1_cursor = Some(last.signature.clone());
-            }
-            g.l1_backlog.drain(..new_sigs.len());
         }
         let root_buffer_loaded = loaded_roots.is_some();
         if let Some(buf) = loaded_roots {
@@ -1371,25 +1758,19 @@ impl PrivacyEdgeState {
         for nf in nullifiers {
             record_spent_nullifier(&mut g, nf);
         }
-        g.current_slot = g.current_slot.max(slot);
-        g.l1_caught_up = index_tree && caught_up && index_error.is_none();
-        if g.l1_caught_up && transactions_indexed > 0 {
-            g.l1_mismatches = 0;
+        g.l1_caught_up = complete_to.is_some();
+        // Wallets conclude from `slot > expiry_slot` and an unspent nullifier that a transfer
+        // failed, so the slot only advances when the nullifiers are complete up to it.
+        if let Some(at) = complete_to.or((!index_tree).then_some(slot)) {
+            g.current_slot = g.current_slot.max(at);
+            Self::release_expired(&mut g, at);
         }
-        // Freeing expired reservations is safe without the index: a transaction that landed has
-        // its nullifiers in the list just applied. Resending needs the index to know it did not.
-        Self::release_expired(&mut g, slot);
-        if g.l1_caught_up {
-            Self::resend_unconfirmed(&mut g, slot);
+        if let Some(at) = complete_to {
+            g.l1_mismatches = 0;
+            Self::resend_unconfirmed(&mut g, at);
         }
         if let Some(e) = index_error {
             return Err(e);
-        }
-        if backing_off {
-            return Err(format!(
-                "waiting until slot {} before rebuilding the commitment tree from L1",
-                g.l1_rebuild_not_before
-            ));
         }
         Ok(L1SyncReport {
             slot,
@@ -1397,7 +1778,117 @@ impl PrivacyEdgeState {
             nullifiers_synced,
             transactions_indexed,
             caught_up,
+            complete: complete_to.is_some(),
         })
+    }
+
+    /// Read encrypted notes that were published on chain. Run after `sync_from_l1_once`.
+    pub async fn sync_note_board(&self, client: &SolanaL1Client) -> Result<usize, String> {
+        let board = note_board_address(&self.ring_program_id).map_err(|e| e.to_string())?;
+        let (listed_until, slot) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.l1_caught_up {
+                return Ok(0);
+            }
+            (g.board_listed_until.clone(), g.current_slot)
+        };
+        let listed = client
+            .get_signatures_since(&board, listed_until.as_deref(), slot)
+            .await?;
+        let batch: Vec<_> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.board_listed_until != listed_until {
+                return Err("note index was reset during sync".to_string());
+            }
+            if let Some(last) = listed.last() {
+                g.board_listed_until = Some(last.signature.clone());
+            }
+            g.board_backlog
+                .extend(listed.into_iter().filter(|s| !s.failed));
+            // Transfers are indexed up to `slot`; notes newer than that may be ahead of theirs.
+            let ready = g.board_backlog.iter().take_while(|s| s.slot <= slot);
+            ready.take(MAX_L1_TXS_PER_SYNC).cloned().collect()
+        };
+        let txs = client
+            .get_ring_transactions(&batch, &self.ring_program_id)
+            .await?;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.board_backlog.front().map(|s| &s.signature) != batch.first().map(|s| &s.signature)
+            && !batch.is_empty()
+        {
+            return Err("note index changed during sync".to_string());
+        }
+        g.board_backlog.drain(..batch.len());
+        let mut bundles = 0;
+        for (_, tx) in &txs {
+            for chunk in &tx.note_chunks {
+                if let Some(bundle) = g.board_bundles.push(&tx.fee_payer, chunk) {
+                    g.apply_bundle(&tx.fee_payer, &bundle);
+                    bundles += 1;
+                }
+            }
+        }
+        g.board_caught_up = g.board_backlog.front().is_none_or(|s| s.slot > slot);
+        drop(g);
+        self.compact_note_journal(JOURNAL_SLACK_LINES)?;
+        Ok(bundles)
+    }
+
+    /// Publish encrypted notes of settled transfers that are not on chain yet. Returns the number
+    /// of transactions sent.
+    pub async fn publish_notes_to_l1(
+        &self,
+        client: &SolanaL1Client,
+        relayer_key: &SigningKey,
+    ) -> Result<usize, String> {
+        if !self.publish_notes.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let due: Vec<NoteBundle> = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = g.current_slot;
+            let (relayer, board_caught_up) = (g.relayer, g.board_caught_up);
+            // What was settled before a restart may be published already: read the board first.
+            let is_due = |t: &TransferNotes| {
+                !t.published
+                    && (t.sent_here || (board_caught_up && relayer == Some(t.fee_payer)))
+                    && t.publish_sent
+                        .is_none_or(|at| slot >= at.saturating_add(PUBLISH_NOTES_RETRY_SLOTS))
+            };
+            let due: Vec<NoteBundle> = g
+                .transfers
+                .iter()
+                .filter(|(_, t)| is_due(t))
+                .filter_map(|(key, t)| g.bundle_of(key, t.first_leaf))
+                .take(MAX_PUBLISH_PER_ROUND)
+                .collect();
+            for b in &due {
+                if let Some(t) = g.transfers.get_mut(&b.first_nullifier) {
+                    t.publish_sent = Some(slot);
+                }
+            }
+            due
+        };
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let blockhash = client.get_latest_blockhash().await?;
+        let mut sent = 0;
+        for bundle in &due {
+            let wires = build_publish_notes_solana_txs(
+                relayer_key,
+                blockhash,
+                self.ring_program_id,
+                bundle,
+                self.l1_config.compute_unit_price_micro_lamports,
+            )
+            .map_err(|e| e.to_string())?;
+            for wire in wires {
+                client.send_transaction(&wire).await?;
+                sent += 1;
+            }
+        }
+        Ok(sent)
     }
 
     /// Free reservations of transactions that can no longer land.
@@ -1489,16 +1980,26 @@ impl PrivacyEdgeState {
                     continue;
                 }
                 let leaf = n.leaf_index;
-                let note = StagedEncryptedNote {
-                    commitment_hex: n.commitment_hex,
-                    note_version: n.note_version,
-                    epk_hex: n.epk_hex,
-                    mlkem768_ct_hex: n.mlkem768_ct_hex,
-                    nonce_hex: n.nonce_hex,
-                    ciphertext_hex: n.ciphertext_hex,
+                let first = slot.is_unknown();
+                // Peers cannot tell garbage from genuine notes either.
+                slot.provisional |= first;
+                let from = if n.provisional {
+                    Source::Anybody
+                } else {
+                    Source::Vouched
                 };
-                slot.fill_from(note.clone());
-                g.missing_notes.remove(&leaf);
+                slot.offer(n.ciphertext(), from);
+                for c in n.alternates.iter().take(MAX_ALTERNATE_CIPHERTEXTS) {
+                    slot.offer(c.clone(), Source::Anybody);
+                }
+                if !n.provisional {
+                    g.missing_notes.remove(&leaf);
+                }
+                if !first {
+                    continue;
+                }
+                let ciphertext = n.ciphertext();
+                let note = StagedEncryptedNote::new(n.commitment_hex, ciphertext, no_expiry());
                 accepted.push(note);
             }
         }
@@ -1511,7 +2012,13 @@ impl PrivacyEdgeState {
     }
 
     /// Ingest live Yellowstone Geyser account updates directly from Pipe `StreamRouter` `SignedFrame`s.
+    ///
+    /// Ignored when L1 decides what is spent: frames do not say whether their slot is final, and a
+    /// nullifier recorded from a slot that is rolled back would mark a note as spent forever.
     pub fn ingest_geyser_signed_frame(&self, frame: &SignedFrame) -> bool {
+        if self.strict_l1_confirmed_tree.load(Ordering::Relaxed) {
+            return false;
+        }
         let Some(update) = parse_geyser_privacy_update(frame, &self.ring_program_id) else {
             return false;
         };
@@ -1703,42 +2210,14 @@ impl PrivacyEdgeState {
                     }
                 },
             }
-            let anchor_wire = {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let anchor = self.anchor_notes_on_l1.load(Ordering::Relaxed);
-                let wire = match g.pending_txs.get(&key).map(|t| &t.anchor) {
-                    Some(AnchorPayload::V2(digests)) if anchor => {
-                        Some(build_note_digests_anchor_solana_tx(
-                            relayer_key,
-                            blockhash,
-                            self.ring_program_id,
-                            &ix.tx_binding_hash,
-                            digests,
-                        ))
-                    }
-                    Some(AnchorPayload::V1(notes)) if anchor => Some(build_notes_anchor_solana_tx(
-                        relayer_key,
-                        blockhash,
-                        self.ring_program_id,
-                        &ix.tx_binding_hash,
-                        notes,
-                    )),
-                    _ => None,
-                };
-                if self.strict_l1_confirmed_tree.load(Ordering::Relaxed) {
-                    if let Some(t) = g.pending_txs.get_mut(&key) {
-                        t.sent = Some((current_slot, env.clone()));
-                    }
-                } else {
-                    g.release_pending(&key);
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if self.strict_l1_confirmed_tree.load(Ordering::Relaxed) {
+                if let Some(t) = g.pending_txs.get_mut(&key) {
+                    t.sent = Some((current_slot, env.clone()));
+                    t.first_sent.get_or_insert(current_slot);
                 }
-                wire
-            };
-            // Anchoring only improves availability; its failure must not affect other envelopes.
-            if let Some(Ok(wire)) = anchor_wire {
-                if let Ok(sig) = client.send_transaction(&wire).await {
-                    sigs.push(sig);
-                }
+            } else {
+                g.release_pending(&key);
             }
         }
         if !sigs.is_empty() {
@@ -1834,7 +2313,11 @@ impl PrivacyEdgeState {
             for offset in 0..NOTE_SYNC_BUCKET_SIZE {
                 let idx = start + offset;
                 if let Some(note) = g.notes.get(idx) {
-                    out.push(note.clone());
+                    let mut note = note.clone();
+                    let recent =
+                        |at: u64| at.saturating_add(RECENT_TRANSFER_SLOTS) > g.current_slot;
+                    note.provisional |= note.crowded || note.settled_slot.is_some_and(recent);
+                    out.push(note);
                 } else {
                     out.push(unknown_note(idx as u64, "00".repeat(32)));
                 }
@@ -1953,8 +2436,8 @@ impl PrivacyEdgeState {
         let v2 = PaddedProofEnvelopeV2::from_bytes(raw_env)
             .and_then(|env| env.unpack().ok().map(|(ix, notes)| (env, ix, notes)));
         let ix = match (&v1, &v2) {
-            (Some((_, ix, _)), _) => Some(ix.clone()),
-            (_, Some((_, ix, _))) => Some(ix.clone()),
+            (Some((_, ix, _)), _) => Some(*ix),
+            (_, Some((_, ix, _))) => Some(*ix),
             _ => None,
         };
         let is_shield = ix
@@ -1976,8 +2459,25 @@ impl PrivacyEdgeState {
                 "this PoP has no L1 relayer and cannot act as exit".to_string(),
             ));
         }
+        // Whatever this PoP settles has to pay for it, including a "deposit" of nothing. It never
+        // settles real deposits unless told to fund them.
+        let pays_out = |ix: &&pipe_privacy_ring::state::ShieldedTransferInstruction| {
+            is_shield != Some(true) || ix.public_delta_amount == [0u8; 32]
+        };
+        if let Some(ix) = ix.as_ref().filter(pays_out) {
+            self.check_relayer_fee(ix)
+                .map_err(|e| (StatusCode::BAD_REQUEST, 402, e))?;
+        }
         let (root_history, used, current_slot) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // Before anything is written to disk; checked again below.
+            if l1_final && g.pending_txs.len() >= MAX_PENDING_TRANSACTIONS {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    503,
+                    "too many transactions are waiting for L1 confirmation".to_string(),
+                ));
+            }
             let used: Vec<[u8; 32]> = ix
                 .iter()
                 .flat_map(|ix| ix.nullifiers)
@@ -1996,8 +2496,12 @@ impl PrivacyEdgeState {
                 };
                 (StatusCode::BAD_REQUEST, code, e.to_string())
             })?;
+        let expiry_slot = ix
+            .as_ref()
+            .and_then(|ix| Fr::from_be_bytes_canonical(&ix.expiry_slot)?.to_u64_checked());
         let staged = |i: usize, cm: &[u8; 32]| -> Option<StagedEncryptedNote> {
             let commitment_hex = hex::encode(cm);
+            let expiry_slot = expiry_slot.unwrap_or(0);
             if let Some((_, _, notes)) = &v1 {
                 let n = &notes[i];
                 return Some(StagedEncryptedNote {
@@ -2007,6 +2511,7 @@ impl PrivacyEdgeState {
                     mlkem768_ct_hex: String::new(),
                     nonce_hex: hex::encode(n.nonce),
                     ciphertext_hex: hex::encode(n.ciphertext),
+                    expiry_slot,
                 });
             }
             let n = &v2.as_ref()?.2[i];
@@ -2017,6 +2522,7 @@ impl PrivacyEdgeState {
                 mlkem768_ct_hex: hex::encode(n.mlkem_ct),
                 nonce_hex: hex::encode(n.nonce),
                 ciphertext_hex: hex::encode(n.ciphertext),
+                expiry_slot,
             })
         };
         let mut batch_window_ms = 0u64;
@@ -2027,32 +2533,25 @@ impl PrivacyEdgeState {
                 .enumerate()
                 .filter_map(|(i, cm)| staged(i, cm))
                 .collect();
-            let (l1_env, anchor) = match (v1, v2) {
-                (Some((env, _, notes)), _) => {
-                    let raw = core::array::from_fn(|i| notes[i].to_bytes());
-                    (env, AnchorPayload::V1(Box::new(raw)))
-                }
-                (None, Some((env2, ix, notes))) => {
+            let l1_env = match (v1, v2) {
+                (Some((env, _, _)), _) => env,
+                (None, Some((env2, ix, _))) => {
                     let dummy_notes = [EncryptedNotePayload {
                         epk: [0u8; 32],
                         nonce: [0u8; 12],
                         ciphertext: [0u8; pipe_privacy_ring::encryption::NOTE_CIPHERTEXT_LEN],
                     }; DEFAULT_N_OUT];
-                    let l1_env = PaddedProofEnvelope::pack_with_l1_meta(
+                    PaddedProofEnvelope::pack_with_l1_meta(
                         &ix,
                         &dummy_notes,
                         env2.unshield_recipient_pubkey(),
                         env2.public_delta_mint(),
                         env2.token_program(),
-                    );
-                    let digests = core::array::from_fn(|i| notes[i].digest());
-                    (l1_env, AnchorPayload::V2(digests))
+                    )
                 }
                 (None, None) => unreachable!("ix comes from v1 or v2"),
             };
-            let expiry_slot = Fr::from_be_bytes_canonical(&ix.expiry_slot)
-                .and_then(|f| f.to_u64_checked())
-                .unwrap_or(0);
+            let expiry_slot = expiry_slot.unwrap_or(0);
             if l1_final
                 && current_slot > 0
                 && expiry_slot > current_slot.saturating_add(MAX_ACCEPT_EXPIRY_HORIZON_SLOTS)
@@ -2077,8 +2576,12 @@ impl PrivacyEdgeState {
                 || self.allow_relayer_funded_shields.load(Ordering::Relaxed);
             // Ciphertexts must be durable before the sender is told the envelope was accepted.
             // (Done before taking the lock: a duplicate journal line is harmless.)
-            self.journal_notes(&notes)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, 500, e))?;
+            // The depositor publishes the notes of a deposit that is not settled here, and proofs for
+            // deposits that never happen are free, so those must not fill the disk.
+            if settles_here {
+                self.journal_notes(&notes)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, 500, e))?;
+            }
 
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // Re-check under the lock: a twin may have been accepted during proof verification.
@@ -2098,23 +2601,24 @@ impl PrivacyEdgeState {
                 ));
             }
             for n in notes {
-                g.stage_note(n);
+                if l1_final && settles_here {
+                    g.remember_note(n);
+                } else {
+                    g.stage_note(n);
+                }
             }
             if l1_final && settles_here {
                 g.pending_nullifiers.extend(ix.nullifiers);
             }
-            // In local mode the entry only carries the anchor payload to the next flush.
-            if (l1_final && settles_here)
-                || (!l1_final && g.pending_txs.len() < MAX_PENDING_TRANSACTIONS)
-            {
+            if l1_final && settles_here {
                 g.pending_txs.insert(
                     ix.nullifiers[0],
                     PendingTransaction {
                         nullifiers: ix.nullifiers,
                         expiry_slot,
-                        anchor,
                         attempts: 0,
                         sent: None,
+                        first_sent: None,
                     },
                 );
             }
@@ -2137,6 +2641,27 @@ impl PrivacyEdgeState {
             outcome.sbpf_cu_used,
             batch_window_ms,
         ))
+    }
+
+    fn check_relayer_fee(
+        &self,
+        ix: &pipe_privacy_ring::state::ShieldedTransferInstruction,
+    ) -> Result<(), String> {
+        let minimum = &self.l1_config.min_relayer_fees;
+        if minimum.is_empty() {
+            return Ok(());
+        }
+        let paid = Fr::from_be_bytes_canonical(&ix.relayer_fee)
+            .and_then(|f| f.to_u64_checked())
+            .unwrap_or(0);
+        let enough = minimum.iter().any(|(mint, atoms)| {
+            mint_to_asset_fr(mint).to_be_bytes() == ix.public_delta_asset && paid >= *atoms
+        });
+        if enough {
+            Ok(())
+        } else {
+            Err("the relayer fee is below this PoP's minimum".to_string())
+        }
     }
 
     /// Whether an exit envelope accepted here can reach L1. Always true in local development.
@@ -2590,6 +3115,32 @@ mod settlement_tests {
         f.root().to_be_bytes()
     }
 
+    fn is_ring_state(call: &serde_json::Value) -> bool {
+        let ring = ring_state_pda(&PROGRAM).unwrap().0;
+        call["params"][0].as_str() == Some(&bs58::encode(ring).into_string())
+    }
+
+    /// `getAccountInfo` of a ring in which `transfers` transfers have happened.
+    fn ring_state_json(transfers: usize) -> serde_json::Value {
+        use pipe_privacy_ring::state::{RingState, DISCRIMINATOR_RING_STATE};
+        let state = RingState {
+            discriminator: DISCRIMINATOR_RING_STATE,
+            next_leaf_index: (transfers * DEFAULT_N_OUT) as u64,
+            ..RingState::default()
+        };
+        let mut data = vec![0u8; RingState::SERIALIZED_LEN];
+        state.write_to_slice(&mut data).unwrap();
+        serde_json::json!({"value": {"data": [BASE64_STD.encode(data), "base64"]}})
+    }
+
+    fn at(slot: u64, effects: TransactEffects) -> SettledTransact {
+        SettledTransact {
+            slot,
+            fee_payer: [3; 32],
+            effects,
+        }
+    }
+
     #[test]
     fn same_slot_transactions_follow_the_onchain_roots() {
         let (a, b, c) = (fx(1), fx(2), fx(3));
@@ -2602,20 +3153,20 @@ mod settlement_tests {
         .into();
         let (ordered, end) = order_by_onchain_roots(
             MerkleFrontier::empty(),
-            vec![(5, a), (5, b), (6, c)],
+            vec![at(5, a), at(5, b), at(6, c)],
             &known,
         )
         .unwrap();
-        assert_eq!(ordered, vec![b, a, c]);
+        assert_eq!(ordered, vec![at(5, b), at(5, a), at(6, c)]);
         assert_eq!(end.root().to_be_bytes(), root_after(&[b, a, c]));
         // Without matching roots the RPC order is kept, and the caller sees the mismatch.
         let (ordered, end) = order_by_onchain_roots(
             MerkleFrontier::empty(),
-            vec![(5, a), (5, b)],
+            vec![at(5, a), at(5, b)],
             &HashSet::new(),
         )
         .unwrap();
-        assert_eq!(ordered, vec![a, b]);
+        assert_eq!(ordered, vec![at(5, a), at(5, b)]);
         assert!(!known.contains(&end.root().to_be_bytes()));
     }
 
@@ -2639,6 +3190,7 @@ mod settlement_tests {
             mlkem768_ct_hex: String::new(),
             nonce_hex: "22".repeat(12),
             ciphertext_hex: "33".repeat(8),
+            expiry_slot: 100,
         });
         assert_eq!(inner.apply_final_transaction(&t), DEFAULT_N_OUT);
         assert_eq!(inner.notes.len(), DEFAULT_N_OUT);
@@ -2664,7 +3216,17 @@ mod settlement_tests {
 
     /// L1 JSON (`getTransaction`, encoding `json`) of a real `Transact` transaction with `fx`.
     fn ring_tx_json(fx: &TransactEffects, program: [u8; 32]) -> serde_json::Value {
-        let ix = pipe_privacy_ring::state::ShieldedTransferInstruction {
+        let payer = SigningKey::from_bytes(&[3; 32]);
+        let ix = ring_tx_ix(fx);
+        let wire = pipe_privacy_ring::solana_l1::build_transact_solana_tx(
+            &payer, [2; 32], program, [0; 32], 1_400_000, 0, &ix,
+        )
+        .unwrap();
+        tx_json(&wire)
+    }
+
+    fn ring_tx_ix(fx: &TransactEffects) -> pipe_privacy_ring::state::ShieldedTransferInstruction {
+        pipe_privacy_ring::state::ShieldedTransferInstruction {
             proof: pipe_privacy_ring::state::Groth16ProofBytes {
                 a: [0; 64],
                 b: [0; 128],
@@ -2682,25 +3244,7 @@ mod settlement_tests {
             unshield_recipient_hash: [0; 32],
             expiry_slot: [0; 32],
             is_shield: [0; 32],
-        };
-        let payer = SigningKey::from_bytes(&[3; 32]);
-        let wire = pipe_privacy_ring::solana_l1::build_transact_solana_tx(
-            &payer, [2; 32], program, [0; 32], 1_400_000, 0, &ix,
-        )
-        .unwrap();
-        let tx = pipe_privacy_ring::solana_l1::decode_legacy_solana_tx(&wire).unwrap();
-        let b58 = |k: &[u8]| bs58::encode(k).into_string();
-        serde_json::json!({
-            "meta": { "err": null, "innerInstructions": [] },
-            "transaction": { "message": {
-                "accountKeys": tx.account_keys.iter().map(|k| b58(k)).collect::<Vec<_>>(),
-                "instructions": tx.instructions.iter().map(|ix| serde_json::json!({
-                    "programIdIndex": ix.program_id_index,
-                    "accounts": ix.accounts,
-                    "data": b58(&ix.data),
-                })).collect::<Vec<_>>(),
-            } }
-        })
+        }
     }
 
     #[tokio::test]
@@ -2741,6 +3285,7 @@ mod settlement_tests {
                     }
                     "getSignaturesForAddress" => serde_json::json!([]),
                     "getTransaction" => txs[v["params"][0].as_str().unwrap()].clone(),
+                    "getAccountInfo" if is_ring_state(&v) => ring_state_json(3),
                     "getAccountInfo" => serde_json::json!({"value": {"data": [root_b64, "base64"]}}),
                     "getProgramAccounts" => serde_json::json!([]),
                     m => panic!("unexpected {m}"),
@@ -2769,9 +3314,9 @@ mod settlement_tests {
                 PendingTransaction {
                     nullifiers: a.nullifiers,
                     expiry_slot: 100,
-                    anchor: AnchorPayload::V2([[0; 32]; DEFAULT_N_OUT]),
                     attempts: 0,
                     sent: None,
+                    first_sent: None,
                 },
             );
         }
@@ -2851,6 +3396,7 @@ mod settlement_tests {
                     }
                     "getSignaturesForAddress" => serde_json::json!([]),
                     "getTransaction" => txs[v["params"][0].as_str().unwrap()].clone(),
+                    "getAccountInfo" if is_ring_state(&v) => ring_state_json(n),
                     "getAccountInfo" => {
                         serde_json::json!({"value": {"data": [root_b64, "base64"]}})
                     }
@@ -2909,6 +3455,7 @@ mod settlement_tests {
                         serde_json::json!([{"signature": "A", "slot": 7, "err": null}])
                     }
                     "getTransaction" => tx.clone(),
+                    "getAccountInfo" if is_ring_state(&v) => ring_state_json(1),
                     "getAccountInfo" => {
                         serde_json::json!({"value": {"data": [root_b64, "base64"]}})
                     }
@@ -2939,19 +3486,18 @@ mod settlement_tests {
                 PendingTransaction {
                     nullifiers: old.nullifiers,
                     expiry_slot: 100,
-                    anchor: AnchorPayload::V2([[0; 32]; DEFAULT_N_OUT]),
                     attempts: 0,
                     sent: None,
+                    first_sent: None,
                 },
             );
         }
         let client = crate::privacy_l1::SolanaL1Client::new(server.uri()).unwrap();
         let err = st.sync_from_l1_once(&client).await.unwrap_err();
         assert!(err.contains("do not match"), "{err}");
-        assert!(
-            !st.is_nullifier_pending(&old.nullifiers[0]),
-            "expired reservation is freed"
-        );
+        // Without the index it is unknown which nullifiers are spent, so nothing is concluded yet.
+        assert!(st.is_nullifier_pending(&old.nullifiers[0]));
+        assert_ne!(st.inner.lock().unwrap().current_slot, 500);
         assert_eq!(
             st.inner.lock().unwrap().notes.len(),
             0,
@@ -2959,12 +3505,555 @@ mod settlement_tests {
         );
         let err = st.sync_from_l1_once(&client).await.unwrap_err();
         assert!(err.contains("waiting"), "{err}");
-        // Backing off means not listing the whole chain again.
+        // Backing off means not listing the whole chain again, and concluding nothing.
         assert_eq!(listings.load(Ordering::SeqCst), 1);
+        assert!(st.is_nullifier_pending(&old.nullifiers[0]));
         let g = st.inner.lock().unwrap();
         assert_eq!(g.l1_rebuild_not_before, 500 + REBUILD_BACKOFF_SLOTS);
-        // Slot and root history are still kept current while indexing is failing.
-        assert_eq!(g.current_slot, 500);
-        assert!(g.root_history.contains_root(&[9; 32]));
+        assert_ne!(g.current_slot, 500);
+    }
+
+    /// A chain of transfers and published notes behind a mock RPC node.
+    #[derive(Default)]
+    struct MockChain {
+        slot: u64,
+        ring: Vec<(String, u64, serde_json::Value)>,
+        board: Vec<(String, u64, serde_json::Value)>,
+        effects: Vec<TransactEffects>,
+        /// Signatures the node leaves out of its listing.
+        omit: HashSet<String>,
+        sent: Vec<Vec<u8>>,
+        /// Every request fails while set.
+        down: bool,
+        commitments_asked: HashSet<String>,
+        fetched: usize,
+    }
+
+    const PROGRAM: [u8; 32] = [0x50; 32];
+
+    impl MockChain {
+        fn transfer(&mut self, effects: TransactEffects) {
+            self.slot += 1;
+            let sig = format!("T{}", self.ring.len());
+            self.ring
+                .push((sig, self.slot, ring_tx_json(&effects, PROGRAM)));
+            self.effects.push(effects);
+        }
+
+        fn publish(&mut self, payer: &SigningKey, bundle: &NoteBundle) {
+            let txs = build_publish_notes_solana_txs(payer, [2; 32], PROGRAM, bundle, 0).unwrap();
+            for wire in txs {
+                self.land(&wire);
+            }
+        }
+
+        /// A transaction that mentions the ring but does nothing to it.
+        fn spam(&mut self, failed: bool) {
+            self.slot += 1;
+            let mut tx = tx_json(&{
+                let payer = SigningKey::from_bytes(&[4; 32]);
+                let garbage = bundle(&fx(9), 0xEE);
+                build_publish_notes_solana_txs(&payer, [2; 32], [0x51; 32], &garbage, 0).unwrap()[0]
+                    .clone()
+            });
+            if failed {
+                tx["meta"]["err"] = serde_json::json!("Failed");
+            }
+            self.ring
+                .push((format!("S{}", self.ring.len()), self.slot, tx));
+        }
+
+        /// Include a `PublishNotes` transaction.
+        fn land(&mut self, wire: &[u8]) {
+            self.slot += 1;
+            let sig = format!("P{}", self.board.len());
+            self.board.push((sig, self.slot, tx_json(wire)));
+        }
+
+        fn answer(&mut self, v: &serde_json::Value) -> serde_json::Value {
+            let params = &v["params"];
+            let list = |txs: &[(String, u64, serde_json::Value)], omit: &HashSet<String>| {
+                let until = params[1]["until"].as_str();
+                let page: Vec<_> = txs
+                    .iter()
+                    .rev()
+                    .take_while(|t| Some(t.0.as_str()) != until)
+                    .filter(|t| !omit.contains(&t.0))
+                    .map(|t| {
+                        serde_json::json!({"signature": t.0, "slot": t.1, "err": t.2["meta"]["err"]})
+                    })
+                    .collect();
+                serde_json::json!(page)
+            };
+            let options = if v["method"] == "getSlot" {
+                &params[0]
+            } else {
+                &params[1]
+            };
+            if let Some(c) = options["commitment"].as_str() {
+                self.commitments_asked.insert(c.to_string());
+            }
+            match v["method"].as_str().unwrap() {
+                "getSlot" => serde_json::json!(self.slot),
+                "getSignaturesForAddress" => {
+                    let board = bs58::encode(note_board_address(&PROGRAM).unwrap()).into_string();
+                    if params[0].as_str() == Some(&board) {
+                        list(&self.board, &self.omit)
+                    } else {
+                        list(&self.ring, &self.omit)
+                    }
+                }
+                "getTransaction" => {
+                    self.fetched += 1;
+                    let sig = params[0].as_str().unwrap();
+                    let all = self.ring.iter().chain(&self.board);
+                    all.into_iter().find(|t| t.0 == sig).unwrap().2.clone()
+                }
+                "getAccountInfo" if is_ring_state(v) => ring_state_json(self.effects.len()),
+                "getAccountInfo" => {
+                    let mut roots = vec![0u8; MerkleRootRingBuffer::SERIALIZED_LEN];
+                    let empty = MerkleTree::new().root().to_be_bytes();
+                    MerkleRootRingBuffer::init_in_slice(&mut roots, empty).unwrap();
+                    for n in 1..=self.effects.len() {
+                        let root = root_after(&self.effects[..n]);
+                        MerkleRootRingBuffer::push_root_in_slice(&mut roots, root).unwrap();
+                    }
+                    serde_json::json!({"value": {"data": [BASE64_STD.encode(roots), "base64"]}})
+                }
+                "getLatestBlockhash" => {
+                    let bh = bs58::encode([7u8; 32]).into_string();
+                    serde_json::json!({"value": {"blockhash": bh}})
+                }
+                "sendTransaction" => {
+                    let wire = BASE64_STD.decode(params[0].as_str().unwrap()).unwrap();
+                    self.sent.push(wire);
+                    serde_json::json!("sig")
+                }
+                m => panic!("unexpected {m}"),
+            }
+        }
+
+        async fn serve(self) -> (Arc<Mutex<Self>>, wiremock::MockServer, SolanaL1Client) {
+            use wiremock::{matchers::method, Mock, MockServer, Request, ResponseTemplate};
+            let chain = Arc::new(Mutex::new(self));
+            let state = chain.clone();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(move |req: &Request| {
+                    let mut chain = state.lock().unwrap();
+                    if chain.down {
+                        return ResponseTemplate::new(503);
+                    }
+                    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let result = chain.answer(&v);
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}),
+                    )
+                })
+                .mount(&server)
+                .await;
+            let client = SolanaL1Client::new(server.uri()).unwrap();
+            (chain, server, client)
+        }
+    }
+
+    fn tx_json(wire: &[u8]) -> serde_json::Value {
+        let tx = pipe_privacy_ring::solana_l1::decode_legacy_solana_tx(wire).unwrap();
+        let b58 = |k: &[u8]| bs58::encode(k).into_string();
+        serde_json::json!({
+            "meta": { "err": null, "innerInstructions": [] },
+            "transaction": { "message": {
+                "accountKeys": tx.account_keys.iter().map(|k| b58(k)).collect::<Vec<_>>(),
+                "instructions": tx.instructions.iter().map(|ix| serde_json::json!({
+                    "programIdIndex": ix.program_id_index,
+                    "accounts": ix.accounts,
+                    "data": b58(&ix.data),
+                })).collect::<Vec<_>>(),
+            } }
+        })
+    }
+
+    fn edge() -> PrivacyEdgeState {
+        let st = PrivacyEdgeState::new(
+            PROGRAM,
+            Arc::new(SigningKey::from_bytes(&[9; 32])),
+            "http://127.0.0.1:1".to_string(),
+            pipe_privacy_ring::ceremony::devnet_verifying_key().clone(),
+            true,
+        )
+        .unwrap();
+        st.set_l1_confirmed_only_mode(true);
+        st
+    }
+
+    fn bundle(fx: &TransactEffects, fill: u8) -> NoteBundle {
+        NoteBundle {
+            first_nullifier: fx.nullifiers[0],
+            note_version: 1,
+            bytes: vec![fill; DEFAULT_N_OUT * ENCRYPTED_NOTE_WIRE_LEN],
+        }
+    }
+
+    /// The ciphertexts of `bundle` as this PoP receives them with an envelope.
+    fn staged(fx: &TransactEffects, bundle: &NoteBundle, expiry: u64) -> Vec<StagedEncryptedNote> {
+        (0..DEFAULT_N_OUT)
+            .map(|i| {
+                let note = split_note(bundle, i).unwrap();
+                StagedEncryptedNote::new(hex::encode(fx.out_commitments[i]), note, expiry)
+            })
+            .collect()
+    }
+
+    /// As after accepting an envelope and broadcasting it.
+    fn accept(st: &PrivacyEdgeState, fx: &TransactEffects, bundle: &NoteBundle, expiry: u64) {
+        let notes = staged(fx, bundle, expiry);
+        st.journal_notes(&notes).unwrap();
+        let mut g = st.inner.lock().unwrap();
+        notes.into_iter().for_each(|n| g.remember_note(n));
+        g.pending_nullifiers.extend(fx.nullifiers);
+        g.pending_txs.insert(
+            fx.nullifiers[0],
+            PendingTransaction {
+                nullifiers: fx.nullifiers,
+                expiry_slot: expiry,
+                attempts: 0,
+                sent: None,
+                first_sent: Some(1),
+            },
+        );
+    }
+
+    async fn sync(st: &PrivacyEdgeState, client: &SolanaL1Client) {
+        st.sync_from_l1_once(client).await.unwrap();
+        st.sync_note_board(client).await.unwrap();
+    }
+
+    fn served(st: &PrivacyEdgeState, transfer: usize) -> (String, bool) {
+        let g = st.inner.lock().unwrap();
+        let n = &g.notes[transfer * DEFAULT_N_OUT + 1];
+        (n.epk_hex[..2].to_string(), n.provisional)
+    }
+
+    /// First byte of every ciphertext served for a transfer, in order.
+    fn candidates(st: &PrivacyEdgeState, transfer: usize) -> Vec<String> {
+        let g = st.inner.lock().unwrap();
+        let n = &g.notes[transfer * DEFAULT_N_OUT + 1];
+        let all = std::iter::once(n.ciphertext()).chain(n.alternates.iter().cloned());
+        all.map(|c| c.epk_hex[..2].to_string()).collect()
+    }
+
+    /// `ring_tx_json` pays with this key.
+    fn relayer() -> SigningKey {
+        SigningKey::from_bytes(&[3; 32])
+    }
+
+    #[tokio::test]
+    async fn garbage_notes_never_displace_genuine_ones() {
+        let stranger = SigningKey::from_bytes(&[4; 32]);
+        let (a, b) = (fx(1), fx(2));
+        let mut chain = MockChain::default();
+        chain.transfer(a);
+        chain.transfer(b);
+        chain.publish(&stranger, &bundle(&a, 0xEE));
+        chain.publish(&stranger, &bundle(&b, 0xEE));
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        // `b` was broadcast by this PoP, so it knows the real ciphertexts.
+        accept(&st, &b, &bundle(&b, 0x22), 100);
+        // Somebody copied `a` from the chain and sent it here with garbage. It is never broadcast.
+        accept(&st, &a, &bundle(&a, 0xDD), 100);
+        let copied = &a.nullifiers[0];
+        let forget = |t: &mut PendingTransaction| t.first_sent = None;
+        st.inner
+            .lock()
+            .unwrap()
+            .pending_txs
+            .entry(*copied)
+            .and_modify(forget);
+        sync(&st, &client).await;
+        assert_eq!(candidates(&st, 0), ["dd", "ee"]);
+        assert_eq!(candidates(&st, 1), ["22", "ee"]);
+        assert!(served(&st, 0).1 && served(&st, 1).1);
+        // The relayer that paid for `a` publishes the real ones. Later garbage changes nothing.
+        {
+            let mut c = chain.lock().unwrap();
+            c.publish(&relayer(), &bundle(&a, 0x11));
+            c.publish(&stranger, &bundle(&a, 0xEE));
+        }
+        sync(&st, &client).await;
+        assert_eq!(candidates(&st, 0), ["11", "ee", "dd"]);
+        assert_eq!(served(&st, 0), ("11".into(), false));
+
+        // A PoP that starts from nothing finds the same notes, except `b`'s, which are not
+        // published yet. This one then publishes them, and only them, and the new one catches up.
+        let fresh = edge();
+        sync(&fresh, &client).await;
+        assert_eq!(served(&fresh, 0), ("11".into(), false));
+        assert_eq!(served(&fresh, 1), ("ee".into(), true));
+        assert_eq!(fresh.publish_notes_to_l1(&client, &relayer()).await, Ok(0));
+        assert_eq!(st.publish_notes_to_l1(&client, &relayer()).await, Ok(2));
+        assert_eq!(st.publish_notes_to_l1(&client, &relayer()).await, Ok(0));
+        {
+            let mut c = chain.lock().unwrap();
+            for wire in std::mem::take(&mut c.sent) {
+                c.land(&wire);
+            }
+            assert_eq!(
+                c.commitments_asked.iter().collect::<Vec<_>>(),
+                ["finalized"]
+            );
+        }
+        sync(&fresh, &client).await;
+        sync(&st, &client).await;
+        assert_eq!(served(&fresh, 1), ("22".into(), false));
+        let done = |t: &TransferNotes| t.published;
+        assert!(st.inner.lock().unwrap().transfers.values().all(done));
+    }
+
+    #[tokio::test]
+    async fn a_front_runner_cannot_replace_the_genuine_notes() {
+        // Whoever sees the transfer early can pay for it, and so becomes its fee payer.
+        let front_runner = relayer();
+        let a = fx(1);
+        let mut chain = MockChain::default();
+        chain.transfer(a);
+        chain.publish(&front_runner, &bundle(&a, 0xEE));
+        let (chain, _server, client) = chain.serve().await;
+        let (st, other) = (edge(), edge());
+        accept(&st, &a, &bundle(&a, 0x11), 100);
+        sync(&st, &client).await;
+        assert_eq!(candidates(&st, 0), ["11", "ee"]);
+        // The PoP the sender chose still publishes, and others then serve both.
+        let ours = SigningKey::from_bytes(&[5; 32]);
+        assert_eq!(st.publish_notes_to_l1(&client, &ours).await, Ok(2));
+        {
+            let mut c = chain.lock().unwrap();
+            for wire in std::mem::take(&mut c.sent) {
+                c.land(&wire);
+            }
+        }
+        sync(&other, &client).await;
+        assert_eq!(candidates(&other, 0), ["ee", "11"]);
+        // Wallets are told to look again while a transfer is this young.
+        let first = |st: &PrivacyEdgeState| st.build_note_bucket(0).notes[1].provisional;
+        assert!(first(&other));
+        chain.lock().unwrap().slot += RECENT_TRANSFER_SLOTS;
+        sync(&other, &client).await;
+        assert!(!first(&other));
+    }
+
+    #[tokio::test]
+    async fn a_crowded_note_stays_doubtful() {
+        let a = fx(1);
+        let mut chain = MockChain::default();
+        chain.transfer(a);
+        for i in 0..6u8 {
+            let stranger = SigningKey::from_bytes(&[0x40 + i; 32]);
+            chain.publish(&stranger, &bundle(&a, 0xE0 + i));
+        }
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        sync(&st, &client).await;
+        assert_eq!(candidates(&st, 0), ["e0", "e1", "e2", "e3"]);
+        // There is still room for the fee payer's, but another one was dropped.
+        chain.lock().unwrap().publish(&relayer(), &bundle(&a, 0x11));
+        chain.lock().unwrap().slot += RECENT_TRANSFER_SLOTS;
+        sync(&st, &client).await;
+        assert_eq!(candidates(&st, 0), ["11", "e1", "e2", "e3", "e0"]);
+        let note = &st.build_note_bucket(0).notes[1];
+        assert!(note.crowded && note.provisional);
+    }
+
+    #[tokio::test]
+    async fn transfers_newer_than_the_checked_slot_wait() {
+        // Behind a load balancer, one node may list what another has not seen yet.
+        let mut chain = MockChain::default();
+        chain.transfer(fx(1));
+        chain.transfer(fx(2));
+        chain.slot -= 1;
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        let first = st.sync_from_l1_once(&client).await.unwrap();
+        assert!(first.caught_up && !first.complete);
+        assert_eq!(st.current_root(), root_after(&[fx(1)]));
+        chain.lock().unwrap().slot += 1;
+        assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+        assert_eq!(st.current_root(), root_after(&[fx(1), fx(2)]));
+        assert_eq!(st.inner.lock().unwrap().current_slot, 2);
+    }
+
+    #[tokio::test]
+    async fn spam_is_not_fetched_and_a_short_history_is_noticed() {
+        let mut chain = MockChain::default();
+        (0..300).for_each(|_| chain.spam(false));
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+        assert_eq!(chain.lock().unwrap().fetched, 0, "no transfer yet");
+        {
+            let mut c = chain.lock().unwrap();
+            c.transfer(fx(1));
+            (0..20).for_each(|i| c.spam(i % 2 == 0));
+        }
+        assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+        assert_eq!(chain.lock().unwrap().fetched, 11, "not the failed ones");
+        chain.lock().unwrap().spam(false);
+        assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+        assert_eq!(chain.lock().unwrap().fetched, 11);
+
+        // The newest transfer is on chain, but the node does not list it.
+        let before = st.inner.lock().unwrap().current_slot;
+        let newest = {
+            let mut c = chain.lock().unwrap();
+            c.transfer(fx(2));
+            let newest = c.ring.last().unwrap().0.clone();
+            c.omit.insert(newest.clone());
+            newest
+        };
+        let report = st.sync_from_l1_once(&client).await.unwrap();
+        assert!(!report.complete && !st.capability().l1_index_current);
+        assert_eq!(st.inner.lock().unwrap().current_slot, before);
+        // Listed a little later, it is picked up without a rebuild.
+        chain.lock().unwrap().omit.remove(&newest);
+        assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+        assert_eq!(st.current_root(), root_after(&[fx(1), fx(2)]));
+
+        // A node that has pruned everything is not mistaken for an empty ring.
+        let pruned = {
+            let mut c = chain.lock().unwrap();
+            c.omit = c.ring.iter().map(|t| t.0.clone()).collect();
+            edge()
+        };
+        assert!(!pruned.sync_from_l1_once(&client).await.unwrap().complete);
+        assert!(!pruned.capability().l1_index_current);
+        assert_eq!(
+            pruned.inner.lock().unwrap().current_slot,
+            1,
+            "as at the start"
+        );
+        chain.lock().unwrap().slot += REBUILD_BACKOFF_SLOTS;
+        let err = pruned.sync_from_l1_once(&client).await.unwrap_err();
+        assert!(err.contains("lists 0 of 8 leaves"), "{err}");
+    }
+
+    #[test]
+    fn minimum_relayer_fee_is_enforced() {
+        use crate::privacy_l1::parse_min_relayer_fees;
+        let mint = bs58::encode([7u8; 32]).into_string();
+        let fees = parse_min_relayer_fees(&format!("{mint}:25, ")).unwrap();
+        assert_eq!(fees, [([7; 32], 25)]);
+        assert!(parse_min_relayer_fees(&mint).is_err());
+        assert!(parse_min_relayer_fees("abc:5").is_err());
+        let mut st = edge();
+        let data = ring_tx_ix(&fx(1));
+        assert!(st.check_relayer_fee(&data).is_ok(), "no minimum set");
+        st.l1_config.min_relayer_fees = fees;
+        let paying = |mint: [u8; 32], fee: u64| {
+            let mut ix = data;
+            ix.public_delta_asset = mint_to_asset_fr(&mint).to_be_bytes();
+            ix.relayer_fee = Fr::from_u64(fee).to_be_bytes();
+            ix
+        };
+        assert!(st.check_relayer_fee(&data).is_err());
+        assert!(st.check_relayer_fee(&paying([7; 32], 24)).is_err());
+        assert!(st.check_relayer_fee(&paying([8; 32], 99)).is_err());
+        assert!(st.check_relayer_fee(&paying([7; 32], 25)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn journal_keeps_only_what_the_chain_does_not_have() {
+        let dir = std::env::temp_dir().join(format!("pipe-privacy-journal-{}", std::process::id()));
+        let path = dir.join("notes.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let (published, unpublished, failed, waiting) = (fx(1), fx(2), fx(3), fx(4));
+        let mut chain = MockChain {
+            slot: 1_000,
+            ..MockChain::default()
+        };
+        chain.transfer(published);
+        chain.transfer(unpublished);
+        chain.publish(&relayer(), &bundle(&published, 0x11));
+        let (_chain, _server, client) = chain.serve().await;
+        let st = edge();
+        st.set_note_journal_path(path.clone()).unwrap();
+        for (t, fill, expiry) in [
+            (published, 0x11, 2_000),
+            (unpublished, 0x22, 2_000),
+            (failed, 0x33, 500),
+            (waiting, 0x44, 2_000),
+        ] {
+            accept(&st, &t, &bundle(&t, fill), expiry);
+            accept(&st, &t, &bundle(&t, fill), expiry); // sent twice
+        }
+        let lines = || std::fs::read_to_string(&path).unwrap();
+        let count = |raw: &str| raw.lines().filter(|l| !l.is_empty()).count();
+        assert_eq!(count(&lines()), 4 * 2 * DEFAULT_N_OUT);
+        // Not before everything has been read from L1.
+        st.compact_note_journal(0).unwrap();
+        assert_eq!(count(&lines()), 4 * 2 * DEFAULT_N_OUT);
+        sync(&st, &client).await;
+        assert_eq!(
+            count(&lines()),
+            4 * 2 * DEFAULT_N_OUT,
+            "below the threshold"
+        );
+        st.compact_note_journal(0).unwrap();
+        let raw = lines();
+        assert_eq!(count(&raw), 2 * DEFAULT_N_OUT);
+        for (t, kept) in [
+            (published, false),
+            (unpublished, true),
+            (failed, false),
+            (waiting, true),
+        ] {
+            assert_eq!(raw.contains(&hex::encode(t.out_commitments[2])), kept);
+        }
+        // After a restart the kept ciphertexts are served again.
+        let restarted = edge();
+        restarted.set_note_journal_path(path.clone()).unwrap();
+        sync(&restarted, &client).await;
+        assert_eq!(served(&restarted, 0), ("11".into(), false));
+        // Provisional: it cannot know any more that this is the submitted version.
+        assert_eq!(served(&restarted, 1), ("22".into(), true));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn outages_and_gaps_in_rpc_history_are_survived() {
+        let (a, b, c) = (fx(1), fx(2), fx(3));
+        let mut chain = MockChain {
+            slot: 1_000,
+            ..MockChain::default()
+        };
+        chain.transfer(a);
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        sync(&st, &client).await;
+        let root = st.current_root();
+
+        chain.lock().unwrap().down = true;
+        assert!(st.sync_from_l1_once(&client).await.is_err());
+        assert_eq!(st.current_root(), root, "an outage changes nothing");
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.down = false;
+            chain.transfer(b);
+            chain.transfer(c);
+            chain.omit.insert("T1".into());
+        }
+        // The node forgot `b`. Appending `c` alone would give everybody invalid Merkle paths.
+        let err = st.sync_from_l1_once(&client).await.unwrap_err();
+        assert!(err.contains("do not match"), "{err}");
+        assert_eq!(st.current_root(), root);
+        assert!(!st.capability().l1_index_current);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.omit.clear();
+            chain.slot += REBUILD_BACKOFF_SLOTS;
+        }
+        sync(&st, &client).await;
+        assert_eq!(st.current_root(), root_after(&[a, b, c]));
+        assert!(st.capability().l1_index_current);
+        assert!(st.is_nullifier_spent(&b.nullifiers[0]));
     }
 }

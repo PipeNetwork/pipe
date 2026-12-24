@@ -107,6 +107,27 @@
       "type": "integer",
       "minimum": 0
     },
+    "l1_index_current": {
+      "type": "boolean",
+      "description": "The tree served by this PoP is complete up to the finalized slot it reports."
+    },
+    "min_relayer_fees": {
+      "type": "array",
+      "description": "What a transfer has to pay to be settled by this PoP. Empty: any fee.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mint", "atoms"],
+        "properties": {
+          "mint": { "type": "string", "description": "Token mint, base58." },
+          "atoms": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "l1_relay_stuck": {
+      "type": "boolean",
+      "description": "A transaction this PoP broadcast has not settled for much longer than it should."
+    },
     "cpu_hardening": {
       "type": "string",
       "description": "Process-level speculative-execution mitigation status (e.g., linux_ssbd_enabled)."

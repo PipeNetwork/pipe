@@ -49,7 +49,6 @@ pub struct SbfDispatchContext<'a, 'b> {
 pub enum SbfDispatchOutcome {
     Ok,
     Transacted(alloc::boxed::Box<TransactReceipt>),
-    NotesAnchored([u8; 32]),
 }
 
 /// Build an SPL Token / Token-2022 `TransferChecked` instruction payload (`tag=12 || amount_le || decimals`).
@@ -107,6 +106,7 @@ pub fn dispatch_sbf_instruction(
             mint,
             token_program,
             allow_verified_fee_delta,
+            limits,
         } => {
             if !ctx.signer.is_signer || ctx.signer.key != ctx.ring.upgrade_authority {
                 return Err(RingError::UnauthorizedAuthority);
@@ -119,16 +119,41 @@ pub fn dispatch_sbf_instruction(
                 ctx.vault_token_account,
                 ctx.env.mint_extensions,
                 allow_verified_fee_delta != 0,
+                &limits,
                 ctx.bump,
             )?;
             Ok(SbfDispatchOutcome::Ok)
         }
-        PrivacyProgramInstruction::AnchorEncryptedNotes {
-            tx_binding_hash, ..
+        PrivacyProgramInstruction::PublishNotes => Ok(SbfDispatchOutcome::Ok),
+        PrivacyProgramInstruction::SetDepositLimits(limits) => {
+            if !ctx.signer.is_signer || ctx.signer.key != ctx.ring.upgrade_authority {
+                return Err(RingError::UnauthorizedAuthority);
+            }
+            ctx.vault.set_deposit_limits(&limits);
+            Ok(SbfDispatchOutcome::Ok)
         }
-        | PrivacyProgramInstruction::AnchorNoteDigests {
-            tx_binding_hash, ..
-        } => Ok(SbfDispatchOutcome::NotesAnchored(tx_binding_hash)),
+        PrivacyProgramInstruction::SetDepositsPaused(paused) => {
+            if !ctx.signer.is_signer {
+                return Err(RingError::UnauthorizedAuthority);
+            }
+            ctx.vault
+                .set_deposits_paused(&ctx.signer.key, &ctx.ring.upgrade_authority, paused)?;
+            Ok(SbfDispatchOutcome::Ok)
+        }
+        PrivacyProgramInstruction::ProposeAuthority { new_authority } => {
+            if !ctx.signer.is_signer {
+                return Err(RingError::UnauthorizedAuthority);
+            }
+            ctx.ring.propose_authority(&ctx.signer.key, new_authority)?;
+            Ok(SbfDispatchOutcome::Ok)
+        }
+        PrivacyProgramInstruction::AcceptAuthority => {
+            if !ctx.signer.is_signer {
+                return Err(RingError::UnauthorizedAuthority);
+            }
+            ctx.ring.accept_authority(&ctx.signer.key)?;
+            Ok(SbfDispatchOutcome::Ok)
+        }
         PrivacyProgramInstruction::ProposePqVerifier { pq_vk_hash } => {
             if !ctx.signer.is_signer {
                 return Err(RingError::UnauthorizedAuthority);

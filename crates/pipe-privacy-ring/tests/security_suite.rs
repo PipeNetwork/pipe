@@ -25,10 +25,11 @@ use pipe_privacy_ring::{
     },
     r1cs::verify_r1cs_witness,
     sbpf_preverify::EdgeSbpfPreVerifier,
-    solana_l1::{build_notes_anchor_solana_tx, build_transact_solana_tx, SOLANA_WIRE_MAX_BYTES},
+    solana_l1::{build_transact_solana_tx, SOLANA_WIRE_MAX_BYTES},
     state::{
-        derive_nullifier_pda, nullifier_pda_seeds, MerkleRootRingBuffer, NullifierMarker,
-        RingState, Token2022Extension, VaultAccountingState, SHIELDED_TX_INSTRUCTION_BYTES,
+        derive_nullifier_pda, nullifier_pda_seeds, DepositLimits, MerkleRootRingBuffer,
+        NullifierMarker, RingState, Token2022Extension, VaultAccountingState,
+        SHIELDED_TX_INSTRUCTION_BYTES,
     },
     store::{decrypt_pipeenc2, encrypt_pipeenc2, ShieldedWalletState},
     utxo::{
@@ -456,6 +457,16 @@ fn test_08_token_2022_extensions_and_fee_on_transfer_delta_checks() {
         .validate_token2022_extensions(&[Token2022Extension::TransferFeeConfig])
         .is_ok());
 
+    // A vault without limits takes no deposits. A limited one takes them exactly up to the limit.
+    assert_eq!(
+        vault.apply_verified_transfer(true, 1000, 0, 0, 1000),
+        Err(pipe_privacy_ring::RingError::DepositLimitExceeded)
+    );
+    vault.set_deposit_limits(&DepositLimits {
+        max_deposit: 1000,
+        max_total: 100_000,
+        guardian: [0; 32],
+    });
     assert!(vault
         .apply_verified_transfer(true, 1000, 0, 0, 1000)
         .is_ok());
@@ -480,6 +491,68 @@ fn test_08_token_2022_extensions_and_fee_on_transfer_delta_checks() {
         .apply_verified_transfer(false, 400, 10, 1000, 590)
         .is_ok());
     assert_eq!(vault.tracked_balance, 590);
+}
+
+#[test]
+fn test_08b_deposit_limits_pause_and_authority() {
+    use pipe_privacy_ring::RingError::{
+        DepositLimitExceeded, DepositsPaused, UnauthorizedAuthority,
+    };
+    let (authority, guardian, stranger) = ([1; 32], [2; 32], [3; 32]);
+    let mut vault = VaultAccountingState::default();
+    let limits = DepositLimits {
+        max_deposit: 100,
+        max_total: 150,
+        guardian,
+    };
+    vault.set_deposit_limits(&limits);
+    let deposit = |v: &mut VaultAccountingState, amount: u64| {
+        let before = v.tracked_balance;
+        v.apply_verified_transfer(true, amount, 0, before, before + amount)
+    };
+    assert_eq!(deposit(&mut vault, 101), Err(DepositLimitExceeded));
+    assert_eq!(deposit(&mut vault, 100), Ok(()));
+    assert_eq!(deposit(&mut vault, 51), Err(DepositLimitExceeded));
+    assert_eq!(deposit(&mut vault, 50), Ok(()));
+
+    let pause = |v: &mut VaultAccountingState, who: [u8; 32], on: bool| {
+        v.set_deposits_paused(&who, &authority, on)
+    };
+    assert_eq!(
+        pause(&mut vault, stranger, true),
+        Err(UnauthorizedAuthority)
+    );
+    assert_eq!(pause(&mut vault, guardian, true), Ok(()));
+    assert_eq!(
+        pause(&mut vault, guardian, false),
+        Err(UnauthorizedAuthority)
+    );
+    vault.max_total = u64::MAX;
+    assert_eq!(deposit(&mut vault, 1), Err(DepositsPaused));
+    // Withdrawals are neither paused nor limited, and survive a round trip through the account.
+    let mut vault = VaultAccountingState::from_bytes(&vault.to_bytes()).unwrap();
+    vault.set_deposit_limits(&DepositLimits::default());
+    assert_eq!(vault.deposits_paused, 1);
+    assert_eq!(vault.apply_verified_transfer(false, 150, 0, 150, 0), Ok(()));
+    assert_eq!(pause(&mut vault, authority, false), Ok(()));
+    // With no guardian, nobody can sign for the all-zero key.
+    assert_eq!(pause(&mut vault, [0; 32], true), Err(UnauthorizedAuthority));
+
+    let mut ring = RingState {
+        initialized: 1,
+        upgrade_authority: authority,
+        ..RingState::default()
+    };
+    assert_eq!(
+        ring.propose_authority(&stranger, stranger),
+        Err(UnauthorizedAuthority)
+    );
+    assert_eq!(ring.accept_authority(&[0; 32]), Err(UnauthorizedAuthority));
+    ring.propose_authority(&authority, guardian).unwrap();
+    assert_eq!(ring.accept_authority(&stranger), Err(UnauthorizedAuthority));
+    ring.accept_authority(&guardian).unwrap();
+    assert_eq!(ring.upgrade_authority, guardian);
+    assert_eq!(ring.accept_authority(&guardian), Err(UnauthorizedAuthority));
 }
 
 #[test]
@@ -1214,19 +1287,7 @@ fn test_16_compact_solana_l1_wire_tx_mtu_and_signature() {
     fee_payer.verifying_key().verify(&wire[65..], &sig).unwrap();
 
     let notes_raw: [[u8; 236]; 4] = core::array::from_fn(|i| tx.encrypted_notes[i].to_bytes());
-    let anchor_wire = build_notes_anchor_solana_tx(
-        &fee_payer,
-        blockhash,
-        RING_ID,
-        &tx.instruction.tx_binding_hash,
-        &notes_raw,
-    )
-    .unwrap();
-    assert!(
-        anchor_wire.len() <= SOLANA_WIRE_MAX_BYTES,
-        "AnchorNotes tx {} bytes exceeds 1232 MTU",
-        anchor_wire.len()
-    );
+    check_note_publication(1, notes_raw.concat());
 
     // Verify 14-account TransactVault + setup txs fit within 1232 B and round-trip Ed25519 decoding.
     let vault_wire = pipe_privacy_ring::solana_l1::build_transact_vault_solana_tx(
@@ -1294,6 +1355,7 @@ fn test_16_compact_solana_l1_wire_tx_mtu_and_signature() {
         [0x21u8; 32],
         pipe_privacy_ring::state::SPL_TOKEN_PROGRAM_ID,
         false,
+        &DepositLimits::default(),
     )
     .unwrap();
     assert!(init_vault_wire.len() <= SOLANA_WIRE_MAX_BYTES);
@@ -1480,10 +1542,10 @@ fn test_18_wallet_restore_link_or_wait_and_expiry_bounds() {
     let mut restored =
         ShieldedWalletState::restore_from_seed(seed, RING_ID, 500, DEFAULT_RESTORE_WAIT_SLOTS);
     assert_eq!(restored.restored_at_slot, Some(500));
-    assert_eq!(restored.restore_wait_until_slot, 650);
-    assert_eq!(restored.check_restore_wait_guard(500), Err(150));
-    assert_eq!(restored.check_restore_wait_guard(649), Err(1));
-    assert_eq!(restored.check_restore_wait_guard(650), Ok(()));
+    assert_eq!(restored.restore_wait_until_slot, 800);
+    assert_eq!(restored.check_restore_wait_guard(500), Err(300));
+    assert_eq!(restored.check_restore_wait_guard(799), Err(1));
+    assert_eq!(restored.check_restore_wait_guard(800), Ok(()));
 
     // Pending spend locks nullifier while active and unlocks when expired unmined.
     let mut nf_note = pipe_privacy_ring::store::StoredNote {
@@ -1538,14 +1600,14 @@ fn test_18_wallet_restore_link_or_wait_and_expiry_bounds() {
     .is_err());
     assert!(ShieldedWalletState::validate_expiry_slot(
         100,
-        250,
+        400,
         DEFAULT_MAX_EXPIRY_SLOT_DELTA,
         false
     )
     .is_ok());
     assert!(ShieldedWalletState::validate_expiry_slot(
         100,
-        251,
+        401,
         DEFAULT_MAX_EXPIRY_SLOT_DELTA,
         false
     )
@@ -1567,7 +1629,6 @@ fn test_19_hybrid_mlkem768_x25519_note_encryption_and_prv2_onion() {
         },
         onion::{build_cover_onion_packet_v2, build_onion_packet_v2_with_policy},
         prover::{HybridOutputSpec, PaddedProofEnvelopeV2, RecipientAddress, ShieldedAddressV2},
-        solana_l1::build_note_digests_anchor_solana_tx,
     };
 
     let mut rng = StdRng::seed_from_u64(1919);
@@ -1712,18 +1773,50 @@ fn test_19_hybrid_mlkem768_x25519_note_encryption_and_prv2_onion() {
         OnionAction::DropCover { total_hops: 3 }
     ));
 
-    // Compact L1 v2 AnchorNoteDigests tx fits comfortably under Solana's 1232 B MTU.
-    let fee_payer = SigningKey::from_bytes(&[0x77u8; 32]);
-    let digests: [[u8; 32]; 4] = core::array::from_fn(|i| tx_v2.encrypted_notes[i].digest());
-    let anchor_v2_wire = build_note_digests_anchor_solana_tx(
-        &fee_payer,
-        [0x88u8; 32],
-        RING_ID,
-        &tx_v2.instruction.tx_binding_hash,
-        &digests,
-    )
-    .unwrap();
-    assert!(anchor_v2_wire.len() <= SOLANA_WIRE_MAX_BYTES);
+    let bundle = tx_v2.encrypted_notes.iter().flat_map(|n| n.to_bytes());
+    check_note_publication(2, bundle.collect());
+}
+
+/// Published notes fit into transactions and come back intact, whatever order they land in and
+/// whatever others publish for the same transfer.
+fn check_note_publication(note_version: u8, bytes: Vec<u8>) {
+    use pipe_privacy_ring::solana_l1::{
+        build_publish_notes_solana_txs, decode_legacy_solana_tx, NoteBundle, NoteBundleAssembler,
+    };
+    let (honest, attacker) = (
+        SigningKey::from_bytes(&[0x77; 32]),
+        SigningKey::from_bytes(&[0x78; 32]),
+    );
+    let bundle = NoteBundle {
+        first_nullifier: [9; 32],
+        note_version,
+        bytes,
+    };
+    let garbage = NoteBundle {
+        bytes: vec![0xAA; bundle.bytes.len()],
+        ..bundle.clone()
+    };
+    let publish = |key: &SigningKey, b: &NoteBundle| -> Vec<([u8; 32], Vec<u8>)> {
+        let txs = build_publish_notes_solana_txs(key, [0x88; 32], RING_ID, b, u64::MAX).unwrap();
+        txs.iter()
+            .map(|w| {
+                assert!(w.len() <= SOLANA_WIRE_MAX_BYTES);
+                let ix = decode_legacy_solana_tx(w).unwrap().instructions.remove(2);
+                (key.verifying_key().to_bytes(), ix.data)
+            })
+            .collect()
+    };
+    let mut pool = NoteBundleAssembler::default();
+    let mut found = Vec::new();
+    let honest_txs = publish(&honest, &bundle);
+    let bad_txs = publish(&attacker, &garbage);
+    for ((payer, data), (bad_payer, bad)) in honest_txs.iter().rev().zip(&bad_txs) {
+        found.extend(pool.push(bad_payer, bad));
+        found.extend(pool.push(payer, &data[..data.len() - 1])); // truncated copy is ignored
+        found.extend(pool.push(payer, data));
+    }
+    found.sort_by_key(|b| b == &garbage);
+    assert_eq!(found, [bundle, garbage]);
 }
 
 #[test]
@@ -2134,7 +2227,10 @@ fn test_21_p0_p1_xwing_ivk_diversified_and_mainnet_vk_guard() {
         bytes.extend_from_slice(s);
     }
     bytes.extend_from_slice(&rs.current_root);
+    assert!(decode_ring_state_account(&bytes).is_err(), "truncated");
+    bytes.extend_from_slice(&[0x33; 32]);
     let decoded = decode_ring_state_account(&bytes).unwrap();
+    assert_eq!(decoded.pending_authority, [0x33; 32]);
     assert_eq!(decoded.version, 2);
     assert_eq!(decoded.pq_verifier_active, 1);
     assert_eq!(decoded.pending_pq_vk_hash, [0u8; 32]);

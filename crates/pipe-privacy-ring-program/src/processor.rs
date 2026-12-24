@@ -7,9 +7,10 @@ use pipe_privacy_ring::{
     error::RingError,
     field::{is_canonical_fr_be, Fr},
     state::{
-        MerkleRootRingBuffer, NullifierMarker, PqProofBackend, PqProofBufferAccount, RingState,
-        Token2022Extension, VaultAccountingState, DISCRIMINATOR_NULLIFIER, DISCRIMINATOR_VAULT,
-        SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, VERIFIER_MODE_V2_PQ_ONLY,
+        DepositLimits, MerkleRootRingBuffer, NullifierMarker, PqProofBackend, PqProofBufferAccount,
+        RingState, Token2022Extension, VaultAccountingState, DISCRIMINATOR_NULLIFIER,
+        DISCRIMINATOR_VAULT, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+        VERIFIER_MODE_V2_PQ_ONLY,
     },
     utxo::{tx_binding_hash, DenominationPolicy, TxContext, DEFAULT_N_IN, DEFAULT_N_OUT},
     verifier::{verify_shielded_transfer, Bn254Backend, Groth16VerifyingKey},
@@ -128,6 +129,7 @@ pub fn process_initialize_vault(
     vault_token_account: [u8; 32],
     mint_extensions: &[Token2022Extension],
     allow_verified_fee_delta: bool,
+    limits: &DepositLimits,
     bump: u8,
 ) -> Result<(), RingError> {
     if ring.initialized == 0 {
@@ -150,7 +152,11 @@ pub fn process_initialize_vault(
         total_unshielded: 0,
         allow_verified_fee_delta: u8::from(allow_verified_fee_delta),
         bump,
-        _pad: [0u8; 6],
+        deposits_paused: 0,
+        _pad: [0u8; 5],
+        max_deposit: limits.max_deposit,
+        max_total: limits.max_total,
+        guardian: limits.guardian,
     };
     if token_program == TOKEN_2022_PROGRAM_ID {
         vault.validate_token2022_extensions(mint_extensions)?;

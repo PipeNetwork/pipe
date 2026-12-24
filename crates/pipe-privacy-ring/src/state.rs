@@ -33,6 +33,10 @@ pub const SEED_RING_STATE: &[u8] = b"ring_state";
 pub const SEED_ROOT_BUFFER: &[u8] = b"root_buffer";
 pub const SEED_NULLIFIER: &[u8] = b"nullifier";
 pub const SEED_VAULT: &[u8] = b"vault";
+/// Encrypted-note bytes carried by one `PublishNotes` instruction (fits a 1232-byte transaction).
+pub const MAX_NOTE_CHUNK_BYTES: usize = 900;
+/// Address that `PublishNotes` transactions mention, so they can be listed. Never created.
+pub const SEED_NOTE_BOARD: &[u8] = b"note_board";
 
 /// Upgradeable BPF loader program ID (`BPFLoaderUpgradeab1e11111111111111111111111`).
 pub const BPF_LOADER_UPGRADEABLE_PROGRAM_ID: [u8; 32] = [
@@ -98,6 +102,8 @@ pub struct RingState {
     pub filled_subtrees: [[u8; 32]; MERKLE_DEPTH],
     /// Current tip Merkle root (canonical BE `< p`).
     pub current_root: [u8; 32],
+    /// Key that may take over `upgrade_authority` by signing `AcceptAuthority` (zero: none).
+    pub pending_authority: [u8; 32],
 }
 
 impl Default for RingState {
@@ -125,6 +131,7 @@ impl Default for RingState {
             total_nullifiers_spent: 0,
             filled_subtrees: [[0u8; 32]; MERKLE_DEPTH],
             current_root: [0u8; 32],
+            pending_authority: [0u8; 32],
         }
     }
 }
@@ -180,7 +187,44 @@ pub struct VaultAccountingState {
     pub total_unshielded: u64,
     pub allow_verified_fee_delta: u8,
     pub bump: u8,
-    pub _pad: [u8; 6],
+    /// `1` stops new deposits. Withdrawals and private transfers never look at it.
+    pub deposits_paused: u8,
+    pub _pad: [u8; 5],
+    /// Largest single deposit, in base units.
+    pub max_deposit: u64,
+    /// Deposits may not take `tracked_balance` above this.
+    pub max_total: u64,
+    /// Key that may pause deposits but nothing else, not even unpause (zero: none).
+    pub guardian: [u8; 32],
+}
+
+/// Deposit limits of one vault, set by the ring authority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DepositLimits {
+    pub max_deposit: u64,
+    pub max_total: u64,
+    pub guardian: [u8; 32],
+}
+
+impl DepositLimits {
+    pub const WIRE_LEN: usize = 8 + 8 + 32;
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_LEN] {
+        let mut out = [0u8; Self::WIRE_LEN];
+        out[0..8].copy_from_slice(&self.max_deposit.to_le_bytes());
+        out[8..16].copy_from_slice(&self.max_total.to_le_bytes());
+        out[16..48].copy_from_slice(&self.guardian);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; Self::WIRE_LEN] = bytes.try_into().ok()?;
+        Some(Self {
+            max_deposit: u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            max_total: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            guardian: bytes[16..48].try_into().unwrap(),
+        })
+    }
 }
 
 /// Canonical BN254 Groth16 proof bytes (256 B total, EIP-197 big-endian encoding).
@@ -325,12 +369,12 @@ impl ShieldedTransferInstruction {
 
 /// Compile-time zero-copy layout assertions.
 const _: () = {
-    assert!(core::mem::size_of::<RingState>() == 8 + 8 + 32 * 6 + 8 * 5 + 32 * (MERKLE_DEPTH + 1));
+    assert!(core::mem::size_of::<RingState>() == 8 + 8 + 32 * 7 + 8 * 5 + 32 * (MERKLE_DEPTH + 1));
     assert!(
         core::mem::size_of::<MerkleRootRingBuffer>() == 8 + 4 + 4 + 16 + 32 * ROOT_HISTORY_SIZE
     );
     assert!(core::mem::size_of::<NullifierMarker>() == 8 + 8 + 8 + 32 + 32);
-    assert!(core::mem::size_of::<VaultAccountingState>() == 8 + 32 * 5 + 8 * 3 + 8);
+    assert!(core::mem::size_of::<VaultAccountingState>() == 8 + 32 * 6 + 8 * 5 + 8);
     assert!(core::mem::size_of::<Groth16ProofBytes>() == 256);
     assert!(core::mem::align_of::<RingState>() == 8);
     assert!(core::mem::align_of::<MerkleRootRingBuffer>() == 4);
@@ -382,7 +426,7 @@ pub const RING_STATE_WITH_VK_ACCOUNT_LEN: usize =
     RingState::SERIALIZED_LEN + crate::verifier::VK_4X4_WIRE_BYTES;
 
 impl RingState {
-    pub const SERIALIZED_LEN: usize = 8 + 8 + 32 * 6 + 8 * 5 + 32 * (MERKLE_DEPTH + 1); // 1104 B
+    pub const SERIALIZED_LEN: usize = 8 + 8 + 32 * 7 + 8 * 5 + 32 * (MERKLE_DEPTH + 1); // 1136 B
 
     /// Serialize `RingState` directly into a caller-provided slice (zero `unsafe`, SBF-stack-safe).
     pub fn write_to_slice(&self, out: &mut [u8]) -> Result<(), RingError> {
@@ -415,7 +459,8 @@ impl RingState {
             off += 32;
         }
         out[off..off + 32].copy_from_slice(&self.current_root);
-        debug_assert_eq!(off + 32, Self::SERIALIZED_LEN);
+        out[off + 32..off + 64].copy_from_slice(&self.pending_authority);
+        debug_assert_eq!(off + 64, Self::SERIALIZED_LEN);
         Ok(())
     }
 
@@ -451,7 +496,9 @@ impl RingState {
             off += 32;
         }
         st.current_root.copy_from_slice(&bytes[off..off + 32]);
-        debug_assert_eq!(off + 32, Self::SERIALIZED_LEN);
+        st.pending_authority
+            .copy_from_slice(&bytes[off + 32..off + 64]);
+        debug_assert_eq!(off + 64, Self::SERIALIZED_LEN);
         Ok(st)
     }
 
@@ -497,6 +544,41 @@ impl RingState {
             *slot = zeros[level].to_be_bytes();
         }
         self.current_root = zeros[MERKLE_DEPTH].to_be_bytes();
+        self.pending_authority = [0u8; 32];
+        Ok(())
+    }
+
+    fn require_authority(&self, signer: &[u8; 32]) -> Result<(), RingError> {
+        if self.initialized == 0 {
+            return Err(RingError::Uninitialized);
+        }
+        if *signer != self.upgrade_authority || self.upgrade_authority == [0u8; 32] {
+            return Err(RingError::UnauthorizedAuthority);
+        }
+        Ok(())
+    }
+
+    /// Step 1 of handing over control: name the next authority. Zero withdraws the offer.
+    pub fn propose_authority(
+        &mut self,
+        signer: &[u8; 32],
+        new_authority: [u8; 32],
+    ) -> Result<(), RingError> {
+        self.require_authority(signer)?;
+        self.pending_authority = new_authority;
+        Ok(())
+    }
+
+    /// Step 2: the named key signs. A mistyped key therefore cannot lock everybody out.
+    pub fn accept_authority(&mut self, signer: &[u8; 32]) -> Result<(), RingError> {
+        if self.initialized == 0 {
+            return Err(RingError::Uninitialized);
+        }
+        if self.pending_authority == [0u8; 32] || *signer != self.pending_authority {
+            return Err(RingError::UnauthorizedAuthority);
+        }
+        self.upgrade_authority = self.pending_authority;
+        self.pending_authority = [0u8; 32];
         Ok(())
     }
 
@@ -508,12 +590,7 @@ impl RingState {
         pq_vk_hash: [u8; 32],
         current_slot: u64,
     ) -> Result<(), RingError> {
-        if self.initialized == 0 {
-            return Err(RingError::Uninitialized);
-        }
-        if *signer != self.upgrade_authority || self.upgrade_authority == [0u8; 32] {
-            return Err(RingError::UnauthorizedAuthority);
-        }
+        self.require_authority(signer)?;
         if pq_vk_hash == [0u8; 32] || self.classical_sunset != 0 {
             return Err(RingError::InvalidVerifierUpgrade);
         }
@@ -529,12 +606,7 @@ impl RingState {
         signer: &[u8; 32],
         current_slot: u64,
     ) -> Result<(), RingError> {
-        if self.initialized == 0 {
-            return Err(RingError::Uninitialized);
-        }
-        if *signer != self.upgrade_authority || self.upgrade_authority == [0u8; 32] {
-            return Err(RingError::UnauthorizedAuthority);
-        }
+        self.require_authority(signer)?;
         if self.classical_sunset != 0 || self.pending_pq_vk_hash == [0u8; 32] {
             return Err(RingError::InvalidVerifierUpgrade);
         }
@@ -560,12 +632,7 @@ impl RingState {
         signer: &[u8; 32],
         current_slot: u64,
     ) -> Result<(), RingError> {
-        if self.initialized == 0 {
-            return Err(RingError::Uninitialized);
-        }
-        if *signer != self.upgrade_authority || self.upgrade_authority == [0u8; 32] {
-            return Err(RingError::UnauthorizedAuthority);
-        }
+        self.require_authority(signer)?;
         if self.pq_verifier_active == 0
             || self.verifier_mode != VERIFIER_MODE_DUAL_MIGRATION
             || self.pq_vk_hash == [0u8; 32]
@@ -848,7 +915,7 @@ pub enum Token2022Extension {
 }
 
 impl VaultAccountingState {
-    pub const SERIALIZED_LEN: usize = 8 + 32 * 5 + 8 * 3 + 8; // 200 B
+    pub const SERIALIZED_LEN: usize = 8 + 32 * 6 + 8 * 5 + 8; // 248 B
 
     pub fn to_bytes(&self) -> [u8; Self::SERIALIZED_LEN] {
         let mut out = [0u8; Self::SERIALIZED_LEN];
@@ -863,7 +930,11 @@ impl VaultAccountingState {
         out[184..192].copy_from_slice(&self.total_unshielded.to_le_bytes());
         out[192] = self.allow_verified_fee_delta;
         out[193] = self.bump;
-        out[194..200].copy_from_slice(&self._pad);
+        out[194] = self.deposits_paused;
+        out[195..200].copy_from_slice(&self._pad);
+        out[200..208].copy_from_slice(&self.max_deposit.to_le_bytes());
+        out[208..216].copy_from_slice(&self.max_total.to_le_bytes());
+        out[216..248].copy_from_slice(&self.guardian);
         out
     }
 
@@ -884,7 +955,11 @@ impl VaultAccountingState {
             total_unshielded: u64::from_le_bytes(bytes[184..192].try_into().unwrap()),
             allow_verified_fee_delta: bytes[192],
             bump: bytes[193],
-            _pad: bytes[194..200].try_into().unwrap(),
+            deposits_paused: bytes[194],
+            _pad: bytes[195..200].try_into().unwrap(),
+            max_deposit: u64::from_le_bytes(bytes[200..208].try_into().unwrap()),
+            max_total: u64::from_le_bytes(bytes[208..216].try_into().unwrap()),
+            guardian: read32(216),
         })
     }
 
@@ -918,7 +993,29 @@ impl VaultAccountingState {
         Ok(())
     }
 
-    /// Enforce exact pre/post vault token balance delta.
+    pub fn set_deposit_limits(&mut self, limits: &DepositLimits) {
+        self.max_deposit = limits.max_deposit;
+        self.max_total = limits.max_total;
+        self.guardian = limits.guardian;
+    }
+
+    /// The ring authority may pause and unpause; the guardian may only pause.
+    pub fn set_deposits_paused(
+        &mut self,
+        signer: &[u8; 32],
+        ring_authority: &[u8; 32],
+        paused: bool,
+    ) -> Result<(), RingError> {
+        let is_authority = signer == ring_authority && *ring_authority != [0u8; 32];
+        let is_guardian = *signer == self.guardian && self.guardian != [0u8; 32];
+        if !(is_authority || (is_guardian && paused)) {
+            return Err(RingError::UnauthorizedAuthority);
+        }
+        self.deposits_paused = u8::from(paused);
+        Ok(())
+    }
+
+    /// Enforce exact pre/post vault token balance delta, and the deposit limits.
     pub fn apply_verified_transfer(
         &mut self,
         is_shield: bool,
@@ -933,6 +1030,14 @@ impl VaultAccountingState {
         if is_shield {
             if relayer_fee != 0 {
                 return Err(RingError::VaultInvariantViolation);
+            }
+            if self.deposits_paused != 0 {
+                return Err(RingError::DepositsPaused);
+            }
+            if public_delta_amount > self.max_deposit
+                || public_delta_amount > self.max_total.saturating_sub(self.tracked_balance)
+            {
+                return Err(RingError::DepositLimitExceeded);
             }
             let actual_in = vault_balance_after
                 .checked_sub(vault_balance_before)

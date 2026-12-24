@@ -7,6 +7,9 @@
 //!   profile config, or the OS keyring lock.
 //! - All proving, dummy padding, encryption, and trial decryption execute strictly locally.
 
+mod admin;
+mod chain;
+
 use crate::output;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
@@ -23,8 +26,7 @@ use pipe_privacy_ring::{
         compute_note_bucket_digest, compute_nullifier_bucket_digest, note_bucket_sign_message,
         nullifier_bucket_sign_message, trial_decrypt_bucket_uniform,
         trial_decrypt_diversified_bucket_uniform, EncryptedNotePayload, HybridEncryptedNotePayload,
-        NoteBucketDigestEntry, DIVERSIFIER_POOL_SIZE, NOTE_CIPHERTEXT_LEN, NOTE_MEMO_LEN,
-        NOTE_MLKEM768_CT_LEN,
+        NoteBucketDigestEntry, DIVERSIFIER_POOL_SIZE, NOTE_MEMO_LEN,
     },
     field::Fr,
     onion::{
@@ -36,8 +38,8 @@ use pipe_privacy_ring::{
         IncomingViewingKey, OutputSpec, OwnedNote, RecipientAddress, ShieldedKeypair,
     },
     store::{
-        resolve_privacy_data_dir, PendingSpend, ShieldedWalletState, StoredNote,
-        DEFAULT_MAX_EXPIRY_SLOT_DELTA, DEFAULT_RESTORE_WAIT_SLOTS, WALLET_FILE_NAME,
+        lock_wallet, resolve_privacy_data_dir, PendingSpend, SettledSpend, ShieldedWalletState,
+        StoredNote, DEFAULT_MAX_EXPIRY_SLOT_DELTA, DEFAULT_RESTORE_WAIT_SLOTS, WALLET_FILE_NAME,
     },
     utxo::{compute_nullifier, utxo_hash, DenominationPolicy, MerkleTree, TxContext},
     NOTE_SYNC_BUCKET_SIZE,
@@ -52,6 +54,10 @@ use zeroize::Zeroizing;
 pub const DEFAULT_EDGE_URL: &str = "http://127.0.0.1:6882";
 pub const DEFAULT_RING_PROGRAM_ID: [u8; 32] = [0x50u8; 32];
 pub const DEFAULT_MIN_SPEND_DELAY_SECS: u64 = 60;
+/// Warn before spending a note while fewer transfers than this happened after it was made. In
+/// `scripts/privacy-pool-sim.py`, an observer links about 1 in 4 withdrawals of the deposited amount
+/// after 100 transfers, and about 1 in 10 after 300.
+pub const MIN_TRANSFERS_BEFORE_SPEND: u64 = 300;
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
@@ -71,6 +77,8 @@ pub enum Commands {
     Unshield(UnshieldArgs),
     /// Sync witness-signed Merkle roots, note buckets, and spent nullifier buckets locally.
     Sync(SyncArgs),
+    /// Put encrypted notes of your own transfers on Solana, if the relayer has not done so.
+    PublishNotes(PublishNotesArgs),
     /// Show locally decrypted unspent shielded balances (zero secrets leaked).
     Balance(BalanceArgs),
     /// Export a watch-only Incoming Viewing Key (pivk1...) and diversified ppriv2 addresses.
@@ -178,6 +186,9 @@ pub struct RestoreArgs {
     /// Slots to wait before spending recovered notes (Link-or-Wait safety bound).
     #[arg(long, default_value_t = DEFAULT_RESTORE_WAIT_SLOTS)]
     pub wait_slots: u64,
+    /// Recover all notes from Solana itself (`--l1-rpc-url`), without any Edge PoP.
+    #[arg(long)]
+    pub from_l1: bool,
     /// Overwrite an existing encrypted privacy wallet.
     #[arg(long)]
     pub force: bool,
@@ -186,51 +197,7 @@ pub struct RestoreArgs {
 #[derive(Args, Debug)]
 pub struct AdminArgs {
     #[command(subcommand)]
-    pub action: AdminCommands,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum AdminCommands {
-    /// Build or submit the 7 setup transactions (4x expand root_buffer, init ring_state, 2x VK upload).
-    InitRing {
-        #[command(flatten)]
-        common: CommonArgs,
-        /// Isolated Solana payer/authority keypair file (JSON array or 64-char hex seed).
-        #[arg(long, env = "PIPE_PRIVACY_PAYER_KEYPAIR")]
-        payer_keypair: Option<PathBuf>,
-        /// Upgrade authority pubkey (defaults to payer pubkey).
-        #[arg(long)]
-        upgrade_authority: Option<String>,
-        /// Minimum migration grace-period slots before classical Groth16 sunset.
-        #[arg(long, default_value_t = 216_000)]
-        min_migration_slots: u64,
-        /// Denomination policy (1 = power-of-two, 0 = unrestricted).
-        #[arg(long, default_value_t = 1)]
-        denomination_policy: u8,
-        /// Build and validate transactions locally without broadcasting to Solana RPC.
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// Build or submit an InitializeVault transaction for an SPL Token or Token-2022 mint.
-    InitVault {
-        #[command(flatten)]
-        common: CommonArgs,
-        /// Isolated Solana payer/authority keypair file (JSON array or 64-char hex seed).
-        #[arg(long, env = "PIPE_PRIVACY_PAYER_KEYPAIR")]
-        payer_keypair: Option<PathBuf>,
-        /// Mint address (base58 Solana pubkey or 64-char hex).
-        #[arg(long)]
-        mint: String,
-        /// Token program (`spl-token`, `token-2022`, or base58/hex program ID).
-        #[arg(long, default_value = "spl-token")]
-        token_program: String,
-        /// Allow verified Token-2022 fee delta on this vault.
-        #[arg(long)]
-        allow_verified_fee_delta: bool,
-        /// Build and validate the transaction locally without broadcasting to Solana RPC.
-        #[arg(long)]
-        dry_run: bool,
-    },
+    pub action: admin::AdminCommands,
 }
 
 #[derive(Args, Debug)]
@@ -258,7 +225,7 @@ pub struct ShieldArgs {
     /// Solana priority fee (micro-lamports/CU) for direct L1 shield submission.
     #[arg(long, default_value_t = 1_000)]
     pub priority_fee_microlamports: u64,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 150).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 300).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -300,7 +267,7 @@ pub struct SendArgs {
     /// Submit the 16384-byte onion packet to the entry Edge PoP `/_pipe/privacy/v1/onion`.
     #[arg(long)]
     pub submit: bool,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 150).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 300).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -351,7 +318,7 @@ pub struct UnshieldArgs {
     /// Submit the 16384-byte onion packet to the entry Edge PoP.
     #[arg(long)]
     pub submit: bool,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 150).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 300).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -375,9 +342,26 @@ pub struct UnshieldArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct PublishNotesArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+    /// Solana keypair file that pays the fees. It becomes publicly linked to these transfers, so
+    /// use one that is not linked to you.
+    #[arg(long, env = "PIPE_PRIVACY_PAYER_KEYPAIR")]
+    pub payer_keypair: PathBuf,
+    /// Solana priority fee (micro-lamports/CU).
+    #[arg(long, default_value_t = 1_000)]
+    pub priority_fee_microlamports: u64,
+}
+
+#[derive(Args, Debug)]
 pub struct SyncArgs {
     #[command(flatten)]
     pub common: CommonArgs,
+    /// Read everything from Solana itself (`--l1-rpc-url`) instead of from an Edge PoP. Finds notes
+    /// an Edge PoP lost or hides, and forgets transfers that provably failed.
+    #[arg(long)]
+    pub from_l1: bool,
     /// Privacy Edge PoP base URL (port 6882).
     #[arg(long, env = "PIPE_PRIVACY_EDGE_URL", default_value = DEFAULT_EDGE_URL)]
     pub edge_url: String,
@@ -457,6 +441,98 @@ fn anonymous_http_client() -> Result<reqwest::Client> {
     // Strictly anonymous + PQ-only TLS 1.3 (`X25519MLKEM768` + 256-bit AEAD) unless explicitly opted out.
     pipe_edge::privacy::build_strict_pq_privacy_http_client(std::time::Duration::from_secs(15))
         .map_err(|e| anyhow!("{e}"))
+}
+
+fn l1_client(common: &CommonArgs) -> Result<pipe_edge::privacy_l1::SolanaL1Client> {
+    let url = common
+        .l1_rpc_url
+        .clone()
+        .ok_or_else(|| anyhow!("--l1-rpc-url is required"))?;
+    pipe_edge::privacy_l1::SolanaL1Client::new(url).map_err(|e| anyhow!("{e}"))
+}
+
+/// What a wallet needs to recognize its notes.
+struct ScanKeys {
+    ivk: IncomingViewingKey,
+    hybrid_pool: Vec<([u8; 32], pipe_privacy_ring::prover::DecapsulationKey768)>,
+    /// Absent in watch-only wallets.
+    nullifier_sk: Option<Fr>,
+}
+
+impl ScanKeys {
+    fn of(wallet: &ShieldedWalletState) -> Result<Self> {
+        let (ivk, nullifier_sk) = if wallet.watch_only {
+            let ivk = wallet
+                .ivk_encoded
+                .as_deref()
+                .ok_or_else(|| anyhow!("watch-only wallet missing ivk_encoded"))?;
+            let ivk =
+                IncomingViewingKey::decode(ivk).ok_or_else(|| anyhow!("corrupt stored IVK"))?;
+            (ivk, None)
+        } else {
+            let kp = ShieldedKeypair::from_seed(wallet.master_seed()?);
+            (kp.incoming_viewing_key(), Some(kp.nullifier_sk))
+        };
+        Ok(Self {
+            hybrid_pool: ivk.expanded_hybrid_pool(),
+            ivk,
+            nullifier_sk,
+        })
+    }
+
+    /// Try to decrypt candidates `(leaf, ciphertext, commitment)` and store the notes that are
+    /// ours. Returns how many were new.
+    fn scan(
+        &self,
+        wallet: &mut ShieldedWalletState,
+        program_id: &[u8; 32],
+        v1: &[(u64, EncryptedNotePayload, Fr)],
+        v2: &[(u64, HybridEncryptedNotePayload, Fr)],
+        slot: u64,
+    ) -> u64 {
+        let mut matched = trial_decrypt_bucket_uniform(&self.ivk.viewing_sk, program_id, v1);
+        matched.extend(trial_decrypt_diversified_bucket_uniform(
+            &self.hybrid_pool,
+            program_id,
+            v2,
+        ));
+        let mut discovered = 0;
+        for (leaf_index, utxo, _dec) in matched {
+            // Reject poisoned/unspendable notes encrypted to our viewing key with someone else's owner_pk_hash.
+            if !self
+                .ivk
+                .owns_owner_pk_hash(&utxo.owner_pk_hash.to_be_bytes())
+                || wallet.notes.iter().any(|n| n.leaf_index == leaf_index)
+            {
+                continue;
+            }
+            let cm_fr = utxo_hash(&utxo);
+            let nf_hex = self.nullifier_sk.map_or_else(String::new, |nsk| {
+                let nf = compute_nullifier(Fr::ZERO, nsk, cm_fr, Fr::from_u64(leaf_index));
+                hex::encode(nf.to_be_bytes())
+            });
+            let spent = !nf_hex.is_empty() && wallet.spent_nullifiers_hex.contains(&nf_hex);
+            wallet.notes.push(StoredNote {
+                leaf_index,
+                mint_hex: String::new(),
+                owner_pk_hash_hex: hex::encode(utxo.owner_pk_hash.to_be_bytes()),
+                asset_hex: hex::encode(utxo.asset.to_be_bytes()),
+                amount: utxo.amount.to_u64_checked().unwrap_or(0),
+                blinding_hex: hex::encode(utxo.blinding.to_be_bytes()),
+                ring_program_id_hex: hex::encode(utxo.ring_program_id.to_be_bytes()),
+                epk_x_hex: hex::encode(utxo.epk_x.to_be_bytes()),
+                epk_y_hex: hex::encode(utxo.epk_y.to_be_bytes()),
+                ciphertext_hash_hex: hex::encode(utxo.ciphertext_hash.to_be_bytes()),
+                commitment_hex: hex::encode(cm_fr.to_be_bytes()),
+                nullifier_hex: nf_hex,
+                spent,
+                created_at_unix: now_unix_secs(),
+                created_slot: slot,
+            });
+            discovered += 1;
+        }
+        discovered
+    }
 }
 
 fn emit_json(doc: Value, json_flag: bool) -> Result<()> {
@@ -585,11 +661,12 @@ pub async fn run(cmd: Commands, json_flag: bool) -> Result<()> {
         Commands::Init(args) => run_init(args, json_flag),
         Commands::Restore(args) => run_restore(args, json_flag).await,
         Commands::Ceremony(args) => run_ceremony(args, json_flag),
-        Commands::Admin(args) => run_admin(args, json_flag).await,
+        Commands::Admin(args) => admin::run(args, json_flag).await,
         Commands::Shield(args) => run_shield(args, json_flag).await,
         Commands::Send(args) => run_send(args, json_flag).await,
         Commands::Unshield(args) => run_unshield(args, json_flag).await,
         Commands::Sync(args) => run_sync(args, json_flag).await,
+        Commands::PublishNotes(args) => run_publish_notes(args, json_flag).await,
         Commands::Balance(args) => run_balance(args, json_flag),
         Commands::ExportIvk(args) => run_export_ivk(args, json_flag),
         Commands::ImportIvk(args) => run_import_ivk(args, json_flag),
@@ -698,6 +775,7 @@ fn run_ceremony(args: CeremonyArgs, json_flag: bool) -> Result<()> {
 
 fn run_init(args: InitArgs, json_flag: bool) -> Result<()> {
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
+    let _lock = lock_wallet(&dir)?;
     let wallet_path = dir.join(WALLET_FILE_NAME);
     if wallet_path.exists() && !args.force {
         bail!(
@@ -734,6 +812,7 @@ fn run_init(args: InitArgs, json_flag: bool) -> Result<()> {
 
 async fn run_restore(args: RestoreArgs, json_flag: bool) -> Result<()> {
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
+    let _lock = lock_wallet(&dir)?;
     let wallet_path = dir.join(WALLET_FILE_NAME);
     if wallet_path.exists() && !args.force {
         bail!(
@@ -759,15 +838,26 @@ async fn run_restore(args: RestoreArgs, json_flag: bool) -> Result<()> {
         .map_err(|_| anyhow!("master seed must be exactly 32 bytes (64 hex chars)"))?;
     let passphrase = read_passphrase(&args.common)?;
     let program_id = parse_program_id(args.common.program_id.as_deref())?;
-    let client = anonymous_http_client()?;
-    let mut temp_wallet = ShieldedWalletState::new(seed, program_id);
-    let (_head_fr, head_slot, roots) =
-        fetch_roots_and_root_fr(&client, &args.edge_url, &mut temp_wallet, &args.common).await?;
-    let mut state =
-        ShieldedWalletState::restore_from_seed(seed, program_id, head_slot, args.wait_slots);
-    state.known_roots_hex = roots;
-    state.pinned_witness_ed25519_hex = temp_wallet.pinned_witness_ed25519_hex.clone();
-    state.pinned_witness_mldsa65_hex = temp_wallet.pinned_witness_mldsa65_hex.clone();
+    let (state, head_slot) = if args.from_l1 {
+        let mut state = ShieldedWalletState::new(seed, program_id);
+        let keys = ScanKeys::of(&state)?;
+        let report = chain::sync_from_chain(&l1_client(&args.common)?, &mut state, &keys).await?;
+        state.restored_at_slot = Some(report.slot);
+        state.restore_wait_until_slot = report.slot.saturating_add(args.wait_slots);
+        (state, report.slot)
+    } else {
+        let client = anonymous_http_client()?;
+        let mut temp_wallet = ShieldedWalletState::new(seed, program_id);
+        let (_head_fr, head_slot, roots) =
+            fetch_roots_and_root_fr(&client, &args.edge_url, &mut temp_wallet, &args.common)
+                .await?;
+        let mut state =
+            ShieldedWalletState::restore_from_seed(seed, program_id, head_slot, args.wait_slots);
+        state.known_roots_hex = roots;
+        state.pinned_witness_ed25519_hex = temp_wallet.pinned_witness_ed25519_hex.clone();
+        state.pinned_witness_mldsa65_hex = temp_wallet.pinned_witness_mldsa65_hex.clone();
+        (state, head_slot)
+    };
     let kp = ShieldedKeypair::from_seed(seed);
     let saved = state
         .save_encrypted(&dir, &passphrase)
@@ -785,6 +875,9 @@ async fn run_restore(args: RestoreArgs, json_flag: bool) -> Result<()> {
             "restored_at_slot": head_slot,
             "restore_wait_until_slot": state.restore_wait_until_slot,
             "wait_slots": args.wait_slots,
+            "from_l1": args.from_l1,
+            "recovered_notes": state.notes.len(),
+            "recovered_atoms": state.balance_for_asset(None),
             "data_dir": dir.display().to_string(),
         }),
         json_flag,
@@ -866,7 +959,7 @@ async fn fetch_roots_and_root_fr(
         let (root_pda, _) = pipe_privacy_ring::solana_l1::root_buffer_pda(&expected_pid)
             .map_err(|e| anyhow!("derive root_buffer_pda failed: {e}"))?;
         let acct_bytes = l1_client
-            .get_account_data(&root_pda)
+            .get_account_data(&root_pda, 0)
             .await
             .map_err(|e| anyhow!("L1 RPC root cross-check failed: {e}"))?
             .ok_or_else(|| anyhow!("L1 root buffer PDA not found"))?;
@@ -1048,7 +1141,11 @@ async fn verify_roots_quorum(
     Ok(())
 }
 
-async fn fetch_hop_descriptor(client: &reqwest::Client, url: &str) -> Result<MixNodeDescriptor> {
+/// The hop's mix keys, and everything it says about itself.
+async fn fetch_hop_descriptor(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<(MixNodeDescriptor, Value)> {
     let cap_url = format!("{}/_pipe/privacy/v1/capability", url.trim_end_matches('/'));
     let cap: Value = client
         .get(&cap_url)
@@ -1058,7 +1155,7 @@ async fn fetch_hop_descriptor(client: &reqwest::Client, url: &str) -> Result<Mix
         .error_for_status()?
         .json()
         .await?;
-    Ok(MixNodeDescriptor {
+    let descriptor = MixNodeDescriptor {
         endpoint_url: url.trim_end_matches('/').to_string(),
         x25519_pubkey_hex: cap["mix_x25519_pubkey_hex"]
             .as_str()
@@ -1078,7 +1175,8 @@ async fn fetch_hop_descriptor(client: &reqwest::Client, url: &str) -> Result<Mix
             .as_str()
             .unwrap_or_default()
             .to_string(),
-    })
+    };
+    Ok((descriptor, cap))
 }
 
 fn parse_token_program_id(s: &str) -> Result<[u8; 32]> {
@@ -1093,182 +1191,6 @@ fn parse_token_program_id(s: &str) -> Result<[u8; 32]> {
                 "unsupported token program (expected spl-token or token-2022)"
             );
             Ok(id)
-        }
-    }
-}
-
-async fn run_admin(args: AdminArgs, json_flag: bool) -> Result<()> {
-    use pipe_edge::privacy_l1::{load_relayer_keypair, SolanaL1Client};
-    use pipe_privacy_ring::solana_l1::{
-        associated_token_address_for_program, build_expand_root_buffer_solana_tx_step,
-        build_initialize_solana_tx, build_initialize_vault_solana_tx,
-        build_upload_vk_chunk_solana_txs, ring_state_pda, root_buffer_pda, vault_pda, SigningKey,
-    };
-
-    let load_or_dry_key = |payer: Option<&PathBuf>, dry_run: bool| -> Result<SigningKey> {
-        if let Some(p) = payer {
-            load_relayer_keypair(p).map_err(|e| anyhow!("{e}"))
-        } else if dry_run {
-            Ok(SigningKey::from_bytes(&[0x42u8; 32]))
-        } else {
-            bail!("--payer-keypair is required when not using --dry-run");
-        }
-    };
-
-    match args.action {
-        AdminCommands::InitRing {
-            common,
-            payer_keypair,
-            upgrade_authority,
-            min_migration_slots,
-            denomination_policy,
-            dry_run,
-        } => {
-            let program_id = match common.program_id.as_deref() {
-                Some(raw) => parse_pubkey32(raw)?,
-                None => DEFAULT_RING_PROGRAM_ID,
-            };
-            let payer = load_or_dry_key(payer_keypair.as_ref(), dry_run)?;
-            let payer_pk = payer.verifying_key().to_bytes();
-            let authority_pk = match upgrade_authority.as_deref() {
-                Some(raw) => parse_pubkey32(raw)?,
-                None => payer_pk,
-            };
-            let vk = if let Some(ref vk_path) = common.vk_file {
-                load_vk_file(vk_path).context("load verifying key")?
-            } else {
-                pipe_privacy_ring::ceremony::devnet_verifying_key().clone()
-            };
-            ensure_non_devnet_vk_for_mainnet(&vk, &common.network).map_err(|e| anyhow!("{e}"))?;
-            let vk_hash = vk.hash();
-            let (ring_pda, _) = ring_state_pda(&program_id).map_err(|e| anyhow!("{e}"))?;
-            let (root_pda, _) = root_buffer_pda(&program_id).map_err(|e| anyhow!("{e}"))?;
-
-            let l1_client = if dry_run {
-                None
-            } else {
-                let rpc_url = common
-                    .l1_rpc_url
-                    .clone()
-                    .ok_or_else(|| anyhow!("--l1-rpc-url is required when not using --dry-run"))?;
-                Some(SolanaL1Client::new(rpc_url).map_err(|e| anyhow!("{e}"))?)
-            };
-            let blockhash = if let Some(ref c) = l1_client {
-                c.get_latest_blockhash().await.map_err(|e| anyhow!("{e}"))?
-            } else {
-                [0x11u8; 32]
-            };
-
-            let mut txs = Vec::with_capacity(7);
-            for step in 0..4u8 {
-                txs.push(
-                    build_expand_root_buffer_solana_tx_step(&payer, blockhash, program_id, step)
-                        .map_err(|e| anyhow!("{e}"))?,
-                );
-            }
-            txs.push(
-                build_initialize_solana_tx(
-                    &payer,
-                    blockhash,
-                    program_id,
-                    vk_hash,
-                    authority_pk,
-                    min_migration_slots,
-                    denomination_policy,
-                )
-                .map_err(|e| anyhow!("{e}"))?,
-            );
-            txs.extend(
-                build_upload_vk_chunk_solana_txs(&payer, blockhash, program_id, &vk)
-                    .map_err(|e| anyhow!("{e}"))?,
-            );
-            let tx_sizes: Vec<usize> = txs.iter().map(Vec::len).collect();
-            let mut signatures = Vec::new();
-            if let Some(ref c) = l1_client {
-                for tx in &txs {
-                    let sig = c.send_transaction(tx).await.map_err(|e| anyhow!("{e}"))?;
-                    signatures.push(sig);
-                }
-            }
-            emit_json(
-                json!({
-                    "action": "admin_init_ring",
-                    "dry_run": dry_run,
-                    "program_id_hex": hex::encode(program_id),
-                    "ring_state_pda": bs58::encode(ring_pda).into_string(),
-                    "root_buffer_pda": bs58::encode(root_pda).into_string(),
-                    "vk_sha256": hex::encode(vk_hash),
-                    "tx_count": txs.len(),
-                    "tx_sizes": tx_sizes,
-                    "submitted": !dry_run,
-                    "signatures": signatures,
-                }),
-                json_flag,
-            )
-        }
-        AdminCommands::InitVault {
-            common,
-            payer_keypair,
-            mint,
-            token_program,
-            allow_verified_fee_delta,
-            dry_run,
-        } => {
-            let program_id = match common.program_id.as_deref() {
-                Some(raw) => parse_pubkey32(raw)?,
-                None => DEFAULT_RING_PROGRAM_ID,
-            };
-            let mint_bytes = parse_pubkey32(&mint)?;
-            let token_prog_bytes = parse_token_program_id(&token_program)?;
-            let payer = load_or_dry_key(payer_keypair.as_ref(), dry_run)?;
-            let (v_pda, _) = vault_pda(&program_id, &mint_bytes).map_err(|e| anyhow!("{e}"))?;
-            let vault_ta =
-                associated_token_address_for_program(&v_pda, &mint_bytes, &token_prog_bytes)
-                    .map_err(|e| anyhow!("{e}"))?;
-            let l1_client = if dry_run {
-                None
-            } else {
-                let rpc_url = common
-                    .l1_rpc_url
-                    .clone()
-                    .ok_or_else(|| anyhow!("--l1-rpc-url is required when not using --dry-run"))?;
-                Some(SolanaL1Client::new(rpc_url).map_err(|e| anyhow!("{e}"))?)
-            };
-            let blockhash = if let Some(ref c) = l1_client {
-                c.get_latest_blockhash().await.map_err(|e| anyhow!("{e}"))?
-            } else {
-                [0x11u8; 32]
-            };
-            let tx = build_initialize_vault_solana_tx(
-                &payer,
-                blockhash,
-                program_id,
-                mint_bytes,
-                vault_ta,
-                token_prog_bytes,
-                allow_verified_fee_delta,
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            let signature = if let Some(ref c) = l1_client {
-                Some(c.send_transaction(&tx).await.map_err(|e| anyhow!("{e}"))?)
-            } else {
-                None
-            };
-            emit_json(
-                json!({
-                    "action": "admin_init_vault",
-                    "dry_run": dry_run,
-                    "program_id_hex": hex::encode(program_id),
-                    "mint": mint,
-                    "token_program_hex": hex::encode(token_prog_bytes),
-                    "vault_pda": bs58::encode(v_pda).into_string(),
-                    "vault_token_account": bs58::encode(vault_ta).into_string(),
-                    "tx_size": tx.len(),
-                    "submitted": !dry_run,
-                    "signature": signature,
-                }),
-                json_flag,
-            )
         }
     }
 }
@@ -1288,6 +1210,7 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
     );
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
     let passphrase = read_passphrase(&args.common)?;
+    let _lock = lock_wallet(&dir)?;
     let mut wallet = ShieldedWalletState::load_encrypted(&dir, &passphrase)?;
     let program_id = wallet.ring_program_id()?;
     let kp = ShieldedKeypair::from_seed(wallet.master_seed()?);
@@ -1328,7 +1251,7 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
         let (root_pda, _) = pipe_privacy_ring::solana_l1::root_buffer_pda(&program_id)
             .map_err(|e| anyhow!("{e}"))?;
         let root_bytes = l1_client
-            .get_account_data(&root_pda)
+            .get_account_data(&root_pda, slot)
             .await
             .map_err(|e| anyhow!("read root buffer from L1: {e}"))?
             .ok_or_else(|| {
@@ -1401,6 +1324,14 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
             expiry_slot,
             now_unix_secs(),
         );
+        let (_, notes) = built.envelope.unpack()?;
+        chain::remember_outgoing(
+            &mut wallet,
+            &built.instruction.nullifiers[0],
+            2,
+            notes.iter().map(|n| n.to_bytes().to_vec()),
+            expiry_slot,
+        );
         wallet
             .save_encrypted(&dir, &passphrase)
             .context("save note openings before broadcasting the deposit")?;
@@ -1409,6 +1340,7 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
     let mut submitted = false;
     let mut relay_resp = Value::Null;
     let mut l1_signature: Option<String> = None;
+    let mut notes_published = false;
     if direct_l1 {
         use pipe_edge::privacy_l1::{
             load_relayer_keypair, SolanaL1Client, DEFAULT_COMPUTE_UNIT_LIMIT,
@@ -1449,12 +1381,23 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
         )
         .map_err(|e| anyhow!("{e}"))?;
         let sig = l1_client
-            .send_transaction(&tx_wire)
+            .send_and_confirm(&tx_wire)
             .await
             .map_err(|e| anyhow!("{e}"))?;
         l1_signature = Some(sig);
         submitted = true;
-        eprintln!("submitted non-custodial depositor-signed shield tx directly to Solana L1");
+        eprintln!("deposit confirmed on Solana L1");
+        // With its encrypted notes on chain, the deposit can be recovered from the seed alone.
+        let notes = wallet.outgoing_notes.last().cloned();
+        if let Some(notes) = notes {
+            let price = args.priority_fee_microlamports;
+            match chain::publish_notes(&l1_client, &payer_kp, program_id, &notes, price).await {
+                Ok(_) => notes_published = true,
+                Err(e) => eprintln!(
+                    "warning: {e}\nThe deposit is safe in this wallet, but a backup seed cannot recover it until you run `pipe privacy publish-notes`."
+                ),
+            }
+        }
     } else if args.submit {
         let relay_url = format!(
             "{}/_pipe/privacy/v1/relay",
@@ -1497,6 +1440,8 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
             "submitted": submitted,
             "direct_l1": direct_l1,
             "l1_signature": l1_signature,
+            "notes_published": notes_published,
+            "first_nullifier_hex": hex::encode(built.instruction.nullifiers[0]),
             "pending_outputs": wallet.pending_outputs.len(),
             "relay": relay_resp,
         }),
@@ -1504,42 +1449,100 @@ async fn run_shield(args: ShieldArgs, json_flag: bool) -> Result<()> {
     )
 }
 
+fn reserved_until(expiry_slot: u64, what: &str) -> String {
+    format!(
+        "{what} (in case it was delivered anyway, the notes stay reserved until slot {expiry_slot}; run `pipe privacy sync` after that. It says whether the payment landed; pay again only if it did not)"
+    )
+}
+
+/// How well a spend of `selected` hides, judged by how many transfers happened since the newest of
+/// these notes was made: an observer looks for a deposit shortly before a withdrawal. Thresholds
+/// come from `scripts/privacy-pool-sim.py`.
+fn privacy_estimate(wallet: &ShieldedWalletState, selected: &[StoredNote]) -> Value {
+    let leaves = wallet.synced_commitments_hex.len() as u64;
+    let per_transfer = pipe_privacy_ring::DEFAULT_N_OUT as u64;
+    let newest = selected.iter().map(|n| n.leaf_index).max().unwrap_or(0);
+    let since = (leaves / per_transfer).saturating_sub(newest / per_transfer + 1);
+    let weak = since < MIN_TRANSFERS_BEFORE_SPEND;
+    if weak {
+        eprintln!(
+            "warning: weak privacy. Only {since} transfers happened in the pool since these notes were made (recommended: {MIN_TRANSFERS_BEFORE_SPEND} or more), so this spend may be linkable to them. Waiting helps; so does withdrawing a different amount than you deposited."
+        );
+    }
+    json!({
+        "pool_transfers": leaves / per_transfer,
+        "transfers_since_notes_were_made": since,
+        "weak": weak,
+    })
+}
+
+/// Choose up to four notes: the smallest one that is enough, or else the largest ones. Taking them
+/// in wallet order would let anybody block a wallet by sending it worthless notes.
 fn select_notes_for_spend(
     wallet: &ShieldedWalletState,
     asset_hex: &str,
     needed: u64,
 ) -> Result<(Vec<StoredNote>, u64)> {
-    let mut selected = Vec::new();
-    let mut total = 0u64;
-    for note in &wallet.notes {
-        if note.spent
-            || note.asset_hex != asset_hex
-            || note.amount == 0
-            || wallet.is_nullifier_pending(&note.nullifier_hex)
-        {
-            continue;
+    let (reserved, mut usable): (Vec<_>, Vec<_>) = wallet
+        .notes
+        .iter()
+        .filter(|n| !n.spent && n.asset_hex == asset_hex && n.amount > 0)
+        .partition(|n| wallet.is_nullifier_pending(&n.nullifier_hex));
+    // Among equals the oldest hides best.
+    usable.sort_by_key(|n| (std::cmp::Reverse(n.amount), n.leaf_index));
+    let single = usable.iter().filter(|n| n.amount >= needed);
+    let selected: Vec<StoredNote> = match single.min_by_key(|n| (n.amount, n.leaf_index)) {
+        Some(note) => vec![(*note).clone()],
+        None => {
+            let mut total = 0u64;
+            let mut take = Vec::new();
+            for note in usable.iter().take(pipe_privacy_ring::DEFAULT_N_IN) {
+                if total >= needed {
+                    break;
+                }
+                total = total.saturating_add(note.amount);
+                take.push((*note).clone());
+            }
+            take
         }
-        selected.push(note.clone());
-        total = total.saturating_add(note.amount);
-        if total >= needed {
-            break;
-        }
-        if selected.len() >= pipe_privacy_ring::DEFAULT_N_IN {
-            break;
-        }
-    }
+    };
+    let sum = |notes: &mut dyn Iterator<Item = u64>| notes.fold(0u64, u64::saturating_add);
+    let total = sum(&mut selected.iter().map(|n| n.amount));
     ensure!(
         total >= needed,
-        "insufficient shielded balance: have {total} across {} notes, need {needed}",
-        selected.len()
+        "insufficient shielded balance: need {needed}, but the {} largest of {} available notes hold {total} (at most {} fit in one payment); {} more are reserved by payments in flight (run `pipe privacy sync`)",
+        selected.len(),
+        usable.len(),
+        pipe_privacy_ring::DEFAULT_N_IN,
+        sum(&mut reserved.iter().map(|n| n.amount)),
     );
     Ok((selected, total))
+}
+
+fn check_exit_fee(capability: &Value, mint: &[u8; 32], relayer_fee: u64) -> Result<()> {
+    let minimum = capability["min_relayer_fees"].as_array();
+    let Some(minimum) = minimum.filter(|m| !m.is_empty()) else {
+        return Ok(());
+    };
+    let mint = bs58::encode(mint).into_string();
+    let atoms = minimum
+        .iter()
+        .find(|m| m["mint"].as_str() == Some(&mint))
+        .and_then(|m| m["atoms"].as_u64())
+        .ok_or_else(|| anyhow!("the exit hop does not settle transfers of mint {mint}"))?;
+    ensure!(
+        relayer_fee >= atoms,
+        "the exit hop asks for a relayer fee of at least {atoms}; pass --relayer-fee {atoms}"
+    );
+    Ok(())
 }
 
 async fn resolve_hop_descriptors(
     client: &reqwest::Client,
     hop_urls: &[String],
     hops: usize,
+    mint: &[u8; 32],
+    relayer_fee: u64,
 ) -> Result<Vec<MixNodeDescriptor>> {
     ensure!(
         (MIN_MIX_HOPS..=MAX_MIX_HOPS).contains(&hops),
@@ -1551,8 +1554,13 @@ async fn resolve_hop_descriptors(
         hop_urls.len()
     );
     let mut descriptors = Vec::with_capacity(hops);
-    for u in hop_urls {
-        descriptors.push(fetch_hop_descriptor(client, u).await?);
+    for (i, u) in hop_urls.iter().enumerate() {
+        let (descriptor, capability) = fetch_hop_descriptor(client, u).await?;
+        if i + 1 == hops {
+            // The exit hop drops a transfer that does not pay for itself, without telling anybody.
+            check_exit_fee(&capability, mint, relayer_fee)?;
+        }
+        descriptors.push(descriptor);
     }
     Ok(descriptors)
 }
@@ -1567,6 +1575,7 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         .ok_or_else(|| anyhow!("invalid shielded address (expected ppriv2... or ppriv1...; addresses from before the sol_poseidon change must be reissued)"))?;
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
     let passphrase = read_passphrase(&args.common)?;
+    let _lock = lock_wallet(&dir)?;
     let mut wallet = ShieldedWalletState::load_encrypted(&dir, &passphrase)?;
     ensure!(
         !wallet.watch_only,
@@ -1587,7 +1596,6 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
     let (_head_root, head_slot, roots) =
         fetch_roots_and_root_fr(&client, &args.edge_url, &mut wallet, &args.common).await?;
     wallet.known_roots_hex = roots;
-    wallet.reconcile_pending_spends(head_slot);
 
     if !args.force_post_restore_spend {
         if let Err(remaining) = wallet.check_restore_wait_guard(head_slot) {
@@ -1615,6 +1623,7 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         args.force_immediate_spend,
     )?;
     let change = total_in - needed;
+    let privacy = privacy_estimate(&wallet, &selected);
 
     // Strictly local Merkle path computation (NEVER queries `/witness?leaf=N` over the network).
     let local_tree = wallet
@@ -1643,7 +1652,14 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         });
     }
 
-    let descriptors = resolve_hop_descriptors(&client, &args.hop_urls, args.hops).await?;
+    let descriptors = resolve_hop_descriptors(
+        &client,
+        &args.hop_urls,
+        args.hops,
+        &mint_bytes,
+        args.relayer_fee,
+    )
+    .await?;
     let relayer_pk_hash = if args.relayer_fee > 0 {
         let exit_relayer_hex = descriptors
             .last()
@@ -1676,90 +1692,116 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         RouteDiversityPolicy::StrictMultiOperator
     };
     let mut rng = OsRng;
-    let (tx_binding_hash, output_utxos, onion, envelope_version) = match recipient {
-        RecipientAddress::V2(addr_v2) => {
-            let mut outs = vec![HybridOutputSpec {
-                recipient: *addr_v2,
-                asset,
-                amount: args.amount,
-                memo: [0u8; NOTE_MEMO_LEN],
-            }];
-            if change > 0 {
-                outs.push(HybridOutputSpec {
-                    recipient: kp.shielded_address_v2(),
+    let (tx_binding_hash, output_utxos, onion, envelope_version, first_nullifier, notes) =
+        match recipient {
+            RecipientAddress::V2(addr_v2) => {
+                let mut outs = vec![HybridOutputSpec {
+                    recipient: *addr_v2,
                     asset,
-                    amount: change,
+                    amount: args.amount,
                     memo: [0u8; NOTE_MEMO_LEN],
-                });
-            }
-            let (fee_mint, fee_tp) = if args.relayer_fee > 0 && mint_bytes != [0u8; 32] {
-                (Some(mint_bytes), Some(token_program))
-            } else {
-                (None, None)
-            };
-            let built = prover
-                .build_transfer_hybrid_with_l1_meta(
+                }];
+                if change > 0 {
+                    outs.push(HybridOutputSpec {
+                        recipient: kp.shielded_address_v2(),
+                        asset,
+                        amount: change,
+                        memo: [0u8; NOTE_MEMO_LEN],
+                    });
+                }
+                let (fee_mint, fee_tp) = if args.relayer_fee > 0 && mint_bytes != [0u8; 32] {
+                    (Some(mint_bytes), Some(token_program))
+                } else {
+                    (None, None)
+                };
+                let built = prover
+                    .build_transfer_hybrid_with_l1_meta(
+                        &mut rng,
+                        &kp,
+                        &owned_inputs,
+                        &outs,
+                        merkle_root,
+                        ctx,
+                        None,
+                        fee_mint,
+                        fee_tp,
+                    )
+                    .map_err(|e| anyhow!("local hybrid PQ send proof failed: {e}"))?;
+                let onion = build_onion_packet_v2_with_policy(
                     &mut rng,
-                    &kp,
-                    &owned_inputs,
-                    &outs,
-                    merkle_root,
-                    ctx,
-                    None,
-                    fee_mint,
-                    fee_tp,
+                    &descriptors,
+                    &built.envelope,
+                    diversity,
                 )
-                .map_err(|e| anyhow!("local hybrid PQ send proof failed: {e}"))?;
-            let onion = build_onion_packet_v2_with_policy(
-                &mut rng,
-                &descriptors,
-                &built.envelope,
-                diversity,
-            )
-            .map_err(|e| anyhow!("build v2 onion packet failed: {e}"))?;
-            (built.tx_binding_hash, built.output_utxos, onion, 2u8)
-        }
-        RecipientAddress::V1(addr_v1) => {
-            let mut outs = vec![OutputSpec {
-                recipient: addr_v1,
-                asset,
-                amount: args.amount,
-                memo: [0u8; NOTE_MEMO_LEN],
-            }];
-            if change > 0 {
-                outs.push(OutputSpec {
-                    recipient: kp.shielded_address(),
+                .map_err(|e| anyhow!("build v2 onion packet failed: {e}"))?;
+                let (ix, notes) = built.envelope.unpack()?;
+                let notes: Vec<Vec<u8>> = notes.iter().map(|n| n.to_bytes().to_vec()).collect();
+                (
+                    built.tx_binding_hash,
+                    built.output_utxos,
+                    onion,
+                    2u8,
+                    ix.nullifiers[0],
+                    notes,
+                )
+            }
+            RecipientAddress::V1(addr_v1) => {
+                let mut outs = vec![OutputSpec {
+                    recipient: addr_v1,
                     asset,
-                    amount: change,
+                    amount: args.amount,
                     memo: [0u8; NOTE_MEMO_LEN],
-                });
-            }
-            let (fee_mint, fee_tp) = if args.relayer_fee > 0 && mint_bytes != [0u8; 32] {
-                (Some(mint_bytes), Some(token_program))
-            } else {
-                (None, None)
-            };
-            let built = prover
-                .build_transfer_with_l1_meta(
+                }];
+                if change > 0 {
+                    outs.push(OutputSpec {
+                        recipient: kp.shielded_address(),
+                        asset,
+                        amount: change,
+                        memo: [0u8; NOTE_MEMO_LEN],
+                    });
+                }
+                let (fee_mint, fee_tp) = if args.relayer_fee > 0 && mint_bytes != [0u8; 32] {
+                    (Some(mint_bytes), Some(token_program))
+                } else {
+                    (None, None)
+                };
+                let built = prover
+                    .build_transfer_with_l1_meta(
+                        &mut rng,
+                        &kp,
+                        &owned_inputs,
+                        &outs,
+                        merkle_root,
+                        ctx,
+                        None,
+                        fee_mint,
+                        fee_tp,
+                    )
+                    .map_err(|e| anyhow!("local send proof failed: {e}"))?;
+                let onion = build_onion_packet_with_policy(
                     &mut rng,
-                    &kp,
-                    &owned_inputs,
-                    &outs,
-                    merkle_root,
-                    ctx,
-                    None,
-                    fee_mint,
-                    fee_tp,
+                    &descriptors,
+                    &built.envelope,
+                    diversity,
                 )
-                .map_err(|e| anyhow!("local send proof failed: {e}"))?;
-            let onion =
-                build_onion_packet_with_policy(&mut rng, &descriptors, &built.envelope, diversity)
-                    .map_err(|e| anyhow!("build onion packet failed: {e}"))?;
-            (built.tx_binding_hash, built.output_utxos, onion, 1u8)
-        }
-    };
+                .map_err(|e| anyhow!("build onion packet failed: {e}"))?;
+                let (ix, notes) = built.envelope.unpack()?;
+                let notes: Vec<Vec<u8>> = notes.iter().map(|n| n.to_bytes().to_vec()).collect();
+                (
+                    built.tx_binding_hash,
+                    built.output_utxos,
+                    onion,
+                    1u8,
+                    ix.nullifiers[0],
+                    notes,
+                )
+            }
+        };
 
-    // Keep the change note's opening before broadcasting: its blinding exists nowhere else.
+    let binding_hex = hex::encode(tx_binding_hash.to_be_bytes());
+    // Before broadcasting: keep the change note's opening, whose blinding exists nowhere else, and
+    // reserve the inputs. A lost reply or a refusal does not prove that the packet went nowhere,
+    // and paying again from other notes could pay twice. The reservation ends at `expiry_slot`.
     if args.submit {
         let ivk = kp.incoming_viewing_key();
         wallet.record_pending_outputs(
@@ -1769,6 +1811,21 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
             expiry_slot,
             now_unix_secs(),
         );
+        chain::remember_outgoing(
+            &mut wallet,
+            &first_nullifier,
+            envelope_version,
+            notes.into_iter(),
+            expiry_slot,
+        );
+        wallet.record_pending_spend(PendingSpend {
+            tx_binding_hash_hex: binding_hex.clone(),
+            nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
+            expiry_slot,
+            submitted_at_unix: now_unix_secs(),
+            amount: args.amount,
+            asset_hex: asset_hex.clone(),
+        });
         wallet
             .save_encrypted(&dir, &passphrase)
             .context("save change note opening before broadcasting")?;
@@ -1787,30 +1844,16 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
             .body(onion.as_bytes().to_vec())
             .send()
             .await
-            .with_context(|| format!("submit onion packet to {entry_url}"))?;
+            .with_context(|| reserved_until(expiry_slot, &entry_url))?;
         let status = resp.status();
         entry_resp = resp.json().await.unwrap_or(Value::Null);
         ensure!(
             status.is_success(),
-            "entry mix rejected onion: {entry_resp}"
+            "{}: {entry_resp}",
+            reserved_until(expiry_slot, "entry mix rejected onion")
         );
         submitted = true;
     }
-
-    let binding_hex = hex::encode(tx_binding_hash.to_be_bytes());
-    let nf_list: Vec<String> = selected.iter().map(|sn| sn.nullifier_hex.clone()).collect();
-    // Only lock submitted spends as `PendingSpend` until nullifier sync confirms landing or expiry.
-    if submitted {
-        wallet.record_pending_spend(PendingSpend {
-            tx_binding_hash_hex: binding_hex.clone(),
-            nullifiers_hex: nf_list,
-            expiry_slot,
-            submitted_at_unix: now_unix_secs(),
-            amount: args.amount,
-            asset_hex: asset_hex.clone(),
-        });
-    }
-    wallet.save_encrypted(&dir, &passphrase)?;
 
     emit_json(
         json!({
@@ -1819,6 +1862,7 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
             "change": change,
             "relayer_fee": args.relayer_fee,
             "hops": args.hops,
+            "privacy": privacy,
             "expiry_slot": expiry_slot,
             "envelope_version": envelope_version,
             "tx_binding_hash_hex": binding_hex,
@@ -1853,6 +1897,7 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
     );
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
     let passphrase = read_passphrase(&args.common)?;
+    let _lock = lock_wallet(&dir)?;
     let mut wallet = ShieldedWalletState::load_encrypted(&dir, &passphrase)?;
     ensure!(
         !wallet.watch_only,
@@ -1873,7 +1918,6 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
     let (_head_root, head_slot, roots) =
         fetch_roots_and_root_fr(&client, &args.edge_url, &mut wallet, &args.common).await?;
     wallet.known_roots_hex = roots;
-    wallet.reconcile_pending_spends(head_slot);
 
     if !args.force_post_restore_spend {
         if let Err(remaining) = wallet.check_restore_wait_guard(head_slot) {
@@ -1901,6 +1945,7 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
         args.force_immediate_spend,
     )?;
     let change = total_in - needed;
+    let privacy = privacy_estimate(&wallet, &selected);
 
     // Strictly local Merkle path computation (NEVER queries `/witness?leaf=N` over the network).
     let local_tree = wallet
@@ -1929,7 +1974,14 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
         });
     }
 
-    let descriptors = resolve_hop_descriptors(&client, &args.hop_urls, args.hops).await?;
+    let descriptors = resolve_hop_descriptors(
+        &client,
+        &args.hop_urls,
+        args.hops,
+        &mint_bytes,
+        args.relayer_fee,
+    )
+    .await?;
     let relayer_pk_hash = if args.relayer_fee > 0 {
         let exit_relayer_hex = descriptors
             .last()
@@ -1989,7 +2041,10 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
         build_onion_packet_v2_with_policy(&mut rng, &descriptors, &built.envelope, diversity)
             .map_err(|e| anyhow!("build v2 onion packet failed: {e}"))?;
 
-    // Keep the change note's opening before broadcasting: its blinding exists nowhere else.
+    let binding_hex = hex::encode(built.tx_binding_hash.to_be_bytes());
+    // Before broadcasting: keep the change note's opening, whose blinding exists nowhere else, and
+    // reserve the inputs. A lost reply or a refusal does not prove that the packet went nowhere,
+    // and paying again from other notes could pay twice. The reservation ends at `expiry_slot`.
     if args.submit {
         let ivk = kp.incoming_viewing_key();
         wallet.record_pending_outputs(
@@ -1999,6 +2054,22 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
             expiry_slot,
             now_unix_secs(),
         );
+        let (_, notes) = built.envelope.unpack()?;
+        chain::remember_outgoing(
+            &mut wallet,
+            &built.instruction.nullifiers[0],
+            2,
+            notes.iter().map(|n| n.to_bytes().to_vec()),
+            expiry_slot,
+        );
+        wallet.record_pending_spend(PendingSpend {
+            tx_binding_hash_hex: binding_hex.clone(),
+            nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
+            expiry_slot,
+            submitted_at_unix: now_unix_secs(),
+            amount: args.amount,
+            asset_hex: asset_hex.clone(),
+        });
         wallet
             .save_encrypted(&dir, &passphrase)
             .context("save change note opening before broadcasting")?;
@@ -2017,28 +2088,16 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
             .body(onion.as_bytes().to_vec())
             .send()
             .await
-            .with_context(|| format!("submit unshield onion to {entry_url}"))?;
+            .with_context(|| reserved_until(expiry_slot, &entry_url))?;
         let status = resp.status();
         entry_resp = resp.json().await.unwrap_or(Value::Null);
         ensure!(
             status.is_success(),
-            "entry mix rejected unshield: {entry_resp}"
+            "{}: {entry_resp}",
+            reserved_until(expiry_slot, "entry mix rejected unshield")
         );
         submitted = true;
     }
-
-    let binding_hex = hex::encode(built.tx_binding_hash.to_be_bytes());
-    if submitted {
-        wallet.record_pending_spend(PendingSpend {
-            tx_binding_hash_hex: binding_hex.clone(),
-            nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
-            expiry_slot,
-            submitted_at_unix: now_unix_secs(),
-            amount: args.amount,
-            asset_hex: asset_hex.clone(),
-        });
-    }
-    wallet.save_encrypted(&dir, &passphrase)?;
 
     emit_json(
         json!({
@@ -2048,6 +2107,7 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
             "change": change,
             "relayer_fee": args.relayer_fee,
             "hops": args.hops,
+            "privacy": privacy,
             "expiry_slot": expiry_slot,
             "envelope_version": 2,
             "tx_binding_hash_hex": binding_hex,
@@ -2059,242 +2119,270 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
     )
 }
 
+/// Most ciphertexts tried per leaf besides the first.
+const MAX_ALTERNATES: usize = 8;
+
+/// Read one bucket of 64 leaves. Returns the notes found and the size of the Edge PoP's tree.
+async fn sync_note_bucket(
+    client: &reqwest::Client,
+    wallet: &mut ShieldedWalletState,
+    args: &SyncArgs,
+    keys: &ScanKeys,
+    bucket: u64,
+    head_slot: u64,
+) -> Result<(u64, u64)> {
+    let program_id = wallet.ring_program_id()?;
+    let url = format!(
+        "{}/_pipe/privacy/v1/notes?bucket={bucket}",
+        args.edge_url.trim_end_matches('/')
+    );
+    let resp: Value = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("sync encrypted note bucket {bucket}"))?
+        .error_for_status()?
+        .json()
+        .await?;
+    let total_leaves = resp["total_leaves"].as_u64().unwrap_or(0);
+    let notes_arr = resp["notes"].as_array().cloned().unwrap_or_default();
+
+    ensure!(
+        notes_arr.len() == NOTE_SYNC_BUCKET_SIZE,
+        "bucket {bucket} size mismatch: expected {NOTE_SYNC_BUCKET_SIZE}, got {}",
+        notes_arr.len()
+    );
+    let head_root_hex = resp["head_root_hex"]
+        .as_str()
+        .ok_or_else(|| anyhow!("bucket {bucket} missing head_root_hex"))?;
+    ensure!(
+        wallet.known_roots_hex.iter().any(|r| r == head_root_hex),
+        "bucket {bucket} head_root_hex not in verified root history"
+    );
+    let head_root_arr: [u8; 32] = hex::decode(head_root_hex)?
+        .try_into()
+        .map_err(|_| anyhow!("invalid bucket head_root length"))?;
+    let expected_digest_hex = resp["bucket_digest_hex"]
+        .as_str()
+        .ok_or_else(|| anyhow!("bucket {bucket} missing bucket_digest_hex"))?;
+    let digest_entries: Vec<NoteBucketDigestEntry<'_>> = notes_arr
+        .iter()
+        .map(|item| NoteBucketDigestEntry {
+            leaf_index: item["leaf_index"].as_u64().unwrap_or(u64::MAX),
+            note_version: item["note_version"].as_u64().unwrap_or(1) as u8,
+            commitment_hex: item["commitment_hex"].as_str().unwrap_or_default(),
+            epk_hex: item["epk_hex"].as_str().unwrap_or_default(),
+            mlkem_ct_hex: item["mlkem768_ct_hex"].as_str().unwrap_or_default(),
+            nonce_hex: item["nonce_hex"].as_str().unwrap_or_default(),
+            ciphertext_hex: item["ciphertext_hex"].as_str().unwrap_or_default(),
+        })
+        .collect();
+    let computed_digest = compute_note_bucket_digest(
+        &program_id,
+        bucket,
+        total_leaves,
+        &head_root_arr,
+        &digest_entries,
+    );
+    ensure!(
+        hex::encode(computed_digest) == expected_digest_hex,
+        "bucket {bucket} integrity digest mismatch (whole-bucket reject)"
+    );
+    let sign_msg = note_bucket_sign_message(
+        &program_id,
+        bucket,
+        total_leaves,
+        &head_root_arr,
+        &computed_digest,
+    );
+    verify_and_pin_witness_signatures(
+        wallet,
+        &args.common,
+        &resp,
+        &sign_msg,
+        &format!("note bucket {bucket}"),
+    )?;
+
+    let mut v1_candidates = Vec::new();
+    let mut v2_candidates = Vec::new();
+    for item in &notes_arr {
+        let leaf_index = item["leaf_index"].as_u64().unwrap_or(u64::MAX);
+        if leaf_index >= total_leaves {
+            continue;
+        }
+        if let Some(cm_h) = item["commitment_hex"].as_str() {
+            if leaf_index as usize == wallet.synced_commitments_hex.len() {
+                wallet.synced_commitments_hex.push(cm_h.to_string());
+            } else if (leaf_index as usize) < wallet.synced_commitments_hex.len() {
+                ensure!(
+                    wallet.synced_commitments_hex[leaf_index as usize] == cm_h,
+                    "commitment mismatch at leaf {leaf_index} (equivocation detected)"
+                );
+            }
+        }
+        // Whether to read this bucket again must not depend on what this wallet found in it: the PoP
+        // would learn from the difference which notes are whose.
+        let missing = item["epk_hex"]
+            .as_str()
+            .is_none_or(|h| h.bytes().all(|b| b == b'0'));
+        if missing || item["provisional"].as_bool().unwrap_or(false) {
+            wallet.unread_leaves.insert(leaf_index);
+        } else {
+            wallet.unread_leaves.remove(&leaf_index);
+        }
+        if item["crowded"].as_bool().unwrap_or(false) {
+            wallet.crowded_leaves.insert(leaf_index);
+        }
+        if wallet.notes.iter().any(|n| n.leaf_index == leaf_index) {
+            continue;
+        }
+        let commitment = item["commitment_hex"]
+            .as_str()
+            .and_then(|h| Fr::from_be_bytes_canonical(&hex::decode(h).ok()?.try_into().ok()?));
+        let Some(commitment) = commitment else {
+            continue;
+        };
+        // Anybody can offer ciphertexts for a leaf, so there may be several. Only a genuine one
+        // decrypts to the commitment.
+        let alternates = item["alternates"].as_array().into_iter().flatten();
+        for candidate in std::iter::once(item).chain(alternates.take(MAX_ALTERNATES)) {
+            let mut wire = Vec::new();
+            for part in ["epk_hex", "mlkem768_ct_hex", "nonce_hex", "ciphertext_hex"] {
+                let part = candidate[part].as_str().unwrap_or_default();
+                wire.extend(hex::decode(part).unwrap_or_default());
+            }
+            if let Some(n) = EncryptedNotePayload::from_bytes(&wire) {
+                v1_candidates.push((leaf_index, n, commitment));
+            } else if let Some(n) = HybridEncryptedNotePayload::from_bytes(&wire) {
+                v2_candidates.push((leaf_index, n, commitment));
+            }
+        }
+    }
+
+    let found = keys.scan(
+        wallet,
+        &program_id,
+        &v1_candidates,
+        &v2_candidates,
+        head_slot,
+    );
+    Ok((found, total_leaves))
+}
+
+/// Say how payments ended whose fate was open, so that nobody makes one twice.
+fn report_settled(spends: &[SettledSpend]) {
+    for s in spends {
+        let fate = if s.landed {
+            "landed; do not send it again"
+        } else {
+            "expired without landing; its notes are available again"
+        };
+        eprintln!(
+            "payment of {} ({}): {fate}",
+            s.amount, s.tx_binding_hash_hex
+        );
+    }
+}
+
+async fn run_publish_notes(args: PublishNotesArgs, json_flag: bool) -> Result<()> {
+    let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
+    let passphrase = read_passphrase(&args.common)?;
+    let _lock = lock_wallet(&dir)?;
+    let mut wallet = ShieldedWalletState::load_encrypted(&dir, &passphrase)?;
+    let program_id = wallet.ring_program_id()?;
+    let payer = pipe_edge::privacy_l1::load_relayer_keypair(&args.payer_keypair)
+        .map_err(|e| anyhow!("{e}"))?;
+    let client = l1_client(&args.common)?;
+    // Find out which transfers landed, and which notes somebody has published already.
+    let keys = ScanKeys::of(&wallet)?;
+    let report = chain::sync_from_chain(&client, &mut wallet, &keys).await?;
+    wallet.save_encrypted(&dir, &passphrase)?;
+    report_settled(&report.settled_spends);
+    let landed: Vec<_> = wallet
+        .outgoing_notes
+        .iter()
+        .filter(|o| {
+            let mut landed = wallet.l1_transfers.iter();
+            landed.any(|t| t.first_nullifier_hex() == o.first_nullifier_hex)
+        })
+        .cloned()
+        .collect();
+    let mut transactions = 0;
+    for notes in &landed {
+        let price = args.priority_fee_microlamports;
+        transactions += chain::publish_notes(&client, &payer, program_id, notes, price).await?;
+    }
+    emit_json(
+        json!({
+            "action": "publish_notes",
+            "transfers": landed.len(),
+            "transactions": transactions,
+            "settled_spends": report.settled_spends,
+            "waiting_to_land": wallet.outgoing_notes.len() - landed.len(),
+        }),
+        json_flag,
+    )
+}
+
 async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
     let passphrase = read_passphrase(&args.common)?;
+    let _lock = lock_wallet(&dir)?;
     let mut wallet = ShieldedWalletState::load_encrypted(&dir, &passphrase)?;
     let program_id = wallet.ring_program_id()?;
-    let (viewing_sk, ivk, opt_nullifier_sk) = if wallet.watch_only {
-        let ivk_str = wallet
-            .ivk_encoded
-            .as_deref()
-            .ok_or_else(|| anyhow!("watch-only wallet missing ivk_encoded"))?;
-        let ivk =
-            IncomingViewingKey::decode(ivk_str).ok_or_else(|| anyhow!("corrupt stored IVK"))?;
-        (ivk.viewing_sk, ivk, None)
-    } else {
-        let kp = ShieldedKeypair::from_seed(wallet.master_seed()?);
-        (
-            kp.viewing_sk,
-            kp.incoming_viewing_key(),
-            Some(kp.nullifier_sk),
-        )
-    };
-    let hybrid_pool = ivk.expanded_hybrid_pool();
+    let keys = ScanKeys::of(&wallet)?;
+    if args.from_l1 {
+        let report = chain::sync_from_chain(&l1_client(&args.common)?, &mut wallet, &keys).await?;
+        wallet.save_encrypted(&dir, &passphrase)?;
+        report_settled(&report.settled_spends);
+        return emit_json(
+            json!({
+                "action": "sync",
+                "from_l1": true,
+                "head_slot": report.slot,
+                "local_merkle_leaves": wallet.synced_commitments_hex.len(),
+                "pool_transfers": report.transfers,
+                "watch_only": wallet.watch_only,
+                "discovered_notes": report.discovered,
+                "failed_transfers_dropped": report.failed_transfers_dropped,
+                "pending_outputs": wallet.pending_outputs.len(),
+                "total_owned_notes": wallet.notes.len(),
+                "pending_spends": wallet.pending_spends.len(),
+                "settled_spends": report.settled_spends,
+                "unpublished_notes": wallet.outgoing_notes.len(),
+            }),
+            json_flag,
+        );
+    }
 
     let client = anonymous_http_client()?;
     let (_head_root, head_slot, roots) =
         fetch_roots_and_root_fr(&client, &args.edge_url, &mut wallet, &args.common).await?;
     wallet.known_roots_hex = roots;
 
-    // 1. Sync fixed 64-note buckets with hybrid Ed25519 + ML-DSA-65 witness pinning.
+    // 1. Sync fixed 64-note buckets with hybrid Ed25519 + ML-DSA-65 witness pinning. Older buckets
+    // with leaves whose ciphertext was missing or doubtful are read again.
     let mut discovered = 0u64;
     let mut bucket = wallet.synced_bucket_cursor;
-    let mut latest_total_leaves;
-    loop {
-        let url = format!(
-            "{}/_pipe/privacy/v1/notes?bucket={bucket}",
-            args.edge_url.trim_end_matches('/')
-        );
-        let resp: Value = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("sync encrypted note bucket {bucket}"))?
-            .error_for_status()?
-            .json()
-            .await?;
-        let total_leaves = resp["total_leaves"].as_u64().unwrap_or(0);
-        latest_total_leaves = total_leaves;
-        let notes_arr = resp["notes"].as_array().cloned().unwrap_or_default();
-
-        ensure!(
-            notes_arr.len() == NOTE_SYNC_BUCKET_SIZE,
-            "bucket {bucket} size mismatch: expected {NOTE_SYNC_BUCKET_SIZE}, got {}",
-            notes_arr.len()
-        );
-        let head_root_hex = resp["head_root_hex"]
-            .as_str()
-            .ok_or_else(|| anyhow!("bucket {bucket} missing head_root_hex"))?;
-        ensure!(
-            wallet.known_roots_hex.iter().any(|r| r == head_root_hex),
-            "bucket {bucket} head_root_hex not in verified root history"
-        );
-        let head_root_arr: [u8; 32] = hex::decode(head_root_hex)?
-            .try_into()
-            .map_err(|_| anyhow!("invalid bucket head_root length"))?;
-        let expected_digest_hex = resp["bucket_digest_hex"]
-            .as_str()
-            .ok_or_else(|| anyhow!("bucket {bucket} missing bucket_digest_hex"))?;
-        let digest_entries: Vec<NoteBucketDigestEntry<'_>> = notes_arr
-            .iter()
-            .map(|item| NoteBucketDigestEntry {
-                leaf_index: item["leaf_index"].as_u64().unwrap_or(u64::MAX),
-                note_version: item["note_version"].as_u64().unwrap_or(1) as u8,
-                commitment_hex: item["commitment_hex"].as_str().unwrap_or_default(),
-                epk_hex: item["epk_hex"].as_str().unwrap_or_default(),
-                mlkem_ct_hex: item["mlkem768_ct_hex"].as_str().unwrap_or_default(),
-                nonce_hex: item["nonce_hex"].as_str().unwrap_or_default(),
-                ciphertext_hex: item["ciphertext_hex"].as_str().unwrap_or_default(),
-            })
-            .collect();
-        let computed_digest = compute_note_bucket_digest(
-            &program_id,
-            bucket,
-            total_leaves,
-            &head_root_arr,
-            &digest_entries,
-        );
-        ensure!(
-            hex::encode(computed_digest) == expected_digest_hex,
-            "bucket {bucket} integrity digest mismatch (whole-bucket reject)"
-        );
-        let sign_msg = note_bucket_sign_message(
-            &program_id,
-            bucket,
-            total_leaves,
-            &head_root_arr,
-            &computed_digest,
-        );
-        verify_and_pin_witness_signatures(
-            &mut wallet,
-            &args.common,
-            &resp,
-            &sign_msg,
-            &format!("note bucket {bucket}"),
-        )?;
-
-        let mut v1_candidates = Vec::new();
-        let mut v2_candidates = Vec::new();
-        for item in &notes_arr {
-            let leaf_index = item["leaf_index"].as_u64().unwrap_or(u64::MAX);
-            if leaf_index >= total_leaves {
-                continue;
-            }
-            if let Some(cm_h) = item["commitment_hex"].as_str() {
-                if leaf_index as usize == wallet.synced_commitments_hex.len() {
-                    wallet.synced_commitments_hex.push(cm_h.to_string());
-                } else if (leaf_index as usize) < wallet.synced_commitments_hex.len() {
-                    ensure!(
-                        wallet.synced_commitments_hex[leaf_index as usize] == cm_h,
-                        "commitment mismatch at leaf {leaf_index} (equivocation detected)"
-                    );
-                }
-            }
-            if wallet.notes.iter().any(|n| n.leaf_index == leaf_index) {
-                continue;
-            }
-            let note_version = item["note_version"].as_u64().unwrap_or(1) as u8;
-            let (Some(cm_h), Some(epk_h), Some(nonce_h), Some(ct_h)) = (
-                item["commitment_hex"].as_str(),
-                item["epk_hex"].as_str(),
-                item["nonce_hex"].as_str(),
-                item["ciphertext_hex"].as_str(),
-            ) else {
-                continue;
-            };
-            let (Ok(cm_v), Ok(epk_v), Ok(nonce_v), Ok(ct_v)) = (
-                hex::decode(cm_h),
-                hex::decode(epk_h),
-                hex::decode(nonce_h),
-                hex::decode(ct_h),
-            ) else {
-                continue;
-            };
-            let (Ok(cm_arr), Ok(epk), Ok(nonce), Ok(ciphertext)) = (
-                <[u8; 32]>::try_from(cm_v),
-                <[u8; 32]>::try_from(epk_v),
-                <[u8; 12]>::try_from(nonce_v),
-                <[u8; NOTE_CIPHERTEXT_LEN]>::try_from(ct_v),
-            ) else {
-                continue;
-            };
-            let Some(cm_fr) = Fr::from_be_bytes_canonical(&cm_arr) else {
-                continue;
-            };
-            if note_version == 2 {
-                let Some(ml_h) = item["mlkem768_ct_hex"].as_str() else {
-                    continue;
-                };
-                let Ok(ml_v) = hex::decode(ml_h) else {
-                    continue;
-                };
-                let Ok(mlkem_ct) = <[u8; NOTE_MLKEM768_CT_LEN]>::try_from(ml_v) else {
-                    continue;
-                };
-                v2_candidates.push((
-                    leaf_index,
-                    HybridEncryptedNotePayload {
-                        epk,
-                        mlkem_ct,
-                        nonce,
-                        ciphertext,
-                    },
-                    cm_fr,
-                ));
-            } else {
-                v1_candidates.push((
-                    leaf_index,
-                    EncryptedNotePayload {
-                        epk,
-                        nonce,
-                        ciphertext,
-                    },
-                    cm_fr,
-                ));
-            }
-        }
-
-        let mut matched = trial_decrypt_bucket_uniform(&viewing_sk, &program_id, &v1_candidates);
-        matched.extend(trial_decrypt_diversified_bucket_uniform(
-            &hybrid_pool,
-            &program_id,
-            &v2_candidates,
-        ));
-        for (leaf_index, utxo, _dec) in matched {
-            // Reject poisoned/unspendable notes encrypted to our viewing key with someone else's owner_pk_hash.
-            if !ivk.owns_owner_pk_hash(&utxo.owner_pk_hash.to_be_bytes()) {
-                continue;
-            }
-            let cm_fr = utxo_hash(&utxo);
-            let nf_hex = if let Some(nsk) = opt_nullifier_sk {
-                let nf = compute_nullifier(Fr::ZERO, nsk, cm_fr, Fr::from_u64(leaf_index));
-                hex::encode(nf.to_be_bytes())
-            } else {
-                String::new()
-            };
-            let spent = !nf_hex.is_empty() && wallet.spent_nullifiers_hex.contains(&nf_hex);
-            let amt = utxo.amount.to_u64_checked().unwrap_or(0);
-            wallet.notes.push(StoredNote {
-                leaf_index,
-                mint_hex: String::new(),
-                owner_pk_hash_hex: hex::encode(utxo.owner_pk_hash.to_be_bytes()),
-                asset_hex: hex::encode(utxo.asset.to_be_bytes()),
-                amount: amt,
-                blinding_hex: hex::encode(utxo.blinding.to_be_bytes()),
-                ring_program_id_hex: hex::encode(utxo.ring_program_id.to_be_bytes()),
-                epk_x_hex: hex::encode(utxo.epk_x.to_be_bytes()),
-                epk_y_hex: hex::encode(utxo.epk_y.to_be_bytes()),
-                ciphertext_hash_hex: hex::encode(utxo.ciphertext_hash.to_be_bytes()),
-                commitment_hex: hex::encode(cm_fr.to_be_bytes()),
-                nullifier_hex: nf_hex,
-                spent,
-                created_at_unix: now_unix_secs(),
-                created_slot: head_slot,
-            });
-            discovered += 1;
-        }
-
-        let next_start = (bucket + 1).saturating_mul(NOTE_SYNC_BUCKET_SIZE as u64);
-        if next_start >= total_leaves {
+    let reread = wallet.buckets_to_reread();
+    for old in reread {
+        let (found, _) =
+            sync_note_bucket(&client, &mut wallet, &args, &keys, old, head_slot).await?;
+        discovered += found;
+    }
+    let latest_total_leaves = loop {
+        let (found, total_leaves) =
+            sync_note_bucket(&client, &mut wallet, &args, &keys, bucket, head_slot).await?;
+        discovered += found;
+        if (bucket + 1).saturating_mul(NOTE_SYNC_BUCKET_SIZE as u64) >= total_leaves {
             wallet.synced_bucket_cursor = bucket;
-            break;
+            break total_leaves;
         }
         bucket += 1;
-    }
+    };
 
     // Self-created notes are matched by commitment, so they are found even without a ciphertext.
-    let resolved_outputs = match opt_nullifier_sk {
+    let resolved_outputs = match keys.nullifier_sk {
         Some(nsk) => wallet.resolve_pending_outputs(nsk, head_slot),
         None => 0,
     };
@@ -2310,7 +2398,8 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
     }
 
     // 2. Sync fixed 64-entry spent-nullifier buckets with hybrid witness pinning.
-    let mut nf_bucket = wallet.synced_nullifier_bucket_cursor;
+    // One bucket back: a PoP that restarted may list nullifiers of the same slot in another order.
+    let mut nf_bucket = wallet.synced_nullifier_bucket_cursor.saturating_sub(1);
     loop {
         let url = format!(
             "{}/_pipe/privacy/v1/nullifiers?bucket={nf_bucket}",
@@ -2387,8 +2476,16 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
         nf_bucket += 1;
     }
 
-    wallet.reconcile_pending_spends(head_slot);
+    let settled_spends = wallet.reconcile_pending_spends(head_slot);
+    wallet.last_synced_slot = head_slot;
     wallet.save_encrypted(&dir, &passphrase)?;
+    report_settled(&settled_spends);
+    if !wallet.crowded_leaves.is_empty() {
+        eprintln!(
+            "warning: somebody published many versions of {} encrypted notes, and Edge PoPs do not keep them all. If a payment is missing, run `pipe privacy sync --from-l1`.",
+            wallet.crowded_leaves.len()
+        );
+    }
     emit_json(
         json!({
             "action": "sync",
@@ -2405,6 +2502,9 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
             "pending_outputs": wallet.pending_outputs.len(),
             "total_owned_notes": wallet.notes.len(),
             "pending_spends": wallet.pending_spends.len(),
+            "settled_spends": settled_spends,
+            "leaves_without_ciphertext": wallet.unread_leaves.len(),
+            "crowded_leaves": wallet.crowded_leaves.len(),
         }),
         json_flag,
     )
@@ -2441,6 +2541,7 @@ fn run_export_ivk(args: ExportIvkArgs, json_flag: bool) -> Result<()> {
 
 fn run_import_ivk(args: ImportIvkArgs, json_flag: bool) -> Result<()> {
     let dir = resolve_privacy_data_dir(args.common.data_dir.as_deref());
+    let _lock = lock_wallet(&dir)?;
     let wallet_path = dir.join(WALLET_FILE_NAME);
     if wallet_path.exists() && !args.force {
         bail!(
@@ -2515,10 +2616,75 @@ fn run_balance(args: BalanceArgs, json_flag: bool) -> Result<()> {
             "pending_output_atoms": wallet
                 .pending_outputs
                 .iter()
+                // Expired ones have most likely failed. They are kept in case they did not.
+                .filter(|p| p.expiry_slot >= wallet.last_synced_slot)
                 .filter(|p| filter_asset_hex.as_ref().is_none_or(|f| &p.asset_hex == f))
                 .fold(0u64, |acc, p| acc.saturating_add(p.amount)),
             "synced_bucket_cursor": wallet.synced_bucket_cursor,
         }),
         json_flag,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worthless_notes_cannot_block_a_payment() {
+        let mut wallet = ShieldedWalletState::new([1; 32], [2; 32]);
+        let mut add = |amount: u64| {
+            let leaf_index = wallet.notes.len() as u64;
+            wallet.notes.push(StoredNote {
+                leaf_index,
+                mint_hex: String::new(),
+                owner_pk_hash_hex: String::new(),
+                asset_hex: "aa".into(),
+                amount,
+                blinding_hex: String::new(),
+                ring_program_id_hex: String::new(),
+                epk_x_hex: String::new(),
+                epk_y_hex: String::new(),
+                ciphertext_hash_hex: String::new(),
+                commitment_hex: String::new(),
+                nullifier_hex: format!("nf{leaf_index}"),
+                spent: false,
+                created_at_unix: 0,
+                created_slot: 0,
+            });
+        };
+        [1, 1, 1, 1, 100, 60, 60, 1_000]
+            .into_iter()
+            .for_each(&mut add);
+        let pick = |wallet: &ShieldedWalletState, needed| {
+            select_notes_for_spend(wallet, "aa", needed)
+                .map(|(notes, _)| notes.iter().map(|n| n.leaf_index).collect::<Vec<_>>())
+        };
+        assert_eq!(pick(&wallet, 1).unwrap(), [0]);
+        assert_eq!(pick(&wallet, 50).unwrap(), [5]);
+        assert_eq!(pick(&wallet, 1_100).unwrap(), [7, 4]);
+        assert_eq!(pick(&wallet, 1_220).unwrap(), [7, 4, 5, 6]);
+        assert!(pick(&wallet, 1_221).is_err());
+        wallet.record_pending_spend(PendingSpend {
+            tx_binding_hash_hex: "tx".into(),
+            nullifiers_hex: vec!["nf7".into()],
+            expiry_slot: 10,
+            submitted_at_unix: 0,
+            amount: 1_000,
+            asset_hex: "aa".into(),
+        });
+        let err = pick(&wallet, 500).unwrap_err().to_string();
+        assert!(err.contains("1000 more are reserved"), "{err}");
+    }
+
+    #[test]
+    fn exit_fee_is_checked_before_sending() {
+        let mint = [7u8; 32];
+        let cap =
+            json!({"min_relayer_fees": [{"mint": bs58::encode(mint).into_string(), "atoms": 5}]});
+        assert!(check_exit_fee(&json!({}), &mint, 0).is_ok());
+        assert!(check_exit_fee(&cap, &mint, 5).is_ok());
+        assert!(check_exit_fee(&cap, &mint, 4).is_err());
+        assert!(check_exit_fee(&cap, &[8; 32], 9).is_err());
+    }
 }

@@ -8,8 +8,8 @@ use pipe_privacy_ring::{
     groth16::ArkBn254Backend,
     prover::{mint_to_asset_fr, pubkey_to_fr, ClientProver, OutputSpec, ShieldedKeypair},
     state::{
-        MerkleRootRingBuffer, NullifierMarker, RingState, Token2022Extension, VaultAccountingState,
-        SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+        DepositLimits, MerkleRootRingBuffer, NullifierMarker, RingState, Token2022Extension,
+        VaultAccountingState, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
     },
     utxo::{DenominationPolicy, MerkleTree, TxContext},
 };
@@ -19,6 +19,11 @@ use pipe_privacy_ring_program::{
 };
 use rand::{rngs::StdRng, SeedableRng};
 
+const NO_LIMITS: DepositLimits = DepositLimits {
+    max_deposit: u64::MAX,
+    max_total: u64::MAX,
+    guardian: [0; 32],
+};
 const RING_ID: [u8; 32] = [0x50u8; 32];
 const MINT_A: [u8; 32] = [0xAAu8; 32];
 
@@ -80,6 +85,7 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
         [0x77u8; 32],
         &[],
         false,
+        &NO_LIMITS,
         254,
     )
     .unwrap();
@@ -94,6 +100,7 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
             [0x77u8; 32],
             &[],
             false,
+            &NO_LIMITS,
             254,
         ),
         Err(RingError::AlreadyInitialized)
@@ -110,6 +117,7 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
         [0x76u8; 32],
         &[],
         false,
+        &NO_LIMITS,
         252,
     )
     .unwrap();
@@ -125,6 +133,7 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
             [0x78u8; 32],
             &[Token2022Extension::TransferHook],
             false,
+            &NO_LIMITS,
             253,
         ),
         Err(RingError::UnsupportedToken2022Extension)
@@ -380,6 +389,7 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
             [0x75u8; 32],
             &[],
             false,
+            &NO_LIMITS,
             251,
         )
         .unwrap();
@@ -545,20 +555,6 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
     )
     .unwrap_err();
     assert_eq!(err, RingError::DenominationBucketViolation);
-
-    // AnchorNoteDigests instruction decode round-trip (161 B wire format).
-    let mut digest_ix = vec![pipe_privacy_ring_program::instruction::TAG_ANCHOR_NOTE_DIGESTS];
-    digest_ix.extend_from_slice(&[0x12u8; 32]);
-    for i in 0..4u8 {
-        digest_ix.extend_from_slice(&[0xA0 + i; 32]);
-    }
-    assert_eq!(
-        pipe_privacy_ring_program::PrivacyProgramInstruction::decode(&digest_ix).unwrap(),
-        pipe_privacy_ring_program::PrivacyProgramInstruction::AnchorNoteDigests {
-            tx_binding_hash: [0x12u8; 32],
-            note_digests: [[0xA0; 32], [0xA1; 32], [0xA2; 32], [0xA3; 32]],
-        }
-    );
 
     // Versioned verifier upgrade -> 2-step timelocked propose/activate -> tripwire -> irreversible sunset
     // -> chunked PQ proof buffer succeeds AFTER classical sunset (zero fund freeze!).
@@ -829,6 +825,7 @@ fn svm_processor_real_groth16_shield_and_security_rejections() {
         init_vault_ix.extend_from_slice(&MINT_A);
         init_vault_ix.extend_from_slice(&SPL_TOKEN_PROGRAM_ID);
         init_vault_ix.push(0);
+        init_vault_ix.extend_from_slice(&NO_LIMITS.to_bytes());
         let mut tmp_vault = VaultAccountingState::default();
         let mut dctx_unauth = pipe_privacy_ring_program::SbfDispatchContext {
             program_id: RING_ID,
@@ -1236,6 +1233,7 @@ fn live_sbf_entrypoint_wire_tx_spl_cpi_and_security_rejections() {
         vault_a_ta,
         SPL_TOKEN_PROGRAM_ID,
         false,
+        &NO_LIMITS,
     )
     .unwrap();
     exec_wire(&mut ledger, &vault_init_wire, 12, 0).unwrap();
@@ -1311,6 +1309,7 @@ fn live_sbf_entrypoint_wire_tx_spl_cpi_and_security_rejections() {
         vault_22_ta,
         TOKEN_2022_PROGRAM_ID,
         false,
+        &NO_LIMITS,
     )
     .unwrap();
     for bad_data in [
@@ -1680,6 +1679,7 @@ fn live_sbf_entrypoint_wire_tx_spl_cpi_and_security_rejections() {
             v_clean_ta,
             SPL_TOKEN_PROGRAM_ID,
             false,
+            &NO_LIMITS,
         )
         .unwrap();
         assert_eq!(
@@ -1698,36 +1698,6 @@ fn live_sbf_entrypoint_wire_tx_spl_cpi_and_security_rejections() {
             &garbage_mint
         ),
         Err(RingError::UnsupportedToken2022Extension)
-    );
-
-    // 10d. AnchorNoteDigests rejects wrong/uninitialized ring account and accepts initialized ring_pda.
-    let mut anchor_ix = vec![pipe_privacy_ring_program::TAG_ANCHOR_NOTE_DIGESTS];
-    anchor_ix.extend_from_slice(&[0u8; pipe_privacy_ring_program::ANCHOR_NOTE_DIGESTS_BYTES]);
-    let wrong_ring = SbfTestAccount::new_empty([0x71u8; 32], false, false);
-    let anchor_bad_buf = serialize_sbf_input_buffer(&[wrong_ring], &anchor_ix, &RING_ID);
-    let mut anchor_bad_rt = HostSbfRuntime::from_sbf_input_buffer(
-        &anchor_bad_buf,
-        22,
-        &ArkBn254Backend,
-        &FailClosedPqBackend,
-    )
-    .unwrap();
-    assert_eq!(
-        execute_solana_instruction(&mut anchor_bad_rt, &RING_ID, &anchor_ix),
-        Err(RingError::PdaMismatch)
-    );
-    let ok_ring = ledger.get(&ring_pda).cloned().unwrap();
-    let anchor_ok_buf = serialize_sbf_input_buffer(&[ok_ring], &anchor_ix, &RING_ID);
-    let mut anchor_ok_rt = HostSbfRuntime::from_sbf_input_buffer(
-        &anchor_ok_buf,
-        22,
-        &ArkBn254Backend,
-        &FailClosedPqBackend,
-    )
-    .unwrap();
-    assert_eq!(
-        execute_solana_instruction(&mut anchor_ok_rt, &RING_ID, &anchor_ix),
-        Ok(())
     );
 
     // 11. Bogus emergency tripwire witness rejected cleanly through `execute_solana_instruction`.

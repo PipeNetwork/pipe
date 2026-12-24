@@ -1,0 +1,284 @@
+//! Rebuild a wallet from finalized Solana data alone, and put a wallet's own encrypted notes on
+//! chain. No Edge PoP is involved, so none can hide a note or invent a spent one.
+
+use super::ScanKeys;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use pipe_edge::privacy_l1::{order_by_onchain_roots, SettledTransact, SolanaL1Client};
+use pipe_privacy_ring::{
+    encryption::{EncryptedNotePayload, HybridEncryptedNotePayload},
+    field::Fr,
+    solana_l1::{
+        build_publish_notes_solana_txs, decode_ring_state_account, decode_root_buffer_account,
+        note_board_address, ring_state_pda, root_buffer_pda, NoteBundle, NoteBundleAssembler,
+        SigningKey,
+    },
+    store::{L1Transfer, OutgoingNotes, SettledSpend, ShieldedWalletState},
+    utxo::MerkleFrontier,
+    DEFAULT_N_OUT,
+};
+use std::collections::{HashMap, HashSet};
+
+/// Notes are published in several transactions. The next sync starts this many slots back, so it
+/// sees the first part of a bundle whose last part had not landed yet.
+const BOARD_OVERLAP_SLOTS: u64 = 1_000;
+/// Transactions fetched between two progress messages.
+const PROGRESS_STEP: usize = 1_000;
+
+pub struct ChainReport {
+    /// Everything up to this finalized slot has been read.
+    pub slot: u64,
+    pub transfers: usize,
+    pub discovered: u64,
+    pub failed_transfers_dropped: usize,
+    pub settled_spends: Vec<SettledSpend>,
+}
+
+/// Bring `wallet` up to date with L1. The caller saves it.
+pub async fn sync_from_chain(
+    client: &SolanaL1Client,
+    wallet: &mut ShieldedWalletState,
+    keys: &ScanKeys,
+) -> Result<ChainReport> {
+    let l1 = |e: String| anyhow!("read L1: {e}");
+    let program_id = wallet.ring_program_id()?;
+    let ring_pda = ring_state_pda(&program_id)?.0;
+    let root_pda = root_buffer_pda(&program_id)?.0;
+    let mut slot = client.get_slot().await.map_err(l1)?;
+    // An Edge PoP's node may be a few seconds ahead. Going back would briefly undo what it reported.
+    for _ in 0..30 {
+        if slot >= wallet.last_synced_slot || wallet.last_synced_slot - slot > 1_000 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        slot = client.get_slot().await.map_err(l1)?;
+    }
+    ensure!(
+        slot >= wallet.last_synced_slot || wallet.last_synced_slot - slot > 1_000,
+        "this Solana RPC node is behind what this wallet has already seen; try again in a minute"
+    );
+    let ring = client
+        .get_account_data(&ring_pda, slot)
+        .await
+        .map_err(l1)?
+        .ok_or_else(|| anyhow!("privacy ring is not initialized on this cluster"))?;
+    let ring = decode_ring_state_account(&ring)?;
+
+    // 1. Transfers: commitments and spent nullifiers.
+    if wallet.l1_transfers.len() * DEFAULT_N_OUT > wallet.synced_commitments_hex.len() {
+        wallet.l1_transfers.clear();
+        wallet.l1_cursor = None;
+    }
+    let first_new = wallet.l1_transfers.len();
+    let listed = client
+        .get_signatures_since(&root_pda, wallet.l1_cursor.as_deref(), slot)
+        .await
+        .map_err(l1)?;
+    let mut settled = Vec::new();
+    for (i, part) in listed.chunks(PROGRESS_STEP).enumerate() {
+        if i > 0 {
+            eprintln!(
+                "read {} of {} transactions",
+                i * PROGRESS_STEP,
+                listed.len()
+            );
+        }
+        let txs = client.get_ring_transactions(part, &program_id).await;
+        for (slot, tx) in txs.map_err(l1)? {
+            settled.extend(tx.transacts.into_iter().map(|effects| SettledTransact {
+                slot,
+                fee_payer: tx.fee_payer,
+                effects,
+            }));
+        }
+    }
+    // Read after listing, so it covers everything listed.
+    let roots = client
+        .get_account_data(&root_pda, slot)
+        .await
+        .map_err(l1)?
+        .ok_or_else(|| anyhow!("privacy ring has no root buffer"))?;
+    let roots = decode_root_buffer_account(&roots)?.recent_roots();
+    let known: HashSet<[u8; 32]> = roots.iter().copied().collect();
+    let mut frontier = MerkleFrontier::empty();
+    let verified = &wallet.synced_commitments_hex[..first_new * DEFAULT_N_OUT];
+    let verified = verified
+        .iter()
+        .map(|h| {
+            let bytes: [u8; 32] = hex::decode(h).ok()?.try_into().ok()?;
+            Fr::from_be_bytes_canonical(&bytes)
+        })
+        .collect::<Option<Vec<_>>>()
+        .context("corrupt commitment in the wallet")?;
+    frontier.append(&verified).context("commitment tree full")?;
+    let (settled, end) = order_by_onchain_roots(frontier, settled, &known).map_err(l1)?;
+    let leaves = ((first_new + settled.len()) * DEFAULT_N_OUT) as u64;
+    let complete = leaves >= ring.next_leaf_index && known.contains(&end.root().to_be_bytes());
+    if !complete && wallet.l1_cursor.take().is_some() {
+        // A transfer may have been listed only after the cursor had passed it: read it all again.
+        wallet.l1_transfers.clear();
+        return Box::pin(sync_from_chain(client, wallet, keys)).await;
+    }
+    ensure!(
+        complete,
+        "this Solana RPC node returned an incomplete history ({leaves} of {} notes); use one that \
+         keeps all transactions of the privacy ring",
+        ring.next_leaf_index
+    );
+    for (i, t) in settled.iter().enumerate() {
+        let first_leaf = (first_new + i) * DEFAULT_N_OUT;
+        for (k, cm) in t.effects.out_commitments.iter().enumerate() {
+            let (leaf, cm) = (first_leaf + k, hex::encode(cm));
+            match wallet.synced_commitments_hex.get(leaf) {
+                Some(have) if *have == cm => continue,
+                Some(_) => {
+                    eprintln!("warning: an Edge PoP had served wrong commitments; corrected");
+                    wallet.rewind_to_leaf(leaf as u64);
+                }
+                None => {}
+            }
+            wallet.synced_commitments_hex.push(cm);
+            wallet.unread_leaves.insert(leaf as u64);
+        }
+        wallet.l1_transfers.push(L1Transfer {
+            nullifiers_hex: t.effects.nullifiers.iter().map(hex::encode).collect(),
+            fee_payer_hex: hex::encode(t.fee_payer),
+        });
+    }
+    if wallet.synced_commitments_hex.len() as u64 > leaves {
+        eprintln!("warning: an Edge PoP had served commitments that are not on L1; removed");
+        wallet.rewind_to_leaf(leaves);
+    }
+    wallet.adopt_l1_nullifiers();
+    if let Some(last) = listed.last() {
+        wallet.l1_cursor = Some(last.signature.clone());
+    }
+    wallet.known_roots_hex = roots.iter().map(hex::encode).collect();
+    wallet.synced_bucket_cursor =
+        leaves.saturating_sub(1) / pipe_privacy_ring::NOTE_SYNC_BUCKET_SIZE as u64;
+
+    // 2. Encrypted notes. Anybody can publish some for any transfer: try all of them.
+    let board = note_board_address(&program_id)?;
+    let listed = client
+        .get_signatures_since(&board, wallet.l1_board_cursor.as_deref(), slot)
+        .await
+        .map_err(l1)?;
+    let transfer_of: HashMap<String, usize> = wallet
+        .l1_transfers
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.first_nullifier_hex().to_string(), i))
+        .collect();
+    let mut discovered = 0;
+    let mut pool = NoteBundleAssembler::default();
+    for part in listed.chunks(PROGRESS_STEP) {
+        let txs = client.get_ring_transactions(part, &program_id).await;
+        let (mut v1, mut v2) = (Vec::new(), Vec::new());
+        for (_, tx) in txs.map_err(l1)? {
+            for chunk in &tx.note_chunks {
+                let Some(bundle) = pool.push(&tx.fee_payer, chunk) else {
+                    continue;
+                };
+                let first_nullifier = hex::encode(bundle.first_nullifier);
+                let Some(&transfer) = transfer_of.get(&first_nullifier) else {
+                    continue;
+                };
+                // Only the fee payer's are taken as final: a PoP may still have better ones.
+                let last_word =
+                    wallet.l1_transfers[transfer].fee_payer_hex == hex::encode(tx.fee_payer);
+                let bytes_hex = hex::encode(&bundle.bytes);
+                wallet.outgoing_notes.retain(|o| {
+                    o.first_nullifier_hex != first_nullifier || o.bytes_hex != bytes_hex
+                });
+                for i in 0..DEFAULT_N_OUT {
+                    let leaf = transfer * DEFAULT_N_OUT + i;
+                    if last_word {
+                        wallet.unread_leaves.remove(&(leaf as u64));
+                    }
+                    let commitment = &wallet.synced_commitments_hex[leaf];
+                    let commitment = hex::decode(commitment)
+                        .ok()
+                        .and_then(|b| Fr::from_be_bytes_canonical(&b.try_into().ok()?))
+                        .context("corrupt commitment in the wallet")?;
+                    let Some(note) = bundle.note(i) else { continue };
+                    if let Some(n) = EncryptedNotePayload::from_bytes(note) {
+                        v1.push((leaf as u64, n, commitment));
+                    } else if let Some(n) = HybridEncryptedNotePayload::from_bytes(note) {
+                        v2.push((leaf as u64, n, commitment));
+                    }
+                }
+            }
+        }
+        discovered += keys.scan(wallet, &program_id, &v1, &v2, slot);
+    }
+    let resume = listed
+        .iter()
+        .rev()
+        .find(|s| s.slot + BOARD_OVERLAP_SLOTS <= slot);
+    if let Some(s) = resume {
+        wallet.l1_board_cursor = Some(s.signature.clone());
+    }
+
+    // 3. Settle what this wallet was waiting for. L1 was read completely up to `slot`.
+    if let Some(nsk) = keys.nullifier_sk {
+        discovered += wallet.resolve_pending_outputs(nsk, slot) as u64;
+    }
+    wallet.crowded_leaves.clear(); // every published version was tried
+    let settled_spends = wallet.reconcile_pending_spends(slot);
+    wallet.last_synced_slot = slot;
+    Ok(ChainReport {
+        slot,
+        transfers: wallet.l1_transfers.len(),
+        discovered,
+        failed_transfers_dropped: wallet.drop_failed_transfers(slot),
+        settled_spends,
+    })
+}
+
+/// Keep the encrypted notes of a transfer about to be broadcast.
+pub fn remember_outgoing(
+    wallet: &mut ShieldedWalletState,
+    first_nullifier: &[u8; 32],
+    note_version: u8,
+    notes: impl Iterator<Item = Vec<u8>>,
+    expiry_slot: u64,
+) {
+    wallet.record_outgoing_notes(OutgoingNotes {
+        first_nullifier_hex: hex::encode(first_nullifier),
+        note_version,
+        bytes_hex: notes.map(hex::encode).collect(),
+        expiry_slot,
+    });
+}
+
+/// Publish the encrypted notes of one transfer and wait until they are confirmed. Returns the
+/// number of transactions.
+pub async fn publish_notes(
+    client: &SolanaL1Client,
+    payer: &SigningKey,
+    program_id: [u8; 32],
+    notes: &OutgoingNotes,
+    compute_unit_price: u64,
+) -> Result<usize> {
+    let bundle = NoteBundle {
+        first_nullifier: hex::decode(&notes.first_nullifier_hex)?
+            .try_into()
+            .map_err(|_| anyhow!("corrupt outgoing notes"))?,
+        note_version: notes.note_version,
+        bytes: hex::decode(&notes.bytes_hex)?,
+    };
+    let blockhash = client.get_latest_blockhash().await;
+    let txs = build_publish_notes_solana_txs(
+        payer,
+        blockhash.map_err(|e| anyhow!(e))?,
+        program_id,
+        &bundle,
+        compute_unit_price,
+    )?;
+    let sends = txs.iter().map(|tx| client.send_and_confirm(tx));
+    for result in futures_util::future::join_all(sends).await {
+        if let Err(e) = result {
+            bail!("publish encrypted notes: {e}");
+        }
+    }
+    Ok(txs.len())
+}

@@ -19,7 +19,7 @@ use crate::utxo::{
 use crate::verifier::{verify_groth16_proof, Groth16VerifyingKey};
 use ark_bn254::Bn254;
 use ark_groth16::ProvingKey;
-use ml_kem::DecapsulationKey768;
+pub use ml_kem::DecapsulationKey768;
 use rand::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;

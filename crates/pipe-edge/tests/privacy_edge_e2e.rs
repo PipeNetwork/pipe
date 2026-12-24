@@ -670,17 +670,15 @@ async fn privacy_edge_three_hop_real_groth16_cover_and_l1_sync_submit() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
-    ps3.set_anchor_notes_on_l1(true);
     let sigs = ps3
         .flush_exit_batch_to_l1(&l1_client, &relayer_key, now_ms + 10_000)
         .await
         .unwrap();
-    // 2 exit envelopes => 2 Transact + 1 AnchorEncryptedNotes (v1) + 1 AnchorNoteDigests (v2).
-    assert_eq!(sigs.len(), 4);
-    assert_eq!(ps3.l1_txs_submitted(), 4);
+    assert_eq!(sigs.len(), 2);
+    assert_eq!(ps3.l1_txs_submitted(), 2);
     {
         let wires = submitted_wires.lock().unwrap();
-        assert_eq!(wires.len(), 4);
+        assert_eq!(wires.len(), 2);
         for w in wires.iter() {
             assert!(w.len() <= SOLANA_WIRE_MAX_BYTES);
         }

@@ -65,6 +65,10 @@ pub enum RingError {
     InvalidTripwireWitness = 6029,
     /// Chunked PQ proof buffer is malformed, incomplete, or digest-mismatched.
     InvalidProofBuffer = 6030,
+    /// Deposits into this vault are paused. Withdrawals keep working.
+    DepositsPaused = 6031,
+    /// Deposit is above the vault's per-deposit or total limit.
+    DepositLimitExceeded = 6032,
 }
 
 impl RingError {
