@@ -172,6 +172,18 @@ async fn privacy_cli_ceremony_real_groth16_and_anonymity_guards() {
     assert_eq!(sync_json["result"]["hybrid_witness_verified"], true);
     assert_eq!(sync_json["result"]["local_merkle_leaves"], 4);
 
+    // 3a. An edge this wallet has never used is refused while nothing vouches for its tree.
+    let stranger = run_privacy(
+        wallet_dir.path(),
+        &["--output", "json", "privacy", "sync", "--edge-url", &u2],
+    );
+    assert!(!stranger.status.success());
+    let stranger = String::from_utf8_lossy(&stranger.stdout).into_owned();
+    assert!(
+        stranger.contains("has never used") && stranger.contains("--l1-rpc-url"),
+        "{stranger}"
+    );
+
     // 3b. Watch-only IVK export/import: syncs and sees balance, refuses send.
     let ivk_out = run_privacy(
         wallet_dir.path(),

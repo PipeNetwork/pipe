@@ -1542,10 +1542,11 @@ fn test_18_wallet_restore_link_or_wait_and_expiry_bounds() {
     let mut restored =
         ShieldedWalletState::restore_from_seed(seed, RING_ID, 500, DEFAULT_RESTORE_WAIT_SLOTS);
     assert_eq!(restored.restored_at_slot, Some(500));
-    assert_eq!(restored.restore_wait_until_slot, 800);
-    assert_eq!(restored.check_restore_wait_guard(500), Err(300));
-    assert_eq!(restored.check_restore_wait_guard(799), Err(1));
-    assert_eq!(restored.check_restore_wait_guard(800), Ok(()));
+    let until = 500 + DEFAULT_RESTORE_WAIT_SLOTS;
+    assert_eq!(restored.restore_wait_until_slot, until);
+    assert_eq!(restored.check_restore_wait_guard(500), Err(until - 500));
+    assert_eq!(restored.check_restore_wait_guard(until - 1), Err(1));
+    assert_eq!(restored.check_restore_wait_guard(until), Ok(()));
 
     // Pending spend locks nullifier while active and unlocks when expired unmined.
     let mut nf_note = pipe_privacy_ring::store::StoredNote {
@@ -1569,6 +1570,7 @@ fn test_18_wallet_restore_link_or_wait_and_expiry_bounds() {
     restored.record_pending_spend(PendingSpend {
         tx_binding_hash_hex: "aa".repeat(32),
         nullifiers_hex: vec!["bb".repeat(32)],
+        out_commitments_hex: vec!["dd".repeat(32)],
         expiry_slot: 600,
         submitted_at_unix: 1_700_000_000,
         amount: 64,
@@ -1600,14 +1602,14 @@ fn test_18_wallet_restore_link_or_wait_and_expiry_bounds() {
     .is_err());
     assert!(ShieldedWalletState::validate_expiry_slot(
         100,
-        400,
+        100 + DEFAULT_MAX_EXPIRY_SLOT_DELTA,
         DEFAULT_MAX_EXPIRY_SLOT_DELTA,
         false
     )
     .is_ok());
     assert!(ShieldedWalletState::validate_expiry_slot(
         100,
-        401,
+        101 + DEFAULT_MAX_EXPIRY_SLOT_DELTA,
         DEFAULT_MAX_EXPIRY_SLOT_DELTA,
         false
     )

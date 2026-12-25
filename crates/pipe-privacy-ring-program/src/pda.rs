@@ -39,7 +39,7 @@ pub fn find_program_address(
         addr: *const u8,
         len: u64,
     }
-    extern "C" {
+    pipe_privacy_ring::solana_syscalls! {
         fn sol_try_find_program_address(
             seeds_addr: *const SolBytes,
             seeds_len: u64,
@@ -134,7 +134,7 @@ pub fn derive_mint_asset_id_fp(mint: &[u8; 32]) -> Result<[u8; 32], RingError> {
         addr: *const u8,
         len: u64,
     }
-    extern "C" {
+    pipe_privacy_ring::solana_syscalls! {
         fn sol_sha256(vals: *const SolBytes, val_len: u64, hash_result: *mut u8) -> u64;
     }
     let domain = b"pipe-privacy-asset-v1\n";
@@ -190,7 +190,7 @@ pub fn derive_pubkey_fr(pubkey: &[u8; 32]) -> Result<[u8; 32], RingError> {
         addr: *const u8,
         len: u64,
     }
-    extern "C" {
+    pipe_privacy_ring::solana_syscalls! {
         fn sol_sha256(vals: *const SolBytes, val_len: u64, hash_result: *mut u8) -> u64;
     }
     let domain = b"pipe-privacy-pubkey-v1\n";
@@ -234,7 +234,7 @@ pub fn sha256_bytes(data: &[u8]) -> Result<[u8; 32], RingError> {
         addr: *const u8,
         len: u64,
     }
-    extern "C" {
+    pipe_privacy_ring::solana_syscalls! {
         fn sol_sha256(vals: *const SolBytes, val_len: u64, hash_result: *mut u8) -> u64;
     }
     let slice = SolBytes {

@@ -32,7 +32,7 @@ pub const SCALAR_BYTES: usize = 32;
 pub const PAIRING_ELEMENT_BYTES: usize = G1_BYTES + G2_BYTES;
 
 #[cfg(target_os = "solana")]
-extern "C" {
+crate::solana_syscalls! {
     fn sol_alt_bn128_group_op(
         group_op: u64,
         input: *const u8,

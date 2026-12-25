@@ -12,7 +12,7 @@ use pipe_privacy_ring::{
         note_board_address, ring_state_pda, root_buffer_pda, NoteBundle, NoteBundleAssembler,
         SigningKey,
     },
-    store::{L1Transfer, OutgoingNotes, SettledSpend, ShieldedWalletState},
+    store::{L1Transfer, OutgoingNotes, RingCheckpoint, SettledSpend, ShieldedWalletState},
     utxo::MerkleFrontier,
     DEFAULT_N_OUT,
 };
@@ -31,6 +31,25 @@ pub struct ChainReport {
     pub discovered: u64,
     pub failed_transfers_dropped: usize,
     pub settled_spends: Vec<SettledSpend>,
+}
+
+/// How many leaves the ring has, and under which root.
+pub async fn ring_checkpoint(
+    client: &SolanaL1Client,
+    program_id: &[u8; 32],
+) -> Result<RingCheckpoint> {
+    let ring_pda = ring_state_pda(program_id)?.0;
+    let (slot, ring) = client
+        .get_account_at(&ring_pda, 0)
+        .await
+        .map_err(|e| anyhow!("read the ring on L1: {e}"))?;
+    let ring = ring.ok_or_else(|| anyhow!("privacy ring is not initialized on this cluster"))?;
+    let ring = decode_ring_state_account(&ring)?;
+    Ok(RingCheckpoint {
+        slot,
+        leaves: ring.next_leaf_index,
+        root_hex: hex::encode(ring.current_root),
+    })
 }
 
 /// Bring `wallet` up to date with L1. The caller saves it.

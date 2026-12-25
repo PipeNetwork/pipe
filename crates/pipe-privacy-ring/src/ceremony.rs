@@ -1932,7 +1932,14 @@ impl CeremonyKeyBundle {
     }
 
     pub fn load_from_dir(dir: &Path) -> Result<Self, CeremonyError> {
-        let pk = load_pk_file(&dir.join(PK_FILE_NAME))?;
+        Self::load_with(dir, load_pk_file)
+    }
+
+    fn load_with(
+        dir: &Path,
+        load_pk: impl Fn(&Path) -> Result<ProvingKey<Bn254>, CeremonyError>,
+    ) -> Result<Self, CeremonyError> {
+        let pk = load_pk(&dir.join(PK_FILE_NAME))?;
         let (vk, vk_circuit_id) = parse_vk_json(&std::fs::read(dir.join(VK_FILE_NAME))?)?;
         let tx_bytes = std::fs::read(dir.join(TRANSCRIPT_FILE_NAME))?;
         let transcript: CeremonyTranscript = serde_json::from_slice(&tx_bytes)?;
@@ -1957,6 +1964,91 @@ pub fn load_pk_file(path: &Path) -> Result<ProvingKey<Bn254>, CeremonyError> {
     let bytes = std::fs::read(path)?;
     ProvingKey::<Bn254>::deserialize_compressed(&bytes[..])
         .map_err(|e| CeremonyError::Ark(e.to_string()))
+}
+
+/// Like [`load_pk_file`], for wallets, which load the same key for every payment. Checking its
+/// 200,000 points takes 10 seconds or more, so the first call leaves a copy in `private_dir` that
+/// later calls use without checking the points again.
+///
+/// The copy counts only if it was made from exactly this proving key, is undamaged, and belongs to
+/// the owner of `private_dir`, who alone may write it. It is not kept next to the proving key,
+/// because whoever hands out that file could add a "copy" of their own. Ceremony commands never use
+/// it.
+pub fn load_pk_file_once_checked(
+    path: &Path,
+    private_dir: &Path,
+) -> Result<ProvingKey<Bn254>, CeremonyError> {
+    let bytes = std::fs::read(path)?;
+    let copy = private_dir.join("pk.checked");
+    if let Some(pk) = checked_copy::read(&copy, &bytes) {
+        return Ok(pk);
+    }
+    let pk = ProvingKey::<Bn254>::deserialize_compressed(&bytes[..])
+        .map_err(|e| CeremonyError::Ark(e.to_string()))?;
+    // Without a copy (e.g. in a read-only directory) it is slow, but works.
+    let _ = checked_copy::write(&copy, &bytes, &pk);
+    Ok(pk)
+}
+
+/// `magic || SHA-256(proving key file) || SHA-256(body) || body`, body: the key, uncompressed.
+#[cfg(unix)]
+mod checked_copy {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    const MAGIC: &[u8; 32] = b"pipe-privacy checked pk bn254 v1";
+    const HEADER: usize = 96;
+
+    pub fn read(copy: &Path, bytes: &[u8]) -> Option<ProvingKey<Bn254>> {
+        let owner = std::fs::metadata(copy.parent()?).ok()?.uid();
+        let mut file = std::fs::File::open(copy).ok()?;
+        // Of the opened file, so that it cannot be swapped after the check.
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.uid() != owner || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).ok()?;
+        let (header, body) = data.split_at_checked(HEADER)?;
+        if header[..32] != MAGIC[..]
+            || header[32..64] != Sha256::digest(bytes)[..]
+            || header[64..] != Sha256::digest(body)[..]
+        {
+            return None;
+        }
+        ProvingKey::<Bn254>::deserialize_uncompressed_unchecked(body).ok()
+    }
+
+    pub fn write(copy: &Path, bytes: &[u8], pk: &ProvingKey<Bn254>) -> Result<(), CeremonyError> {
+        let mut data = vec![0u8; HEADER];
+        pk.serialize_uncompressed(&mut data)
+            .map_err(|e| CeremonyError::Ark(e.to_string()))?;
+        let body = Sha256::digest(&data[HEADER..]);
+        data[..32].copy_from_slice(MAGIC);
+        data[32..64].copy_from_slice(&Sha256::digest(bytes));
+        data[64..HEADER].copy_from_slice(&body);
+        let dir = copy.parent().unwrap_or(Path::new("."));
+        let name = copy
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pk.checked");
+        write_atomic(dir, name, &data) // readable and writable by its owner only
+    }
+}
+
+/// Elsewhere there is no simple way to tell who may have written a file.
+#[cfg(not(unix))]
+mod checked_copy {
+    use super::*;
+
+    pub fn read(_: &Path, _: &[u8]) -> Option<ProvingKey<Bn254>> {
+        None
+    }
+
+    pub fn write(_: &Path, _: &[u8], _: &ProvingKey<Bn254>) -> Result<(), CeremonyError> {
+        Ok(())
+    }
 }
 
 fn vk_json(vk: &Groth16VerifyingKey, circuit_id: &str) -> Result<String, CeremonyError> {
@@ -2081,7 +2173,8 @@ pub fn devnet_ceremony_bundle() -> &'static CeremonyKeyBundle {
             "pipe-privacy-devnet-ceremony-{}",
             &hex::encode(expected)[..16]
         ));
-        if let Ok(loaded) = CeremonyKeyBundle::load_from_dir(&cache_dir) {
+        let load_pk = |path: &Path| load_pk_file_once_checked(path, &cache_dir);
+        if let Ok(loaded) = CeremonyKeyBundle::load_with(&cache_dir, load_pk) {
             if loaded.vk.hash() == expected {
                 return loaded;
             }
@@ -2101,6 +2194,57 @@ pub fn devnet_ceremony_bundle() -> &'static CeremonyKeyBundle {
         let _ = bundle.save_to_dir(&cache_dir);
         bundle
     })
+}
+
+#[cfg(all(test, unix))]
+mod checked_copy_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The copy is used only if it belongs to this very key, is whole, and was not writable by
+    /// others. A copy that is used gives the same key.
+    #[test]
+    fn only_a_genuine_copy_is_used() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let (pk, _) =
+            Groth16::<Bn254>::circuit_specific_setup(PassMembershipCircuit::empty(), &mut rng)
+                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PK_FILE_NAME);
+        let copy = dir.path().join("pk.checked");
+        let mut bytes = Vec::new();
+        pk.serialize_compressed(&mut bytes).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let load = || load_pk_file_once_checked(&path, dir.path()).unwrap();
+        let used = || checked_copy::read(&copy, &bytes);
+        assert!(used().is_none());
+        assert!(load() == pk);
+        assert!(used().unwrap() == pk);
+
+        let mode = |m| std::fs::set_permissions(&copy, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o666);
+        assert!(used().is_none(), "writable by others");
+        mode(0o600);
+        assert!(used().is_some());
+
+        assert!(
+            checked_copy::read(&copy, b"another key").is_none(),
+            "made from another key"
+        );
+        let genuine = std::fs::read(&copy).unwrap();
+        for at in [0, 40, 70, 96, genuine.len() - 1] {
+            let mut bad = genuine.clone();
+            bad[at] ^= 1;
+            std::fs::write(&copy, &bad).unwrap();
+            assert!(used().is_none(), "byte {at} changed");
+        }
+        std::fs::write(&copy, &genuine[..50]).unwrap();
+        assert!(used().is_none(), "cut off");
+        // A bad copy is replaced, not trusted and not fatal.
+        assert!(load() == pk);
+        assert!(used().is_some());
+    }
 }
 
 #[cfg(test)]

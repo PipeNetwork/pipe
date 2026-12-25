@@ -13,6 +13,7 @@ pub mod pq_sponge;
 pub mod proto_wire;
 pub mod r1cs;
 pub mod state;
+pub mod syscalls;
 pub mod utxo;
 pub mod verifier;
 

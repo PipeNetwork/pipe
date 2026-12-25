@@ -237,5 +237,114 @@ run_mutant \
   "self.notes[first_leaf..].iter().all(|n| !n.is_unknown());" \
   pipe-edge "--lib" privacy::settlement_tests::garbage_never_becomes_the_pops_own
 
+run_mutant \
+  "believe_an_edge_that_a_payment_failed" \
+  "src/privacy.rs" \
+  "wallet.reconcile_pending_spends(0);" \
+  "wallet.reconcile_pending_spends(head_slot);" \
+  pipe "--test privacy_chain_recovery" a_lying_edge_cannot_make_anybody_pay_twice
+
+run_mutant \
+  "believe_older_roots_unchecked" \
+  "src/privacy.rs" \
+  "roots.retain(|r| on_chain.contains(&r.to_ascii_lowercase()));" \
+  "let _ = on_chain;" \
+  pipe "--test privacy_chain_recovery" a_lying_edge_cannot_make_anybody_pay_twice
+
+run_mutant \
+  "skip_nullifiers_the_edge_leaves_out" \
+  "src/privacy.rs" \
+  "let nf = nf.ok_or_else(|| {" \
+  "let nf = nf.or(Some([0; 32])).ok_or_else(|| {" \
+  pipe "--test privacy_chain_recovery" a_lying_edge_cannot_make_anybody_pay_twice
+
+run_mutant \
+  "trust_any_first_edge" \
+  "src/privacy.rs" \
+  "|| wallet.is_blank()" \
+  "|| wallet.edges.is_empty()" \
+  pipe "--test privacy_chain_recovery" a_lying_edge_cannot_make_anybody_pay_twice
+
+run_mutant \
+  "circuit_free_equality" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "    // (a - b) * eq == 0
+    cs.enforce_r1cs_constraint(
+        || lc_sub(a.lc(), b.lc())," \
+  "    // (a - b) * eq == 0
+    cs.enforce_r1cs_constraint(
+        LinearCombination::new," \
+  pipe-privacy-ring "--test circuit_soundness" every_wire_follows_from_the_private_inputs
+
+run_mutant \
+  "circuit_free_sbox" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "cs.enforce_r1cs_constraint(|| t2.lc(), || t2.lc(), || t4.lc())?;" \
+  "" \
+  pipe-privacy-ring "--test circuit_soundness" every_wire_follows_from_the_private_inputs
+
+run_mutant \
+  "circuit_free_materialized_lane" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "enforce_zero(cs, lc_sub(s2.lc(), state[2].clone()))?;" \
+  "" \
+  pipe-privacy-ring "--test circuit_soundness" every_wire_follows_from_the_private_inputs
+
+run_mutant \
+  "circuit_any_dummy_flag" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "enforce_bool(&cs, is_dummy)?;" \
+  "" \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
+run_mutant \
+  "circuit_any_shield_flag" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "enforce_bool(&cs, ish)?;" \
+  "" \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
+run_mutant \
+  "circuit_dummy_with_money" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "            cs.enforce_r1cs_constraint(
+                || is_dummy.lc(),
+                || amount_var.lc()," \
+  "            cs.enforce_r1cs_constraint(
+                LinearCombination::new,
+                || amount_var.lc()," \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
+run_mutant \
+  "circuit_unbounded_output" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "            let _ = enforce_range_bits::<64>(&cs, amount_var)?;
+            enforce_eq(&cs, prog_var, pub_prog_id)?;
+            let cm" \
+  "            enforce_eq(&cs, prog_var, pub_prog_id)?;
+            let cm" \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
+run_mutant \
+  "circuit_unbounded_fee" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "let _ = enforce_range_bits::<64>(&cs, fee)?;" \
+  "" \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
+run_mutant \
+  "circuit_no_membership" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "|| lc_sub(cur.lc(), pub_root.lc())," \
+  "LinearCombination::new," \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
+run_mutant \
+  "circuit_no_ownership" \
+  "crates/pipe-privacy-ring/src/groth16.rs" \
+  "enforce_eq(&cs, derived_owner, owner_var)?;" \
+  "let _ = (derived_owner, owner_var);" \
+  pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
+
 [ "$KILLED" -gt 0 ] || { echo "no such mutant"; exit 1; }
 echo "=== $KILLED PRIVACY MUTANTS KILLED ==="

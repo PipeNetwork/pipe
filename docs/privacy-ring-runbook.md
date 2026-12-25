@@ -1,7 +1,9 @@
 # Privacy Ring runbook
 
 How to launch, watch and, if needed, stop a Privacy Ring. `scripts/test-privacy-localnet.sh` runs
-the same steps against a throwaway validator; run it before touching a public cluster.
+the same steps against a throwaway validator. `scripts/test-privacy-cluster.py` runs a ring under
+load on several validators while validators, edges and the network between them fail. Run both
+before touching a public cluster.
 
 ## Before mainnet
 
@@ -14,13 +16,17 @@ All of these must be true. None can be replaced by a passing test suite.
 - [ ] The multisig exists, with a time delay, and its members have practised signing.
 - [ ] Somebody holds the guardian key and can be reached at any hour.
 - [ ] Legal advice on operating a privacy pool has been taken for every operator's jurisdiction.
-- [ ] The local rehearsal passes, and the ring has run on devnet for some weeks under load.
+- [ ] The local rehearsal and the cluster test pass, and the ring has run on devnet for some weeks under load.
 
 ## Build
 
 ```sh
 scripts/build-privacy-program.sh
 ```
+
+The result is SBPF v3. Mainnet refuses to deploy anything older (SIMD-0500, active since December
+2026). Test validators do not check this for programs given with `--upgradeable-program`, so always
+rehearse with `solana program deploy`.
 
 The toolchain is pinned by SHA-256 and source paths are removed from the binary, so two people who
 build the same commit on Linux x86-64 get the same hash. Have at least two do so. After deployment
@@ -100,7 +106,8 @@ the instruction for the multisig. Raise the caps in steps, and only after quiet 
 edge broadcast. Keep it across restarts. It shrinks by itself once the notes are on chain. An edge keeps about 11 KB of memory per transfer.
 
 Every transfer creates four small accounts on Solana, which mark its inputs as spent and stay
-forever. The relayer pays for them: about 0.006 SOL per transfer, far more than the fees. Set the
+forever. The relayer pays for them, usually far more than the fees. The price depends on the rent
+Solana charges, which changed in 2026: ask the cluster with `solana rent 88`, times four. Set the
 minimum relayer fee to cover it, and alert well before the relayer key runs out of SOL.
 
 ## Watch
@@ -138,12 +145,21 @@ Withdrawals and private transfers keep working. Nobody can stop those, on purpos
   node and restart; it rebuilds from the chain.
 - **Transactions do not settle.** Check the relayer's SOL first, then its RPC node, then priority
   fees (`PIPE_PRIVACY_PRIORITY_FEE_MICROLAMPORTS`). Unsettled payments expire after about two
-  minutes. `pipe privacy sync` then says so and releases the money; nobody should pay again before.
+  minutes. `pipe privacy sync --l1-rpc-url URL` then says so and releases the money; nobody should
+  pay again before. Without a Solana RPC node the wallet keeps the money reserved, because an edge
+  alone could hide that a payment landed, and have it made twice.
 - **Edges fall behind although their RPC nodes work.** Somebody may be sending transactions that
   mention the ring's accounts. An edge has to look at those that land within a few seconds of a real
   transfer, and skips the rest. So it only falls behind while more of them arrive than it can fetch,
   each at a transaction fee. Payments expire at worst; nothing is lost. Raise
   `PIPE_PRIVACY_RPC_CONCURRENCY`, and use RPC nodes that allow more requests per second.
+- **An edge is gone.** Its users switch with `--edge-url` and `--hop-url`. A wallet accepts an edge
+  it has never used only if it can compare the edge's tree with Solana, so they also pass
+  `--l1-rpc-url`. Payments that were waiting inside the lost edge expire after about two minutes.
+- **An edge has new witness keys.** Wallets that used it refuse it, because somebody may be
+  impersonating it. Keep the edge's node key across reinstallations. If it is lost, publish the new
+  keys where users can check them; they pass them once with `--witness-ed25519-pubkey` and
+  `--witness-mldsa65-pubkey`.
 - **All edges are gone.** Users lose nothing: `pipe privacy restore --from-l1 --seed-file FILE
   --l1-rpc-url URL` rebuilds a wallet from its seed. Spending needs two edges again.
 - **A recipient does not see a payment.** They run `pipe privacy sync --from-l1`. If it is still

@@ -182,7 +182,7 @@ pub fn hash_pair(left: Fr, right: Fr) -> Fr {
         ptr: *const u8,
         len: u64,
     }
-    extern "C" {
+    crate::solana_syscalls! {
         fn sol_poseidon(
             parameters: u64,
             endianness: u64,

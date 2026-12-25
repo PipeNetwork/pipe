@@ -37,7 +37,7 @@ pub fn program_binary() -> Vec<u8> {
     let path = std::env::var("PIPE_PRIVACY_PROGRAM_SO").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../target/sbpf-solana-solana/release/pipe_privacy_ring_program.so"
+            "/../../../target/sbpfv3-solana-solana/release/pipe_privacy_ring_program.so"
         )
         .into()
     });

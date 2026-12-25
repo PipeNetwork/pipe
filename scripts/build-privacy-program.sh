@@ -10,7 +10,8 @@ set -euo pipefail
 
 TOOLS_VERSION=v1.59
 TOOLS_SHA256=638ec41a63206a612885bfa8622c75f175f02a39d18f37e765b77b19f3bd7e0a
-TARGET=sbpf-solana-solana
+# SBPF v3: mainnet refuses to deploy anything older (SIMD-0500).
+TARGET=sbpfv3-solana-solana
 
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -38,7 +39,7 @@ FLAGS="--remap-path-prefix=$ROOT=/pipe --remap-path-prefix=${CARGO_HOME:-$HOME/.
 FLAGS="$FLAGS --remap-path-prefix=$TOOLS=/tools"
 env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
   RUSTC="$TOOLS/rust/bin/rustc" CARGO_INCREMENTAL=0 \
-  CARGO_TARGET_SBPF_SOLANA_SOLANA_RUSTFLAGS="$FLAGS" \
+  CARGO_TARGET_SBPFV3_SOLANA_SOLANA_RUSTFLAGS="$FLAGS" \
   "$TOOLS/rust/bin/cargo" build --locked --release --target "$TARGET" \
   -p pipe-privacy-ring-program --no-default-features ${CARGO_BUILD_ARGS:-}
 
@@ -46,6 +47,9 @@ SO="$TARGET_DIR/$TARGET/release/pipe_privacy_ring_program.so"
 python3 -I - "$SO" <<'PY'
 import hashlib, sys
 data = open(sys.argv[1], "rb").read()
+version = int.from_bytes(data[48:52], "little")  # e_flags
+if version != 3:
+    sys.exit(f"this is SBPF v{version}; mainnet accepts only v3 in deployments")
 print(f"{sys.argv[1]}  ({len(data)} bytes)")
 print("sha256        ", hashlib.sha256(data).hexdigest())
 print("on-chain hash ", hashlib.sha256(data.rstrip(b"\0")).hexdigest())

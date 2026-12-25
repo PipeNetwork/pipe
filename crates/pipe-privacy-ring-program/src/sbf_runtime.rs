@@ -2358,7 +2358,7 @@ mod solana_live {
     use super::*;
     use pipe_privacy_ring::{state::FailClosedPqBackend, verifier::SolanaAltBn128Backend};
 
-    extern "C" {
+    pipe_privacy_ring::solana_syscalls! {
         fn sol_get_clock_sysvar(addr: *mut u8) -> u64;
         fn sol_get_rent_sysvar(addr: *mut u8) -> u64;
         fn sol_sha256(vals: *const SolSignerSeedC, val_len: u64, hash_result: *mut u8) -> u64;
@@ -2461,20 +2461,25 @@ mod solana_live {
 
     impl SolanaRuntime for LiveSbfRuntime {
         fn current_slot(&self) -> Result<u64, RingError> {
-            let mut clock = [0u8; 40];
-            let rc = unsafe { sol_get_clock_sysvar(clock.as_mut_ptr()) };
+            let mut clock = [0u64; 5]; // `Clock`: five fields of 8 bytes, the slot first
+            let rc = unsafe { sol_get_clock_sysvar(clock.as_mut_ptr().cast()) };
             if rc != 0 {
                 return Err(RingError::InvalidInstructionData);
             }
-            Ok(u64::from_le_bytes(clock[0..8].try_into().unwrap()))
+            Ok(clock[0])
         }
         fn rent_minimum_balance(&self, data_len: usize) -> Result<u64, RingError> {
-            let mut rent = [0u8; 17];
-            let rc = unsafe { sol_get_rent_sysvar(rent.as_mut_ptr()) };
+            // The runtime writes a whole `Rent`: 17 bytes of fields and 7 of padding, aligned to 8.
+            let mut rent = [0u64; 3];
+            let rc = unsafe { sol_get_rent_sysvar(rent.as_mut_ptr().cast()) };
             if rc != 0 {
                 return Err(RingError::InvalidInstructionData);
             }
-            compute_rent_minimum_balance_from_sysvar(&rent, data_len)
+            let mut fields = [0u8; 17];
+            fields[..8].copy_from_slice(&rent[0].to_le_bytes());
+            fields[8..16].copy_from_slice(&rent[1].to_le_bytes());
+            fields[16] = rent[2].to_le_bytes()[0];
+            compute_rent_minimum_balance_from_sysvar(&fields, data_len)
         }
         fn sha256(&self, data: &[u8]) -> Result<[u8; 32], RingError> {
             let s = SolSignerSeedC {
@@ -2729,7 +2734,7 @@ mod solana_global_rt {
     #[global_allocator]
     static GLOBAL_ALLOCATOR: SolanaBumpAllocator = SolanaBumpAllocator;
 
-    extern "C" {
+    pipe_privacy_ring::solana_syscalls! {
         fn sol_panic_(file: *const u8, len: u64, line: u64, column: u64) -> !;
     }
 

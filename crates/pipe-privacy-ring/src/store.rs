@@ -17,7 +17,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -25,10 +25,12 @@ use zeroize::Zeroizing;
 
 pub const PRIVACY_DATA_DIR_ENV: &str = "PIPE_PRIVACY_DATA_DIR";
 pub const WALLET_FILE_NAME: &str = "wallet.enc";
-/// Default maximum slots from current head before a shielded transaction expires.
-pub const DEFAULT_MAX_EXPIRY_SLOT_DELTA: u64 = 300;
-/// Default Link-or-Wait delay (in slots) after restoring a wallet from backup/seed.
-pub const DEFAULT_RESTORE_WAIT_SLOTS: u64 = 300;
+/// Default maximum slots from current head before a shielded transaction expires: about two minutes
+/// at mainnet's 0.2 s per slot (SIMD-0525; it was 0.4 s before).
+pub const DEFAULT_MAX_EXPIRY_SLOT_DELTA: u64 = 600;
+/// Default Link-or-Wait delay (in slots) after restoring a wallet from backup/seed: by then, every
+/// transfer the lost wallet made with the default expiry has landed or never will.
+pub const DEFAULT_RESTORE_WAIT_SLOTS: u64 = DEFAULT_MAX_EXPIRY_SLOT_DELTA;
 
 const PIPEENC2_MAGIC: &[u8; 8] = b"PIPEENC2";
 const PIPEENC2_VERSION: u8 = 2;
@@ -369,6 +371,7 @@ impl StoredNote {
 pub struct PendingSpend {
     pub tx_binding_hash_hex: String,
     pub nullifiers_hex: Vec<String>,
+    pub out_commitments_hex: Vec<String>,
     pub expiry_slot: u64,
     pub submitted_at_unix: u64,
     pub amount: u64,
@@ -470,6 +473,47 @@ pub struct SettledSpend {
     pub landed: bool,
 }
 
+/// Keys an Edge PoP signs its answers with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeWitness {
+    pub ed25519_hex: String,
+    pub mldsa65_hex: String,
+}
+
+/// An Edge PoP a wallet has used.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownEdge {
+    pub witness: EdgeWitness,
+    /// How far its list of spent nullifiers was read. Every edge is read on its own: one that lies
+    /// about the length of its list must not make the wallet skip what the others say.
+    #[serde(default)]
+    pub nullifier_bucket_cursor: u64,
+}
+
+/// What the ring account on L1 said at a finalized slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingCheckpoint {
+    pub slot: u64,
+    pub leaves: u64,
+    pub root_hex: String,
+}
+
+fn tree_of(commitments_hex: &[String]) -> Result<crate::utxo::MerkleTree, StoreError> {
+    let mut tree = crate::utxo::MerkleTree::new();
+    for cm_hex in commitments_hex {
+        let bytes =
+            hex::decode(cm_hex).map_err(|_| StoreError::Format("corrupt synced commitment hex"))?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| StoreError::Format("invalid synced commitment length"))?;
+        let fr = crate::field::Fr::from_be_bytes_canonical(&arr)
+            .ok_or(StoreError::Format("non-canonical synced commitment >= p"))?;
+        tree.insert(fr)
+            .ok_or(StoreError::Format("local Merkle tree overflow"))?;
+    }
+    Ok(tree)
+}
+
 /// Keeps other processes from changing the wallet until it is dropped.
 pub struct WalletLock(#[allow(dead_code)] std::fs::File);
 
@@ -505,6 +549,9 @@ pub struct ShieldedWalletState {
     pub spent_nullifiers_hex: BTreeSet<String>,
     #[serde(default)]
     pub pending_spends: Vec<PendingSpend>,
+    /// Decides how overdue payments ended, once the edge in use has indexed that far.
+    #[serde(default)]
+    pub checkpoint: Option<RingCheckpoint>,
     #[serde(default)]
     pub pending_outputs: Vec<PendingOutput>,
     #[serde(default)]
@@ -513,12 +560,9 @@ pub struct ShieldedWalletState {
     pub restore_wait_until_slot: u64,
     #[serde(default)]
     pub synced_commitments_hex: Vec<String>,
+    /// Edge PoPs this wallet has used, by URL.
     #[serde(default)]
-    pub synced_nullifier_bucket_cursor: u64,
-    #[serde(default)]
-    pub pinned_witness_ed25519_hex: Option<String>,
-    #[serde(default)]
-    pub pinned_witness_mldsa65_hex: Option<String>,
+    pub edges: BTreeMap<String, KnownEdge>,
     #[serde(default)]
     pub watch_only: bool,
     #[serde(default)]
@@ -580,13 +624,12 @@ impl ShieldedWalletState {
             notes: Vec::new(),
             spent_nullifiers_hex: BTreeSet::new(),
             pending_spends: Vec::new(),
+            checkpoint: None,
             pending_outputs: Vec::new(),
             restored_at_slot: None,
             restore_wait_until_slot: 0,
             synced_commitments_hex: Vec::new(),
-            synced_nullifier_bucket_cursor: 0,
-            pinned_witness_ed25519_hex: None,
-            pinned_witness_mldsa65_hex: None,
+            edges: BTreeMap::new(),
             watch_only: false,
             ivk_encoded: None,
             l1_transfers: Vec::new(),
@@ -614,19 +657,7 @@ impl ShieldedWalletState {
     /// Rebuild the local depth-26 Poseidon Merkle tree strictly from synced leaf commitments
     /// so spends never leak owned leaf indices via `/witness?leaf=N`.
     pub fn build_local_merkle_tree(&self) -> Result<crate::utxo::MerkleTree, StoreError> {
-        let mut tree = crate::utxo::MerkleTree::new();
-        for cm_hex in &self.synced_commitments_hex {
-            let bytes = hex::decode(cm_hex)
-                .map_err(|_| StoreError::Format("corrupt synced commitment hex"))?;
-            let arr: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| StoreError::Format("invalid synced commitment length"))?;
-            let fr = crate::field::Fr::from_be_bytes_canonical(&arr)
-                .ok_or(StoreError::Format("non-canonical synced commitment >= p"))?;
-            tree.insert(fr)
-                .ok_or(StoreError::Format("local Merkle tree overflow"))?;
-        }
-        Ok(tree)
+        tree_of(&self.synced_commitments_hex)
     }
 
     /// Restore a wallet from backup seed and enforce the Link-or-Wait expiry delay
@@ -716,7 +747,9 @@ impl ShieldedWalletState {
             .flat_map(|t| t.nullifiers_hex.iter().cloned())
             .collect();
         if !self.spent_nullifiers_hex.is_subset(&spent) {
-            self.synced_nullifier_bucket_cursor = 0;
+            for edge in self.edges.values_mut() {
+                edge.nullifier_bucket_cursor = 0;
+            }
         }
         for note in &mut self.notes {
             note.spent = spent.contains(&note.nullifier_hex);
@@ -825,39 +858,74 @@ impl ShieldedWalletState {
         added
     }
 
-    /// Reconcile owned notes and in-flight pending spends against observed chain state:
-    /// - Any owned note whose nullifier appeared in `spent_nullifiers_hex` is permanently marked `spent = true`.
-    /// - Any pending spend whose `expiry_slot` has passed without appearing on-chain is cleared,
-    ///   unlocking those unspent notes again instead of stranding funds forever.
+    /// Settle the payments whose fate is certain, and return them; the user must learn which.
     ///
-    /// Only call this after reading all spent nullifiers up to `current_slot`. Returns the payments
-    /// that were settled one way or the other; the user must learn which, or they may pay twice.
-    pub fn reconcile_pending_spends(&mut self, current_slot: u64) -> Vec<SettledSpend> {
+    /// A payment landed if all its output commitments are in the tree, whose root the wallet has
+    /// verified. That no edge can fake, and only this wallet knows the openings of all of them.
+    /// It failed if it is not in the tree and `complete_to`, up to which the wallet has every leaf,
+    /// is past its expiry. For that an Edge PoP's word is not enough: it could hide that the
+    /// payment landed, and have it made twice. Pass 0, or see [`Self::settle_at_checkpoint`].
+    pub fn reconcile_pending_spends(&mut self, complete_to: u64) -> Vec<SettledSpend> {
         let mut settled = Vec::new();
-        for note in &mut self.notes {
-            if self.spent_nullifiers_hex.contains(&note.nullifier_hex) {
-                note.spent = true;
-            }
+        if !self.pending_spends.is_empty() {
+            let leaves: std::collections::HashSet<&str> = self
+                .synced_commitments_hex
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let spent = &mut self.spent_nullifiers_hex;
+            self.pending_spends.retain(|p| {
+                let mut outputs = p.out_commitments_hex.iter();
+                let landed = !p.out_commitments_hex.is_empty()
+                    && outputs.all(|cm| leaves.contains(cm.as_str()));
+                let open = !landed && p.expiry_slot >= complete_to;
+                if landed {
+                    spent.extend(p.nullifiers_hex.iter().cloned());
+                }
+                if !open {
+                    settled.push(SettledSpend {
+                        tx_binding_hash_hex: p.tx_binding_hash_hex.clone(),
+                        amount: p.amount,
+                        landed,
+                    });
+                }
+                open
+            });
         }
-        self.pending_spends.retain(|p| {
-            let all_landed = !p.nullifiers_hex.is_empty()
-                && p.nullifiers_hex
-                    .iter()
-                    .all(|nf| self.spent_nullifiers_hex.contains(nf));
-            let waiting = !all_landed && p.expiry_slot >= current_slot;
-            if !waiting {
-                settled.push(SettledSpend {
-                    tx_binding_hash_hex: p.tx_binding_hash_hex.clone(),
-                    amount: p.amount,
-                    landed: all_landed,
-                });
-            }
-            waiting
-        });
+        for note in &mut self.notes {
+            note.spent |= self.spent_nullifiers_hex.contains(&note.nullifier_hex);
+        }
         settled
     }
 
-    /// Return true if `nullifier_hex` is currently locked by an unexpired in-flight spend.
+    /// Settle payments that expired before `at`, which was read from L1. `None` if the wallet does
+    /// not have every leaf the ring had then.
+    pub fn settle_at_checkpoint(
+        &mut self,
+        at: &RingCheckpoint,
+    ) -> Result<Option<Vec<SettledSpend>>, StoreError> {
+        if (self.synced_commitments_hex.len() as u64) < at.leaves {
+            return Ok(None);
+        }
+        let tree = tree_of(&self.synced_commitments_hex[..at.leaves as usize])?;
+        if hex::encode(tree.root().to_be_bytes()) != at.root_hex {
+            return Err(StoreError::Format(
+                "the synced tree is not the one on Solana; run `pipe privacy sync --from-l1`",
+            ));
+        }
+        Ok(Some(self.reconcile_pending_spends(at.slot)))
+    }
+
+    /// No history that a dishonest Edge PoP could contradict.
+    pub fn is_blank(&self) -> bool {
+        self.edges.is_empty()
+            && self.synced_commitments_hex.is_empty()
+            && self.notes.is_empty()
+            && self.pending_spends.is_empty()
+            && self.l1_transfers.is_empty()
+    }
+
+    /// Return true if `nullifier_hex` is currently locked by an in-flight spend.
     pub fn is_nullifier_pending(&self, nullifier_hex: &str) -> bool {
         self.pending_spends
             .iter()
@@ -971,14 +1039,21 @@ mod tests {
         w.notes = vec![note(0, "a"), note(1, "b")];
         w.notes[0].spent = true;
         w.spent_nullifiers_hex.insert("a".into()); // a lie
-        w.synced_nullifier_bucket_cursor = 7;
+        let edge = KnownEdge {
+            witness: EdgeWitness {
+                ed25519_hex: String::new(),
+                mldsa65_hex: String::new(),
+            },
+            nullifier_bucket_cursor: 7,
+        };
+        w.edges.insert("http://a".into(), edge);
         w.l1_transfers.push(L1Transfer {
             nullifiers_hex: vec!["x".into(), "b".into()],
             fee_payer_hex: String::new(),
         });
         w.adopt_l1_nullifiers();
         assert!(!w.notes[0].spent && w.notes[1].spent);
-        assert_eq!(w.synced_nullifier_bucket_cursor, 0);
+        assert_eq!(w.edges["http://a"].nullifier_bucket_cursor, 0);
 
         // Leaves that do not exist go, but not the openings of the notes found there.
         w.synced_commitments_hex = vec!["cm0".into(), "cm1".into()];
@@ -997,13 +1072,17 @@ mod tests {
             w.record_pending_spend(PendingSpend {
                 tx_binding_hash_hex: tx.into(),
                 nullifiers_hex: vec![format!("nf-{tx}")],
+                out_commitments_hex: vec![format!("{tx}-1"), format!("{tx}-2")],
                 expiry_slot,
                 submitted_at_unix: 0,
                 amount: 1,
                 asset_hex: "aa".into(),
             });
         }
-        w.spent_nullifiers_hex.insert("nf-landed".into());
+        // An edge may say that something was spent. Only the outputs in the tree prove it, and all
+        // of them: anybody could make a note that a recipient knows once more.
+        w.spent_nullifiers_hex.insert("nf-open".into());
+        w.synced_commitments_hex = vec!["open-1".into(), "landed-1".into(), "landed-2".into()];
         let settled = w.reconcile_pending_spends(20);
         let fates: Vec<_> = settled
             .iter()
@@ -1011,6 +1090,7 @@ mod tests {
             .collect();
         assert_eq!(fates, [("landed", true), ("expired", false)]);
         assert_eq!(w.pending_spends.len(), 1);
+        assert!(w.spent_nullifiers_hex.contains("nf-landed"));
     }
 
     #[test]

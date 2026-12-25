@@ -13,7 +13,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 TARGET=${CARGO_TARGET_DIR:-$PWD/target}
-PROGRAM_SO=${PROGRAM_SO:-$TARGET/sbpf-solana-solana/release/pipe_privacy_ring_program.so}
+PROGRAM_SO=${PROGRAM_SO:-$TARGET/sbpfv3-solana-solana/release/pipe_privacy_ring_program.so}
 ROUNDS=${ROUNDS:-2}
 RPC_PORT=${RPC_PORT:-18899}
 RPC=http://127.0.0.1:$RPC_PORT
@@ -71,14 +71,15 @@ until_eq() {
   echo "$what: expected $want, got '$got'" >&2; tail -n 3 "$W/poll.err" >&2; exit 1
 }
 
-step "Start a validator with the program deployed"
+step "Start a validator and deploy the program"
 for k in deployer program multisig guardian relayer1 relayer2 relayer3 recipient; do key $k; done
 PROGRAM_ID=$(pub program)
 solana-test-validator --quiet --reset --bind-address 127.0.0.1 --ledger "$W/ledger" --rpc-port "$RPC_PORT" \
-  --faucet-port $((RPC_PORT + 1001)) --mint "$(pub deployer)" \
-  --upgradeable-program "$PROGRAM_ID" "$PROGRAM_SO" "$(pub deployer)" >"$W/validator.log" 2>&1 &
+  --faucet-port $((RPC_PORT + 1001)) --mint "$(pub deployer)" >"$W/validator.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 60); do sol cluster-version >/dev/null 2>&1 && break; sleep 1; done
+# Not with --upgradeable-program: that skips the checks a real deployment has to pass.
+sol program deploy --use-rpc --program-id "$W/program.json" "$PROGRAM_SO" >/dev/null
 for k in multisig guardian relayer1 relayer2 relayer3; do sol transfer --allow-unfunded-recipient "$(pub $k)" 10 >/dev/null; done
 
 step "Create a token"

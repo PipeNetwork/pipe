@@ -18,9 +18,9 @@ use pipe_pq::mldsa::verify_mldsa65_hex;
 use pipe_privacy_ring::{
     ceremony::{
         contribute_phase2, ensure_non_devnet_vk_for_mainnet, init_ceremony, init_phase2_from_ptau,
-        load_pk_file, load_vk_file, verify_ceremony_for_production, verify_ceremony_transcript,
-        verify_pk_matches_vk, CeremonyKeyBundle, CeremonyTranscript, PowersOfTauSrs,
-        TRANSCRIPT_FILE_NAME, VK_FILE_NAME,
+        load_pk_file_once_checked, load_vk_file, verify_ceremony_for_production,
+        verify_ceremony_transcript, verify_pk_matches_vk, CeremonyKeyBundle, CeremonyTranscript,
+        PowersOfTauSrs, TRANSCRIPT_FILE_NAME, VK_FILE_NAME,
     },
     encryption::{
         compute_note_bucket_digest, compute_nullifier_bucket_digest, note_bucket_sign_message,
@@ -38,10 +38,11 @@ use pipe_privacy_ring::{
         IncomingViewingKey, OutputSpec, OwnedNote, RecipientAddress, ShieldedKeypair,
     },
     store::{
-        lock_wallet, resolve_privacy_data_dir, PendingSpend, SettledSpend, ShieldedWalletState,
-        StoredNote, DEFAULT_MAX_EXPIRY_SLOT_DELTA, DEFAULT_RESTORE_WAIT_SLOTS, WALLET_FILE_NAME,
+        lock_wallet, resolve_privacy_data_dir, EdgeWitness, KnownEdge, PendingSpend, SettledSpend,
+        ShieldedWalletState, StoredNote, DEFAULT_MAX_EXPIRY_SLOT_DELTA, DEFAULT_RESTORE_WAIT_SLOTS,
+        WALLET_FILE_NAME,
     },
-    utxo::{compute_nullifier, utxo_hash, DenominationPolicy, MerkleTree, TxContext},
+    utxo::{compute_nullifier, utxo_hash, DenominationPolicy, MerkleTree, TxContext, Utxo},
     NOTE_SYNC_BUCKET_SIZE,
 };
 use rand::rngs::OsRng;
@@ -225,7 +226,7 @@ pub struct ShieldArgs {
     /// Solana priority fee (micro-lamports/CU) for direct L1 shield submission.
     #[arg(long, default_value_t = 1_000)]
     pub priority_fee_microlamports: u64,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 300).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 600).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -267,7 +268,7 @@ pub struct SendArgs {
     /// Submit the 16384-byte onion packet to the entry Edge PoP `/_pipe/privacy/v1/onion`.
     #[arg(long)]
     pub submit: bool,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 300).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 600).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -318,7 +319,7 @@ pub struct UnshieldArgs {
     /// Submit the 16384-byte onion packet to the entry Edge PoP.
     #[arg(long)]
     pub submit: bool,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 300).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 600).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -553,7 +554,8 @@ fn load_prover(
 ) -> Result<ClientProver> {
     let prover = match (&common.pk_file, &common.vk_file) {
         (Some(pk_path), Some(vk_path)) => {
-            let pk = load_pk_file(pk_path).context("load proving key file")?;
+            let dir = resolve_privacy_data_dir(common.data_dir.as_deref());
+            let pk = load_pk_file_once_checked(pk_path, &dir).context("load proving key file")?;
             let vk = load_vk_file(vk_path).context("load verifying key file")?;
             verify_pk_matches_vk(&pk, &vk).context("proving key does not match verifying key")?;
             ClientProver::new_with_ceremony(program_id, Arc::new(pk), vk, policy)
@@ -565,69 +567,101 @@ fn load_prover(
     Ok(prover)
 }
 
-fn verify_and_pin_witness_signatures(
-    wallet: &mut ShieldedWalletState,
+/// What a wallet knows about the keys that signed an answer.
+#[derive(Debug, PartialEq, Eq)]
+enum WitnessTrust {
+    /// The wallet uses these keys already, or the user named them.
+    Known,
+    /// An Edge PoP this wallet has never used.
+    New,
+}
+
+fn edge_key(edge_url: &str) -> &str {
+    edge_url.trim_end_matches('/')
+}
+
+/// Decide whether `keys` may speak for the Edge PoP at `edge_url`.
+fn witness_trust(
+    wallet: &ShieldedWalletState,
     common: &CommonArgs,
+    edge_url: &str,
+    keys: &EdgeWitness,
+    label: &str,
+) -> Result<WitnessTrust> {
+    // Keys named by the user come first. This is also how to accept the new keys of an edge.
+    let named = [
+        (&common.witness_ed25519_pubkey, &keys.ed25519_hex, "ed25519"),
+        (&common.witness_mldsa65_pubkey, &keys.mldsa65_hex, "mldsa65"),
+    ];
+    for (named, got, flag) in named {
+        if let Some(named) = named {
+            ensure!(
+                named.trim().eq_ignore_ascii_case(got),
+                "{label}: the edge does not have the key given with --witness-{flag}-pubkey"
+            );
+        }
+    }
+    let ed_named = common.witness_ed25519_pubkey.is_some();
+    let pq_named = common.witness_mldsa65_pubkey.is_some();
+    match wallet.edges.get(edge_key(edge_url)).map(|e| &e.witness) {
+        Some(pinned) => {
+            // Naming one key does not excuse a change of the other.
+            ensure!(
+                (ed_named || pinned.ed25519_hex == keys.ed25519_hex)
+                    && (pq_named || pinned.mldsa65_hex == keys.mldsa65_hex),
+                "{label}: the witness key of {edge_url} has changed since this wallet last used it. Somebody may be impersonating the edge. Use another one, or if the operator confirms the new keys, name them with --witness-ed25519-pubkey and --witness-mldsa65-pubkey"
+            );
+            Ok(WitnessTrust::Known)
+        }
+        None if ed_named || pq_named || wallet.edges.values().any(|e| e.witness == *keys) => {
+            Ok(WitnessTrust::Known)
+        }
+        None => Ok(WitnessTrust::New),
+    }
+}
+
+/// Check both signatures of an answer from `edge_url`. Returns the keys that made them.
+fn verify_witness_signatures(resp: &Value, sign_msg: &[u8], label: &str) -> Result<EdgeWitness> {
+    let field = |name: &str| {
+        resp[name]
+            .as_str()
+            .ok_or_else(|| anyhow!("{label} missing {name}"))
+    };
+    let ed_pk_hex = field("witness_ed25519_pubkey")?;
+    let pq_pk_hex = field("witness_mldsa65_pubkey")?;
+    let ed_pk_bytes: [u8; 32] = hex::decode(ed_pk_hex)?
+        .try_into()
+        .map_err(|_| anyhow!("{label} invalid witness_ed25519_pubkey length"))?;
+    let ed_sig_bytes: [u8; 64] = hex::decode(field("witness_ed25519_sig")?)?
+        .try_into()
+        .map_err(|_| anyhow!("{label} invalid witness_ed25519_sig length"))?;
+    VerifyingKey::from_bytes(&ed_pk_bytes)
+        .map_err(|_| anyhow!("{label} invalid witness Ed25519 pubkey"))?
+        .verify(sign_msg, &Signature::from_bytes(&ed_sig_bytes))
+        .map_err(|_| anyhow!("{label} witness Ed25519 signature invalid"))?;
+    verify_mldsa65_hex(pq_pk_hex, field("witness_mldsa65_sig")?, sign_msg)
+        .map_err(|_| anyhow!("{label} witness ML-DSA-65 signature invalid"))?;
+    Ok(EdgeWitness {
+        ed25519_hex: ed_pk_hex.to_ascii_lowercase(),
+        mldsa65_hex: pq_pk_hex.to_ascii_lowercase(),
+    })
+}
+
+/// Check an answer from an edge whose roots this command has accepted before.
+fn verify_known_witness(
+    wallet: &ShieldedWalletState,
+    common: &CommonArgs,
+    edge_url: &str,
     resp: &Value,
     sign_msg: &[u8],
     label: &str,
 ) -> Result<()> {
-    let ed_pk_hex = resp["witness_ed25519_pubkey"]
-        .as_str()
-        .ok_or_else(|| anyhow!("{label} missing witness_ed25519_pubkey"))?;
-    let ed_sig_hex = resp["witness_ed25519_sig"]
-        .as_str()
-        .ok_or_else(|| anyhow!("{label} missing witness_ed25519_sig"))?;
-    let pq_pk_hex = resp["witness_mldsa65_pubkey"]
-        .as_str()
-        .ok_or_else(|| anyhow!("{label} missing witness_mldsa65_pubkey"))?;
-    let pq_sig_hex = resp["witness_mldsa65_sig"]
-        .as_str()
-        .ok_or_else(|| anyhow!("{label} missing witness_mldsa65_sig"))?;
-
-    // Check explicit CLI/env pin first, then persisted wallet pin, otherwise TOFU-pin after verify.
-    if let Some(ref pinned_ed) = common.witness_ed25519_pubkey {
-        ensure!(
-            pinned_ed.trim().eq_ignore_ascii_case(ed_pk_hex),
-            "{label} Ed25519 witness key mismatch against --witness-ed25519-pubkey"
-        );
-    } else if let Some(ref pinned_ed) = wallet.pinned_witness_ed25519_hex {
-        ensure!(
-            pinned_ed.eq_ignore_ascii_case(ed_pk_hex),
-            "{label} Ed25519 witness key changed from pinned wallet key"
-        );
-    }
-    if let Some(ref pinned_pq) = common.witness_mldsa65_pubkey {
-        ensure!(
-            pinned_pq.trim().eq_ignore_ascii_case(pq_pk_hex),
-            "{label} ML-DSA-65 witness key mismatch against --witness-mldsa65-pubkey"
-        );
-    } else if let Some(ref pinned_pq) = wallet.pinned_witness_mldsa65_hex {
-        ensure!(
-            pinned_pq.eq_ignore_ascii_case(pq_pk_hex),
-            "{label} ML-DSA-65 witness key changed from pinned wallet key"
-        );
-    }
-
-    let ed_pk_bytes: [u8; 32] = hex::decode(ed_pk_hex)?
-        .try_into()
-        .map_err(|_| anyhow!("{label} invalid witness_ed25519_pubkey length"))?;
-    let ed_sig_bytes: [u8; 64] = hex::decode(ed_sig_hex)?
-        .try_into()
-        .map_err(|_| anyhow!("{label} invalid witness_ed25519_sig length"))?;
-    let vk = VerifyingKey::from_bytes(&ed_pk_bytes)
-        .map_err(|_| anyhow!("{label} invalid witness Ed25519 pubkey"))?;
-    vk.verify(sign_msg, &Signature::from_bytes(&ed_sig_bytes))
-        .map_err(|_| anyhow!("{label} witness Ed25519 signature invalid"))?;
-    verify_mldsa65_hex(pq_pk_hex, pq_sig_hex, sign_msg)
-        .map_err(|_| anyhow!("{label} witness ML-DSA-65 signature invalid"))?;
-
-    if wallet.pinned_witness_ed25519_hex.is_none() {
-        wallet.pinned_witness_ed25519_hex = Some(ed_pk_hex.to_ascii_lowercase());
-    }
-    if wallet.pinned_witness_mldsa65_hex.is_none() {
-        wallet.pinned_witness_mldsa65_hex = Some(pq_pk_hex.to_ascii_lowercase());
-    }
+    let keys = verify_witness_signatures(resp, sign_msg, label)?;
+    let trust = witness_trust(wallet, common, edge_url, &keys, label)?;
+    ensure!(
+        trust == WitnessTrust::Known,
+        "{label} is signed by a different edge than the roots"
+    );
     Ok(())
 }
 
@@ -854,8 +888,7 @@ async fn run_restore(args: RestoreArgs, json_flag: bool) -> Result<()> {
         let mut state =
             ShieldedWalletState::restore_from_seed(seed, program_id, head_slot, args.wait_slots);
         state.known_roots_hex = roots;
-        state.pinned_witness_ed25519_hex = temp_wallet.pinned_witness_ed25519_hex.clone();
-        state.pinned_witness_mldsa65_hex = temp_wallet.pinned_witness_mldsa65_hex.clone();
+        state.edges = std::mem::take(&mut temp_wallet.edges);
         (state, head_slot)
     };
     let kp = ShieldedKeypair::from_seed(seed);
@@ -910,9 +943,9 @@ async fn fetch_roots_and_root_fr(
         ring_id_bytes == expected_pid,
         "roots response ring_program_id mismatch"
     );
-    let head_slot = resp["head_slot"].as_u64().unwrap_or(0);
+    let mut head_slot = resp["head_slot"].as_u64().unwrap_or(0);
     let next_leaf_index = resp["next_leaf_index"].as_u64().unwrap_or(0);
-    let roots: Vec<String> = resp["root_history"]
+    let mut roots: Vec<String> = resp["root_history"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -931,47 +964,99 @@ async fn fetch_roots_and_root_fr(
             .map_err(|_| anyhow!("invalid root length in root_history"))?;
         sign_msg.extend_from_slice(&rb);
     }
-    verify_and_pin_witness_signatures(wallet, common, &resp, &sign_msg, "roots")?;
+    let keys = verify_witness_signatures(&resp, &sign_msg, "roots")?;
+    // A wallet without history trusts its first edge. One that has some is worth deceiving, so
+    // another edge must show that its tree is the one on chain, or on other edges.
+    ensure!(
+        witness_trust(wallet, common, edge_url, &keys, "roots")? == WitnessTrust::Known
+            || wallet.is_blank()
+            || common.l1_rpc_url.is_some()
+            || common.witness_quorum_file.is_some(),
+        "this wallet has never used {edge_url}. Pass --l1-rpc-url, so that the edge can be checked against Solana"
+    );
 
     let head_hex = roots
         .first()
-        .ok_or_else(|| anyhow!("edge returned empty Merkle root history"))?;
-    let head_bytes: [u8; 32] = hex::decode(head_hex)?
+        .ok_or_else(|| anyhow!("edge returned empty Merkle root history"))?
+        .clone();
+    let head_bytes: [u8; 32] = hex::decode(&head_hex)?
         .try_into()
         .map_err(|_| anyhow!("invalid root length"))?;
     let head_fr = Fr::from_be_bytes_canonical(&head_bytes)
         .ok_or_else(|| anyhow!("edge returned non-canonical Merkle root >= p"))?;
 
     if let Some(ref quorum_path) = common.witness_quorum_file {
-        verify_roots_quorum(
+        // Everything the edge says about older roots needs the same confirmation as the newest.
+        let confirmed = verify_roots_quorum(
             client,
             quorum_path,
             &expected_pid,
-            head_hex,
+            &head_hex,
             head_slot,
             next_leaf_index,
         )
         .await?;
+        roots.retain(|r| confirmed.contains(&r.to_ascii_lowercase()));
     }
     if let Some(ref l1_url) = common.l1_rpc_url {
         let l1_client = pipe_edge::privacy_l1::SolanaL1Client::new(l1_url.clone())
             .map_err(|e| anyhow!("invalid --l1-rpc-url: {e}"))?;
         let (root_pda, _) = pipe_privacy_ring::solana_l1::root_buffer_pda(&expected_pid)
             .map_err(|e| anyhow!("derive root_buffer_pda failed: {e}"))?;
-        let acct_bytes = l1_client
-            .get_account_data(&root_pda, 0)
+        let (l1_slot, acct_bytes) = l1_client
+            .get_account_at(&root_pda, 0)
             .await
-            .map_err(|e| anyhow!("L1 RPC root cross-check failed: {e}"))?
-            .ok_or_else(|| anyhow!("L1 root buffer PDA not found"))?;
+            .map_err(|e| anyhow!("L1 RPC root cross-check failed: {e}"))?;
+        let acct_bytes = acct_bytes.ok_or_else(|| anyhow!("L1 root buffer PDA not found"))?;
         let l1_buf = pipe_privacy_ring::solana_l1::decode_root_buffer_account(&acct_bytes)
             .map_err(|e| anyhow!("decode L1 root buffer failed: {e}"))?;
         ensure!(
             l1_buf.contains_root(&head_bytes),
             "edge Merkle root {head_hex} not present in on-chain L1 root buffer"
         );
+        let on_chain: std::collections::HashSet<String> =
+            l1_buf.recent_roots().iter().map(hex::encode).collect();
+        roots.retain(|r| on_chain.contains(&r.to_ascii_lowercase()));
+        // The edge cannot have seen more than there is.
+        if l1_slot > 0 {
+            head_slot = head_slot.min(l1_slot);
+        }
+    }
+    // Only now: a failed check must not leave the keys behind.
+    match wallet.edges.get_mut(edge_key(edge_url)) {
+        Some(edge) if edge.witness == keys => {}
+        _ => {
+            let edge = KnownEdge {
+                witness: keys,
+                nullifier_bucket_cursor: 0,
+            };
+            wallet.edges.insert(edge_key(edge_url).to_owned(), edge);
+        }
     }
 
     Ok((head_fr, head_slot, roots))
+}
+
+/// Make sure that an answer refers to a verified root. The edge may have indexed new transfers
+/// since the wallet read its roots; then read them again.
+async fn ensure_root_verified(
+    client: &reqwest::Client,
+    edge_url: &str,
+    wallet: &mut ShieldedWalletState,
+    common: &CommonArgs,
+    root_hex: &str,
+    label: &str,
+) -> Result<()> {
+    let known = |w: &ShieldedWalletState| w.known_roots_hex.iter().any(|r| r == root_hex);
+    if !known(wallet) {
+        let (_, _, roots) = fetch_roots_and_root_fr(client, edge_url, wallet, common).await?;
+        wallet.known_roots_hex = roots;
+    }
+    ensure!(
+        known(wallet),
+        "{label} head_root_hex not in verified root history"
+    );
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -988,6 +1073,7 @@ struct CliWitnessQuorumFile {
     members: Vec<CliQuorumMember>,
 }
 
+/// Returns the roots that enough members confirm.
 async fn verify_roots_quorum(
     client: &reqwest::Client,
     path: &std::path::Path,
@@ -995,7 +1081,7 @@ async fn verify_roots_quorum(
     expected_head_hex: &str,
     primary_head_slot: u64,
     primary_next_leaf: u64,
-) -> Result<()> {
+) -> Result<std::collections::BTreeSet<String>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read witness quorum file {}", path.display()))?;
     let cfg: CliWitnessQuorumFile = serde_json::from_str(&raw)
@@ -1010,6 +1096,7 @@ async fn verify_roots_quorum(
     let mut seen_ed_pks = std::collections::BTreeSet::new();
     let mut seen_pq_pks = std::collections::BTreeSet::new();
     let mut agreed = 0usize;
+    let mut votes = std::collections::BTreeMap::<String, usize>::new();
     let mut verified_slots = Vec::new();
     let mut verified_leaves = Vec::new();
     for member in &cfg.members {
@@ -1120,6 +1207,13 @@ async fn verify_roots_quorum(
         verified_slots.push(head_slot);
         verified_leaves.push(next_leaf_index);
         agreed += 1;
+        let listed: std::collections::BTreeSet<String> = roots_arr
+            .iter()
+            .filter_map(|r| Some(r.as_str()?.to_ascii_lowercase()))
+            .collect();
+        for root in listed {
+            *votes.entry(root).or_default() += 1;
+        }
     }
     ensure!(
         agreed >= cfg.threshold,
@@ -1135,10 +1229,12 @@ async fn verify_roots_quorum(
         "primary edge next_leaf_index ({primary_next_leaf}) lags behind quorum median ({median_leaf})"
     );
     ensure!(
-        primary_head_slot.saturating_add(32) >= median_slot,
+        // About 13 seconds: the members are asked one after another.
+        primary_head_slot.saturating_add(64) >= median_slot,
         "primary edge head_slot ({primary_head_slot}) lags behind quorum median ({median_slot})"
     );
-    Ok(())
+    votes.retain(|_, n| *n >= cfg.threshold);
+    Ok(votes.into_keys().collect())
 }
 
 /// The hop's mix keys, and everything it says about itself.
@@ -1821,6 +1917,7 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         wallet.record_pending_spend(PendingSpend {
             tx_binding_hash_hex: binding_hex.clone(),
             nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
+            out_commitments_hex: commitments_hex(&output_utxos),
             expiry_slot,
             submitted_at_unix: now_unix_secs(),
             amount: args.amount,
@@ -2065,6 +2162,7 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
         wallet.record_pending_spend(PendingSpend {
             tx_binding_hash_hex: binding_hex.clone(),
             nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
+            out_commitments_hex: commitments_hex(&built.output_utxos),
             expiry_slot,
             submitted_at_unix: now_unix_secs(),
             amount: args.amount,
@@ -2155,10 +2253,16 @@ async fn sync_note_bucket(
     let head_root_hex = resp["head_root_hex"]
         .as_str()
         .ok_or_else(|| anyhow!("bucket {bucket} missing head_root_hex"))?;
-    ensure!(
-        wallet.known_roots_hex.iter().any(|r| r == head_root_hex),
-        "bucket {bucket} head_root_hex not in verified root history"
-    );
+    let label = format!("note bucket {bucket}");
+    ensure_root_verified(
+        client,
+        &args.edge_url,
+        wallet,
+        &args.common,
+        head_root_hex,
+        &label,
+    )
+    .await?;
     let head_root_arr: [u8; 32] = hex::decode(head_root_hex)?
         .try_into()
         .map_err(|_| anyhow!("invalid bucket head_root length"))?;
@@ -2195,12 +2299,13 @@ async fn sync_note_bucket(
         &head_root_arr,
         &computed_digest,
     );
-    verify_and_pin_witness_signatures(
+    verify_known_witness(
         wallet,
         &args.common,
+        &args.edge_url,
         &resp,
         &sign_msg,
-        &format!("note bucket {bucket}"),
+        &label,
     )?;
 
     let mut v1_candidates = Vec::new();
@@ -2268,6 +2373,13 @@ async fn sync_note_bucket(
         head_slot,
     );
     Ok((found, total_leaves))
+}
+
+fn commitments_hex(outputs: &[Utxo]) -> Vec<String> {
+    let commitments = outputs.iter().map(utxo_hash);
+    commitments
+        .map(|cm| hex::encode(cm.to_be_bytes()))
+        .collect()
 }
 
 /// Say how payments ended whose fate was open, so that nobody makes one twice.
@@ -2356,6 +2468,14 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
         );
     }
 
+    // Before asking the edge, which will most likely have indexed this much. The same request for
+    // every wallet, so it does not tell the RPC node which payments are waiting.
+    let ring_now = match &args.common.l1_rpc_url {
+        Some(_) if !wallet.pending_spends.is_empty() => {
+            Some(chain::ring_checkpoint(&l1_client(&args.common)?, &program_id).await?)
+        }
+        _ => None,
+    };
     let client = anonymous_http_client()?;
     let (_head_root, head_slot, roots) =
         fetch_roots_and_root_fr(&client, &args.edge_url, &mut wallet, &args.common).await?;
@@ -2364,6 +2484,7 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
     // 1. Sync fixed 64-note buckets with hybrid Ed25519 + ML-DSA-65 witness pinning. Older buckets
     // with leaves whose ciphertext was missing or doubtful are read again.
     let mut discovered = 0u64;
+    let leaves_before = wallet.synced_commitments_hex.len();
     let mut bucket = wallet.synced_bucket_cursor;
     let reread = wallet.buckets_to_reread();
     for old in reread {
@@ -2388,8 +2509,10 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
         None => 0,
     };
 
-    // Verify local Merkle commitment tree matches verified root history when caught up.
-    if wallet.synced_commitments_hex.len() as u64 == latest_total_leaves {
+    // Every leaf this wallet accepts must be under a verified root. Whether the edge admits that
+    // these are all it has does not matter.
+    let leaves = wallet.synced_commitments_hex.len();
+    if leaves > leaves_before || leaves as u64 == latest_total_leaves {
         let local_tree = wallet.build_local_merkle_tree()?;
         let local_root_hex = hex::encode(local_tree.root().to_be_bytes());
         ensure!(
@@ -2400,7 +2523,11 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
 
     // 2. Sync fixed 64-entry spent-nullifier buckets with hybrid witness pinning.
     // One bucket back: a PoP that restarted may list nullifiers of the same slot in another order.
-    let mut nf_bucket = wallet.synced_nullifier_bucket_cursor.saturating_sub(1);
+    let cursor = |w: &ShieldedWalletState| {
+        let edge = w.edges.get(edge_key(&args.edge_url));
+        edge.map_or(0, |e| e.nullifier_bucket_cursor)
+    };
+    let mut nf_bucket = cursor(&wallet).saturating_sub(1);
     loop {
         let url = format!(
             "{}/_pipe/privacy/v1/nullifiers?bucket={nf_bucket}",
@@ -2423,10 +2550,16 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
         let head_root_hex = resp["head_root_hex"]
             .as_str()
             .ok_or_else(|| anyhow!("nullifier bucket {nf_bucket} missing head_root_hex"))?;
-        ensure!(
-            wallet.known_roots_hex.iter().any(|r| r == head_root_hex),
-            "nullifier bucket {nf_bucket} head_root_hex not in verified root history"
-        );
+        let label = format!("nullifier bucket {nf_bucket}");
+        ensure_root_verified(
+            &client,
+            &args.edge_url,
+            &mut wallet,
+            &args.common,
+            head_root_hex,
+            &label,
+        )
+        .await?;
         let head_root_arr: [u8; 32] = hex::decode(head_root_hex)?
             .try_into()
             .map_err(|_| anyhow!("invalid nullifier bucket head_root length"))?;
@@ -2455,34 +2588,68 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
             &head_root_arr,
             &computed_digest,
         );
-        verify_and_pin_witness_signatures(
-            &mut wallet,
+        verify_known_witness(
+            &wallet,
             &args.common,
+            &args.edge_url,
             &resp,
             &sign_msg,
-            &format!("nullifier bucket {nf_bucket}"),
+            &label,
         )?;
 
         let start = (nf_bucket as usize).saturating_mul(NOTE_SYNC_BUCKET_SIZE);
         for (off, nf_hex) in nf_strings.iter().enumerate() {
-            if ((start + off) as u64) < total_nullifiers && !nf_hex.is_empty() {
-                wallet.spent_nullifiers_hex.insert((*nf_hex).to_string());
+            if ((start + off) as u64) < total_nullifiers {
+                let nf: Option<[u8; 32]> = hex::decode(nf_hex).ok().and_then(|b| b.try_into().ok());
+                let nf = nf.ok_or_else(|| {
+                    anyhow!("{label}: the edge claims {total_nullifiers} nullifiers but leaves some out")
+                })?;
+                wallet.spent_nullifiers_hex.insert(hex::encode(nf));
             }
         }
         let next_start = (nf_bucket + 1).saturating_mul(NOTE_SYNC_BUCKET_SIZE as u64);
         if next_start >= total_nullifiers {
-            wallet.synced_nullifier_bucket_cursor = nf_bucket;
+            if let Some(edge) = wallet.edges.get_mut(edge_key(&args.edge_url)) {
+                edge.nullifier_bucket_cursor = nf_bucket;
+            }
             break;
         }
         nf_bucket += 1;
     }
 
-    let settled_spends = wallet.reconcile_pending_spends(head_slot);
+    let mut settled_spends = wallet.reconcile_pending_spends(0);
     wallet.last_synced_slot = head_slot;
     for n in &wallet.notes {
         wallet.crowded_leaves.remove(&n.leaf_index);
     }
+    // The older checkpoint first: the edge is more likely to have come that far.
+    for at in wallet.checkpoint.take().into_iter().chain(ring_now) {
+        if wallet
+            .pending_spends
+            .iter()
+            .all(|p| p.expiry_slot >= at.slot)
+        {
+            continue;
+        }
+        match wallet.settle_at_checkpoint(&at)? {
+            Some(settled) => settled_spends.extend(settled),
+            None if wallet.checkpoint.is_none() => wallet.checkpoint = Some(at),
+            None => {}
+        }
+    }
+    let overdue = wallet.pending_spends.iter();
+    let overdue = overdue.filter(|p| p.expiry_slot < head_slot).count();
     wallet.save_encrypted(&dir, &passphrase)?;
+    if overdue > 0 {
+        eprintln!(
+            "{overdue} payments should have landed by now. Their notes stay reserved until it is certain how they ended: {}. Do not pay again before.",
+            if args.common.l1_rpc_url.is_some() {
+                "sync again once this edge has caught up with Solana, or use another edge"
+            } else {
+                "sync with --l1-rpc-url, because the edge alone could be wrong"
+            }
+        );
+    }
     report_settled(&settled_spends);
     if !wallet.crowded_leaves.is_empty() {
         eprintln!(
@@ -2507,6 +2674,7 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
             "total_owned_notes": wallet.notes.len(),
             "pending_spends": wallet.pending_spends.len(),
             "settled_spends": settled_spends,
+            "overdue_spends": overdue,
             "leaves_without_ciphertext": wallet.unread_leaves.len(),
             "crowded_leaves": wallet.crowded_leaves.len(),
         }),
@@ -2635,6 +2803,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_edge_keeps_its_keys_and_a_new_one_is_told_apart() {
+        #[derive(clap::Parser)]
+        struct Line {
+            #[command(flatten)]
+            common: CommonArgs,
+        }
+        let common =
+            |args: &[&str]| <Line as clap::Parser>::parse_from([&["x"], args].concat()).common;
+        let keys = |ed: &str, pq: &str| EdgeWitness {
+            ed25519_hex: ed.into(),
+            mldsa65_hex: pq.into(),
+        };
+        let edge = |ed: &str, pq: &str| KnownEdge {
+            witness: keys(ed, pq),
+            nullifier_bucket_cursor: 0,
+        };
+        let mut wallet = ShieldedWalletState::new([1; 32], [2; 32]);
+        wallet.edges.insert("http://a".into(), edge("a1", "a2"));
+        wallet.edges.insert("http://b".into(), edge("b1", "b2"));
+        let none = common(&[]);
+        let trust = |common: &CommonArgs, url: &str, k: &EdgeWitness| {
+            witness_trust(&wallet, common, url, k, "roots").ok()
+        };
+        use WitnessTrust::*;
+        assert_eq!(trust(&none, "http://a/", &keys("a1", "a2")), Some(Known));
+        // Changed keys, even to those of another edge the wallet knows.
+        for bad in [keys("x", "a2"), keys("a1", "x"), keys("b1", "b2")] {
+            assert_eq!(trust(&none, "http://a", &bad), None, "{bad:?}");
+        }
+        assert_eq!(trust(&none, "http://c", &keys("c1", "c2")), Some(New));
+        assert_eq!(trust(&none, "http://c", &keys("b1", "b2")), Some(Known));
+
+        let ed = common(&["--witness-ed25519-pubkey", "A9"]);
+        assert_eq!(trust(&ed, "http://a", &keys("a9", "a2")), Some(Known));
+        assert_eq!(trust(&ed, "http://a", &keys("a9", "x")), None);
+        assert_eq!(trust(&ed, "http://a", &keys("a1", "a2")), None);
+        let both = common(&[
+            "--witness-ed25519-pubkey",
+            "a9",
+            "--witness-mldsa65-pubkey",
+            "a8",
+        ]);
+        assert_eq!(trust(&both, "http://a", &keys("a9", "a8")), Some(Known));
+        assert_eq!(trust(&both, "http://c", &keys("a9", "a8")), Some(Known));
+        assert_eq!(trust(&both, "http://c", &keys("a9", "x")), None);
+    }
+
+    #[test]
     fn worthless_notes_cannot_block_a_payment() {
         let mut wallet = ShieldedWalletState::new([1; 32], [2; 32]);
         let mut add = |amount: u64| {
@@ -2672,6 +2888,7 @@ mod tests {
         wallet.record_pending_spend(PendingSpend {
             tx_binding_hash_hex: "tx".into(),
             nullifiers_hex: vec!["nf7".into()],
+            out_commitments_hex: vec!["cm7".into()],
             expiry_slot: 10,
             submitted_at_unix: 0,
             amount: 1_000,
