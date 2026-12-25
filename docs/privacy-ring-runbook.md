@@ -92,11 +92,12 @@ the instruction for the multisig. Raise the caps in steps, and only after quiet 
 | `PIPE_PRIVACY_RELAYER_KEYPAIR` | Pays transaction fees, and earns relayer fees. Without it the edge serves data but does not submit. Give every edge its own key. |
 | `PIPE_PRIVACY_MIN_RELAYER_FEE` | `MINT:ATOMS[,MINT:ATOMS...]`. **Always set it.** Otherwise anybody can drain the relayer key with transfers that pay nothing. Wallets read it before they send. |
 | `PIPE_PRIVACY_PUBLISH_NOTES` | On by default: put encrypted notes on chain (six more transactions per transfer). Set the relayer fee to cover it. Turning it off means recipients depend on this edge's disk. |
+| `PIPE_PRIVACY_RPC_CONCURRENCY` | Transactions fetched at once from the RPC node (16; at most 256). Raise it as far as your node allows: it decides how much spam an edge can outrun. |
 | `PIPE_PRIVACY_NOTE_PEERS` | Other edges to ask for missing ciphertexts. |
 | `PIPE_PRIVACY_VK_FILE`, `PIPE_PRIVACY_NETWORK`, `PIPE_PRIVACY_PROGRAM_ID` | Which ring to serve. |
 
-`<cache>/privacy/notes.jsonl` holds ciphertexts that are not on chain yet. It shrinks by itself
-once they are. An edge keeps about 11 KB of memory per transfer.
+`<cache>/privacy/notes.jsonl` holds ciphertexts that are not on chain yet, and which transfers this
+edge broadcast. Keep it across restarts. It shrinks by itself once the notes are on chain. An edge keeps about 11 KB of memory per transfer.
 
 Every transfer creates four small accounts on Solana, which mark its inputs as spent and stay
 forever. The relayer pays for them: about 0.006 SOL per transfer, far more than the fees. Set the
@@ -139,9 +140,10 @@ Withdrawals and private transfers keep working. Nobody can stop those, on purpos
   fees (`PIPE_PRIVACY_PRIORITY_FEE_MICROLAMPORTS`). Unsettled payments expire after about two
   minutes. `pipe privacy sync` then says so and releases the money; nobody should pay again before.
 - **Edges fall behind although their RPC nodes work.** Somebody may be sending transactions that
-  mention the ring's accounts, each of which an edge has to look at while a real transfer is among
-  them. That costs the sender a transaction fee each and expires payments at worst; nothing is
-  lost. Use RPC nodes that allow more requests per second.
+  mention the ring's accounts. An edge has to look at those that land within a few seconds of a real
+  transfer, and skips the rest. So it only falls behind while more of them arrive than it can fetch,
+  each at a transaction fee. Payments expire at worst; nothing is lost. Raise
+  `PIPE_PRIVACY_RPC_CONCURRENCY`, and use RPC nodes that allow more requests per second.
 - **All edges are gone.** Users lose nothing: `pipe privacy restore --from-l1 --seed-file FILE
   --l1-rpc-url URL` rebuilds a wallet from its seed. Spending needs two edges again.
 - **A recipient does not see a payment.** They run `pipe privacy sync --from-l1`. If it is still

@@ -307,6 +307,12 @@ async fn wallet_recovers_from_seed_and_chain_alone() {
     assert_eq!(sync["pending_outputs"], 0);
     assert_eq!(cli.run(&first, &["balance"]).unwrap()["total_atoms"], 96);
 
+    // A node that is stuck in the past must not undo what the wallet knows, however far behind.
+    chain.lock().unwrap().slot -= 1_050;
+    let err = cli.run(&first, &["sync", "--from-l1"]).unwrap_err();
+    assert!(err.contains("is behind"), "{err}");
+    chain.lock().unwrap().slot += 1_050;
+
     // An RPC node that leaves out a transfer is caught, not believed.
     chain.lock().unwrap().hide_first_transfer = true;
     let err = cli.restore(&wallet("fourth"), &seed).unwrap_err();

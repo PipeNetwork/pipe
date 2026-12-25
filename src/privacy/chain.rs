@@ -44,23 +44,26 @@ pub async fn sync_from_chain(
     let ring_pda = ring_state_pda(&program_id)?.0;
     let root_pda = root_buffer_pda(&program_id)?.0;
     let mut slot = client.get_slot().await.map_err(l1)?;
-    // An Edge PoP's node may be a few seconds ahead. Going back would briefly undo what it reported.
+    // Going back would undo what this wallet has learned, e.g. which notes are spent. What it read
+    // from L1 is certain. What an Edge PoP reported may be a few seconds ahead of this node, or
+    // plain wrong, so far beyond the node it does not count.
+    let (from_l1, from_pops) = (wallet.l1_synced_slot, wallet.last_synced_slot);
+    let behind = |slot: u64| slot < from_l1 || (slot < from_pops && from_pops - slot <= 1_000);
     for _ in 0..30 {
-        if slot >= wallet.last_synced_slot || wallet.last_synced_slot - slot > 1_000 {
+        // Waiting only helps if it is a matter of seconds.
+        if !behind(slot) || from_l1.max(from_pops) - slot > 150 {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         slot = client.get_slot().await.map_err(l1)?;
     }
     ensure!(
-        slot >= wallet.last_synced_slot || wallet.last_synced_slot - slot > 1_000,
+        !behind(slot),
         "this Solana RPC node is behind what this wallet has already seen; try again in a minute"
     );
-    let ring = client
-        .get_account_data(&ring_pda, slot)
-        .await
-        .map_err(l1)?
-        .ok_or_else(|| anyhow!("privacy ring is not initialized on this cluster"))?;
+    // From here on, "everything" means up to the slot at which the ring looked like this.
+    let (slot, ring) = client.get_account_at(&ring_pda, slot).await.map_err(l1)?;
+    let ring = ring.ok_or_else(|| anyhow!("privacy ring is not initialized on this cluster"))?;
     let ring = decode_ring_state_account(&ring)?;
 
     // 1. Transfers: commitments and spent nullifiers.
@@ -69,10 +72,12 @@ pub async fn sync_from_chain(
         wallet.l1_cursor = None;
     }
     let first_new = wallet.l1_transfers.len();
-    let listed = client
+    let mut listed = client
         .get_signatures_since(&root_pda, wallet.l1_cursor.as_deref(), slot)
         .await
         .map_err(l1)?;
+    // The accounts read next may come from a node that has not seen anything newer.
+    listed.retain(|s| s.slot <= slot);
     let mut settled = Vec::new();
     for (i, part) in listed.chunks(PROGRESS_STEP).enumerate() {
         if i > 0 {
@@ -222,9 +227,10 @@ pub async fn sync_from_chain(
     if let Some(nsk) = keys.nullifier_sk {
         discovered += wallet.resolve_pending_outputs(nsk, slot) as u64;
     }
-    wallet.crowded_leaves.clear(); // every published version was tried
+    wallet.crowded_leaves.clear(); // every version published so far was tried
     let settled_spends = wallet.reconcile_pending_spends(slot);
     wallet.last_synced_slot = slot;
+    wallet.l1_synced_slot = slot;
     Ok(ChainReport {
         slot,
         transfers: wallet.l1_transfers.len(),

@@ -3408,9 +3408,10 @@ impl EdgeServerHandle {
                                     let mut wait = poll;
                                     match st_bg.sync_from_l1_once(&l1_client).await {
                                         Ok(r) => {
-                                            if let Err(e) = st_bg.sync_note_board(&l1_client).await
-                                            {
-                                                report("note index", e);
+                                            let mut more = !r.caught_up;
+                                            match st_bg.sync_note_board(&l1_client).await {
+                                                Ok(more_notes) => more |= more_notes,
+                                                Err(e) => report("note index", e),
                                             }
                                             if let Some(key) = &relayer_key {
                                                 let done =
@@ -3419,9 +3420,14 @@ impl EdgeServerHandle {
                                                     report("note publication", e);
                                                 }
                                             }
-                                            st_bg.fetch_missing_notes_from_peers().await;
-                                            if !r.caught_up {
+                                            let failed = r.fetch_error.is_some();
+                                            if let Some(e) = r.fetch_error {
+                                                report("sync", e);
+                                            }
+                                            if more && !failed {
                                                 wait = Duration::ZERO;
+                                            } else {
+                                                st_bg.fetch_missing_notes_from_peers().await;
                                             }
                                         }
                                         Err(e) => report("sync", e),

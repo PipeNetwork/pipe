@@ -11,7 +11,7 @@
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use ed25519_dalek::SigningKey;
-use futures_util::stream::{StreamExt as _, TryStreamExt as _};
+use futures_util::stream::{Stream, StreamExt as _, TryStreamExt as _};
 use pipe_privacy_ring::{
     field::Fr,
     solana_l1::{
@@ -33,8 +33,8 @@ pub const DEFAULT_COMPUTE_UNIT_LIMIT: u32 = 1_200_000;
 pub const DEFAULT_PRIORITY_FEE_MICROLAMPORTS: u64 = 1_000;
 pub const DEFAULT_L1_POLL_INTERVAL_MS: u64 = 2_000;
 pub const DEFAULT_EXIT_FLUSH_INTERVAL_MS: u64 = 500;
-/// `getTransaction` calls in flight at once.
-const FETCH_CONCURRENCY: usize = 16;
+/// `getTransaction` calls in flight at once, unless `PIPE_PRIVACY_RPC_CONCURRENCY` says otherwise.
+pub const DEFAULT_FETCH_CONCURRENCY: usize = 16;
 
 #[derive(Clone)]
 pub struct PrivacyL1Config {
@@ -50,6 +50,8 @@ pub struct PrivacyL1Config {
     /// `(mint, atoms)`: transfers settled here must pay at least this. Empty accepts any fee, which
     /// lets anybody spend this PoP's SOL.
     pub min_relayer_fees: Vec<([u8; 32], u64)>,
+    /// `getTransaction` calls in flight at once. More of them outrun more spam.
+    pub fetch_concurrency: usize,
 }
 
 impl Default for PrivacyL1Config {
@@ -63,6 +65,7 @@ impl Default for PrivacyL1Config {
             exit_flush_interval_ms: DEFAULT_EXIT_FLUSH_INTERVAL_MS,
             publish_notes: true,
             min_relayer_fees: Vec::new(),
+            fetch_concurrency: DEFAULT_FETCH_CONCURRENCY,
         }
     }
 }
@@ -132,6 +135,10 @@ impl PrivacyL1Config {
             exit_flush_interval_ms: DEFAULT_EXIT_FLUSH_INTERVAL_MS,
             publish_notes,
             min_relayer_fees,
+            fetch_concurrency: std::env::var("PIPE_PRIVACY_RPC_CONCURRENCY")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(DEFAULT_FETCH_CONCURRENCY),
         }
     }
 }
@@ -180,6 +187,8 @@ pub struct L1SyncReport {
     pub caught_up: bool,
     /// The tree has every leaf the ring had at `slot`.
     pub complete: bool,
+    /// Some listed transactions could not be fetched. They are tried again if they matter.
+    pub fetch_error: Option<String>,
 }
 
 /// Failure of one JSON-RPC call.
@@ -380,6 +389,7 @@ fn account_data(account: &Value) -> Result<Option<Vec<u8>>, String> {
 pub struct SolanaL1Client {
     rpc_url: String,
     http: reqwest::Client,
+    fetch_concurrency: usize,
 }
 
 /// Enforce HTTPS for non-loopback Solana RPC endpoints and reject credentials / non-public SSRF targets.
@@ -461,7 +471,16 @@ impl SolanaL1Client {
         validate_rpc_url(&rpc_url)?;
         let http = crate::privacy::build_strict_pq_privacy_http_client(Duration::from_secs(12))
             .map_err(|e| format!("build anonymous Solana RPC client: {e}"))?;
-        Ok(Self { rpc_url, http })
+        Ok(Self {
+            rpc_url,
+            http,
+            fetch_concurrency: DEFAULT_FETCH_CONCURRENCY,
+        })
+    }
+
+    pub fn with_fetch_concurrency(mut self, calls: usize) -> Self {
+        self.fetch_concurrency = calls.clamp(1, 256);
+        self
     }
 
     pub fn rpc_url(&self) -> &str {
@@ -469,6 +488,21 @@ impl SolanaL1Client {
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        /// The node has not reached the requested `minContextSlot`: others behind the same load
+        /// balancer have, or it will in a moment.
+        const NOT_THERE_YET: i64 = -32016;
+        for _ in 0..5 {
+            match self.rpc_call_once(method, &params).await {
+                Err(RpcError::Rpc { code, .. }) if code == NOT_THERE_YET => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                done => return done,
+            }
+        }
+        self.rpc_call_once(method, &params).await
+    }
+
+    async fn rpc_call_once(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -555,15 +589,43 @@ impl SolanaL1Client {
         Ok(out)
     }
 
+    /// Fetch listed transactions, in the order in which the node answers.
+    pub fn ring_transactions_unordered<'a>(
+        &'a self,
+        listed: &'a [L1SignatureInfo],
+        program_id: &'a [u8; 32],
+    ) -> impl Stream<Item = (&'a L1SignatureInfo, Result<RingTransaction, String>)> + 'a {
+        let fetches: Vec<_> =
+            listed
+                .iter()
+                .map(move |s| async move {
+                    (s, self.get_ring_transaction(&s.signature, program_id).await)
+                })
+                .collect();
+        futures_util::stream::iter(fetches).buffer_unordered(self.fetch_concurrency)
+    }
+
     /// Fetch listed transactions, keeping their order.
     pub async fn get_ring_transactions(
         &self,
         listed: &[L1SignatureInfo],
         program_id: &[u8; 32],
     ) -> Result<Vec<(u64, RingTransaction)>, String> {
+        self.ring_transactions(listed, program_id)
+            .try_collect()
+            .await
+    }
+
+    /// Like `get_ring_transactions`, one by one: the caller can stop early, and keeps what came
+    /// before an error.
+    pub fn ring_transactions<'a>(
+        &'a self,
+        listed: &'a [L1SignatureInfo],
+        program_id: &'a [u8; 32],
+    ) -> impl Stream<Item = Result<(u64, RingTransaction), String>> + 'a {
         let fetches: Vec<_> = listed
             .iter()
-            .map(|s| async {
+            .map(move |s| async move {
                 if s.failed {
                     return Ok((s.slot, RingTransaction::default()));
                 }
@@ -571,10 +633,7 @@ impl SolanaL1Client {
                 Ok((s.slot, tx))
             })
             .collect();
-        futures_util::stream::iter(fetches)
-            .buffered(FETCH_CONCURRENCY)
-            .try_collect()
-            .await
+        futures_util::stream::iter(fetches).buffered(self.fetch_concurrency)
     }
 
     /// Ring instructions executed by one finalized transaction.
@@ -633,6 +692,15 @@ impl SolanaL1Client {
         pubkey: &[u8; 32],
         min_slot: u64,
     ) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.get_account_at(pubkey, min_slot).await?.1)
+    }
+
+    /// Like `get_account_data`, with the finalized slot at which the account had this data.
+    pub async fn get_account_at(
+        &self,
+        pubkey: &[u8; 32],
+        min_slot: u64,
+    ) -> Result<(u64, Option<Vec<u8>>), String> {
         let key_b58 = bs58::encode(pubkey).into_string();
         let res = self
             .rpc_call(
@@ -644,7 +712,8 @@ impl SolanaL1Client {
                 }]),
             )
             .await?;
-        account_data(&res["value"])
+        let slot = res["context"]["slot"].as_u64().unwrap_or(min_slot);
+        Ok((slot.max(min_slot), account_data(&res["value"])?))
     }
 
     /// Finalized data of several accounts, all as of the same slot.

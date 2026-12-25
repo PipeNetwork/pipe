@@ -16,6 +16,7 @@ use crate::privacy_l1::{
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
+use futures_util::StreamExt as _;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -76,6 +77,9 @@ pub const MAX_PENDING_TRANSACTIONS: usize = 4_096;
 pub const MAX_STAGED_NOTES: usize = 65_536;
 /// Ring transactions fetched from L1 per sync round (bounds one round during a cold start).
 pub const MAX_L1_TXS_PER_SYNC: usize = 256;
+/// Fetches that may fail before a sync round gives up. Some, because a node that limits requests
+/// answers others that were sent at the same time.
+const MAX_FETCH_FAILURES: usize = 16;
 /// Refusals by the RPC node before an envelope is dropped. More than one, because a lagging node
 /// can refuse a valid transaction (e.g. it has not seen a recent Merkle root yet).
 pub const MAX_SUBMIT_ATTEMPTS: u32 = 3;
@@ -94,6 +98,8 @@ pub const PENDING_EXPIRY_MARGIN_SLOTS: u64 = 64;
 /// Rounds of asking peers for the ciphertext of a leaf before giving up (direct L1 deposits may
 /// never publish one).
 const MAX_NOTE_PEER_ATTEMPTS: u32 = 30;
+/// Longest wait between two of them.
+const MAX_NOTE_PEER_WAIT_SLOTS: u64 = 150;
 /// Different ciphertexts from strangers kept for one leaf besides the one served first.
 const MAX_ALTERNATE_CIPHERTEXTS: usize = 3;
 /// Places beyond those, for the fee payer's and for one that a peer vouches for.
@@ -257,6 +263,10 @@ pub fn enable_process_speculation_hardening() -> &'static str {
     }
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 fn default_note_version() -> u8 {
     1
 }
@@ -295,9 +305,13 @@ pub struct StoredEncryptedNote {
     /// Other ciphertexts offered for this leaf.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternates: Vec<NoteCiphertext>,
-    /// More were offered than are kept here, so the genuine one may be missing. L1 has them all.
+    /// More were offered than are kept here, so the genuine one may be missing: the last slot at
+    /// which one was dropped, or 0. L1 has them all.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crowded_slot: u64,
+    /// The transfer was submitted through this PoP, so the first ciphertext is the genuine one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub crowded: bool,
+    pub submitted_here: bool,
     #[serde(skip)]
     settled_slot: Option<u64>,
 }
@@ -360,6 +374,12 @@ struct StagedEncryptedNote {
     /// The transfer cannot land after this slot.
     #[serde(default = "no_expiry")]
     expiry_slot: u64,
+    /// It came with the envelope of the transfer, not from a peer or from the chain.
+    #[serde(default)]
+    submitted: bool,
+    /// Other versions, while the tree is being rebuilt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alternates: Vec<NoteCiphertext>,
 }
 
 /// Expiry of journal lines that do not say: never.
@@ -367,13 +387,24 @@ fn no_expiry() -> u64 {
     u64::MAX
 }
 
+/// What peers said about one leaf in a round of asking.
+#[derive(Default)]
+struct PeerAnswers {
+    /// How many of them have the leaf.
+    peers: usize,
+    /// One has notes that it does not doubt.
+    vouched: bool,
+}
+
 /// Where the encrypted notes of a settled transfer stand.
 struct TransferNotes {
     first_leaf: u64,
     fee_payer: [u8; 32],
-    /// This PoP broadcast the transfer before it landed, so it has the genuine notes, even if
-    /// somebody copied the transaction and got it in first.
-    sent_here: bool,
+    /// This PoP broadcast the transfer before it landed, or paid for it, and has the notes that
+    /// came with it. They are genuine even if somebody copied the transaction and got it in first.
+    ours: bool,
+    /// Broadcast since the last restart, so the notes cannot be on chain without this PoP knowing.
+    just_sent: bool,
     /// The notes served here, or the fee payer's, are on chain.
     published: bool,
     publish_sent: Option<u64>,
@@ -386,6 +417,13 @@ struct NoteJournal {
     live: usize,
 }
 
+/// Journal line: this PoP broadcast the transfer.
+#[derive(Serialize, Deserialize)]
+struct BroadcastRecord {
+    broadcast_first_nullifier_hex: String,
+    expiry_slot: u64,
+}
+
 /// An envelope this PoP accepted but has not seen on L1. Its nullifiers are only *reserved*: they
 /// block a second submission here, and are never published as spent.
 struct PendingTransaction {
@@ -396,6 +434,20 @@ struct PendingTransaction {
     sent: Option<(u64, PaddedProofEnvelope)>,
     /// Slot of the first broadcast.
     first_sent: Option<u64>,
+}
+
+/// A listed transaction that mentions the ring, and the transfers in it once it was fetched.
+struct ListedTransaction {
+    info: crate::privacy_l1::L1SignatureInfo,
+    transfers: Option<Vec<SettledTransact>>,
+}
+
+/// The ring had this many leaves at that slot.
+struct Checkpoint {
+    slot: u64,
+    leaves: u64,
+    /// The first slot at which this many leaves were expected, and nothing explained their absence.
+    since: u64,
 }
 
 struct PrivacyInner {
@@ -417,10 +469,14 @@ struct PrivacyInner {
     /// Ciphertexts of transfers this PoP settles, from its journal, or from a tree being rebuilt.
     /// Not subject to the `MAX_STAGED_NOTES` cap that bounds what anybody can send for free.
     known_notes: HashMap<[u8; 32], StagedEncryptedNote>,
-    /// Leaves whose ciphertext this PoP does not have, with the number of peer lookups so far.
-    missing_notes: BTreeMap<u64, u32>,
+    /// Leaves whose ciphertext this PoP does not have, with the number of peer lookups so far and
+    /// the slot from which the next one is due.
+    missing_notes: BTreeMap<u64, (u32, u64)>,
     /// By first nullifier.
     transfers: HashMap<[u8; 32], TransferNotes>,
+    /// Transfers this PoP broadcast, by first nullifier, with their `expiry_slot`. Unlike
+    /// `pending_txs`, this survives a restart and a rebuild of the tree.
+    broadcast: HashMap<[u8; 32], u64>,
     /// Public key this PoP pays for transactions with.
     relayer: Option<[u8; 32]>,
     /// Progress through the `PublishNotes` transactions, like `l1_*` below for transfers.
@@ -428,18 +484,20 @@ struct PrivacyInner {
     board_listed_until: Option<String>,
     board_caught_up: bool,
     board_bundles: NoteBundleAssembler,
-    /// Last L1 transaction applied to `tree`.
-    l1_cursor: Option<String>,
+    /// `tree` is being built from L1, as opposed to left over from before a rebuild.
+    l1_started: bool,
     /// Listed on L1 but not applied yet, oldest first, and the newest signature ever listed.
     /// Listing is paged from the newest end, so it is done once, not once per round.
-    l1_backlog: VecDeque<crate::privacy_l1::L1SignatureInfo>,
+    l1_backlog: VecDeque<ListedTransaction>,
     l1_listed_until: Option<String>,
     l1_caught_up: bool,
+    /// The newest slot the RPC node has answered for, and the leaves the ring had then.
+    l1_seen: (u64, u64),
     /// Consecutive index/root mismatches, and the slot before which no rebuild starts.
     l1_mismatches: u32,
     l1_rebuild_not_before: u64,
-    /// `(slot, leaves)`: L1 had this many leaves at that slot, but they have not all been found.
-    l1_checkpoints: VecDeque<(u64, u64)>,
+    /// Leaf counts that the tree has not reached yet, oldest first.
+    l1_checkpoints: VecDeque<Checkpoint>,
     forwarded_packets_count: u64,
     cover_packets_absorbed: u64,
     l1_txs_submitted: u64,
@@ -468,6 +526,50 @@ fn record_spent_nullifier(inner: &mut PrivacyInner, nf: [u8; 32]) {
 }
 
 impl PrivacyInner {
+    /// Leaves indexed from L1 so far.
+    fn indexed_leaves(&self) -> u64 {
+        if self.l1_started {
+            self.tree.next_index()
+        } else {
+            0
+        }
+    }
+
+    fn add_checkpoint(&mut self, slot: u64, leaves: u64) {
+        match self.l1_checkpoints.back_mut() {
+            // Still the same: then nothing happened in between.
+            Some(last) if last.leaves == leaves => last.slot = last.slot.max(slot),
+            _ => self.l1_checkpoints.push_back(Checkpoint {
+                slot,
+                leaves,
+                since: slot,
+            }),
+        }
+    }
+
+    /// Anybody can mention the ring's accounts in a transaction. Once every leaf that the ring had
+    /// at some slot has been found, whatever else was listed up to there is no transfer and need
+    /// not be fetched. So spam only costs anything between two checkpoints with a transfer.
+    fn drop_listed_spam(&mut self) {
+        self.l1_backlog
+            .retain(|s| s.transfers.as_ref().is_none_or(|t| !t.is_empty()));
+        let mut leaves = self.indexed_leaves();
+        let mut backlog = self.l1_backlog.iter().peekable();
+        let mut clear_to = None;
+        for c in &self.l1_checkpoints {
+            while let Some(s) = backlog.next_if(|s| s.info.slot <= c.slot) {
+                leaves += (s.transfers.as_ref().map_or(0, Vec::len) * DEFAULT_N_OUT) as u64;
+            }
+            if leaves == c.leaves {
+                clear_to = Some(c.slot);
+            }
+        }
+        if let Some(slot) = clear_to {
+            self.l1_backlog
+                .retain(|s| s.info.slot > slot || s.transfers.is_some());
+        }
+    }
+
     fn stage_note(&mut self, note: StagedEncryptedNote) {
         let Some(cm) = decode_hex32(&note.commitment_hex) else {
             return;
@@ -509,9 +611,13 @@ impl PrivacyInner {
                 .remove(cm)
                 .or_else(|| self.staged_notes.remove(cm))
             {
-                Some(n) => stored.set_ciphertext(n.into_ciphertext()),
+                Some(mut n) => {
+                    stored.submitted_here = n.submitted;
+                    stored.alternates = std::mem::take(&mut n.alternates);
+                    stored.set_ciphertext(n.into_ciphertext());
+                }
                 None => {
-                    self.missing_notes.insert(idx, 0);
+                    self.missing_notes.insert(idx, (0, 0));
                 }
             }
             self.notes.push(stored);
@@ -523,7 +629,10 @@ impl PrivacyInner {
 
     fn remember_note(&mut self, note: StagedEncryptedNote) {
         if let Some(cm) = decode_hex32(&note.commitment_hex) {
-            self.known_notes.entry(cm).or_insert(note);
+            let known = self.known_notes.get(&cm);
+            if known.is_none_or(|known| note.submitted && !known.submitted) {
+                self.known_notes.insert(cm, note);
+            }
         }
     }
 
@@ -540,22 +649,31 @@ impl PrivacyInner {
         let key = t.effects.nullifiers[0];
         // Not merely "accepted here": a landed transaction can be copied from the chain and sent
         // to any PoP with garbage notes, but it cannot be broadcast again.
-        let sent_here = self
+        let just_sent = self
             .release_pending(&key)
             .is_some_and(|tx| tx.first_sent.is_some());
+        let sent_here = just_sent || self.broadcast.contains_key(&key);
         let first_leaf = self.notes.len();
         self.apply_final_transaction(&t.effects);
         let paid_here = self.relayer == Some(t.fee_payer);
+        let ours =
+            (sent_here || paid_here) && self.notes[first_leaf..].iter().all(|n| n.submitted_here);
         for n in &mut self.notes[first_leaf..] {
-            n.provisional = !paid_here && !n.is_unknown();
+            n.provisional = !(ours && paid_here) && !n.is_unknown();
+            n.submitted_here = ours;
             n.settled_slot = Some(t.slot);
+            // Whatever is known about it may be garbage, so ask the peers all the same.
+            if !ours {
+                self.missing_notes.insert(n.leaf_index, (0, 0));
+            }
         }
         self.transfers.insert(
             key,
             TransferNotes {
                 first_leaf: first_leaf as u64,
                 fee_payer: t.fee_payer,
-                sent_here,
+                ours,
+                just_sent,
                 published: false,
                 publish_sent: None,
             },
@@ -591,14 +709,14 @@ impl PrivacyInner {
 
     /// Use a bundle found on chain. Notes this PoP submitted itself come first, then the fee
     /// payer's, then anybody's.
-    fn apply_bundle(&mut self, publisher: &[u8; 32], bundle: &NoteBundle) {
+    fn apply_bundle(&mut self, at: u64, publisher: &[u8; 32], bundle: &NoteBundle) {
         let key = bundle.first_nullifier;
         let Some(tx) = self.transfers.get(&key) else {
             return;
         };
         let first_leaf = tx.first_leaf;
         let by_fee_payer = tx.fee_payer == *publisher;
-        let ours = tx.sent_here || self.relayer == Some(tx.fee_payer);
+        let ours = tx.ours;
         for i in 0..DEFAULT_N_OUT {
             let leaf = first_leaf + i as u64;
             let (Some(slot), Some(note)) =
@@ -614,7 +732,7 @@ impl PrivacyInner {
                 (true, true) => Source::Vouched,
                 _ => Source::Anybody,
             };
-            slot.offer(note, from);
+            slot.offer(note, from, at);
             if by_fee_payer {
                 slot.provisional = false;
                 self.missing_notes.remove(&leaf);
@@ -639,11 +757,10 @@ impl PrivacyInner {
         for n in std::mem::take(&mut self.notes) {
             if !n.is_unknown() {
                 let ciphertext = n.ciphertext();
-                self.remember_note(StagedEncryptedNote::new(
-                    n.commitment_hex,
-                    ciphertext,
-                    no_expiry(),
-                ));
+                let mut note = StagedEncryptedNote::new(n.commitment_hex, ciphertext, no_expiry());
+                note.submitted = n.submitted_here;
+                note.alternates = n.alternates;
+                self.remember_note(note);
             }
         }
     }
@@ -669,6 +786,14 @@ fn split_note(bundle: &NoteBundle, i: usize) -> Option<NoteCiphertext> {
     })
 }
 
+fn parse_broadcast_record(line: &str) -> Option<([u8; 32], u64)> {
+    let r: BroadcastRecord = serde_json::from_str(line).ok()?;
+    Some((
+        decode_hex32(&r.broadcast_first_nullifier_hex)?,
+        r.expiry_slot,
+    ))
+}
+
 fn decode_hex32(h: &str) -> Option<[u8; 32]> {
     hex::decode(h).ok()?.try_into().ok()
 }
@@ -686,7 +811,8 @@ fn unknown_note(leaf_index: u64, commitment_hex: String) -> StoredEncryptedNote 
         ciphertext_hex: "00".repeat(ENCRYPTED_NOTE_WIRE_LEN - 44),
         provisional: false,
         alternates: Vec::new(),
-        crowded: false,
+        crowded_slot: 0,
+        submitted_here: false,
         settled_slot: None,
     }
 }
@@ -724,8 +850,8 @@ impl StoredEncryptedNote {
         }
     }
 
-    /// Add a ciphertext.
-    fn offer(&mut self, c: NoteCiphertext, from: Source) {
+    /// Add a ciphertext that was offered at `slot`.
+    fn offer(&mut self, c: NoteCiphertext, from: Source, slot: u64) {
         let limit = match from {
             Source::Anybody => MAX_ALTERNATE_CIPHERTEXTS,
             _ => MAX_ALTERNATE_CIPHERTEXTS + RESERVED_ALTERNATES,
@@ -750,8 +876,8 @@ impl StoredEncryptedNote {
         }
         if self.alternates.len() < limit {
             self.alternates.push(other);
-        } else {
-            self.crowded = true;
+        } else if !self.submitted_here {
+            self.crowded_slot = self.crowded_slot.max(slot);
         }
     }
 }
@@ -766,6 +892,8 @@ impl StagedEncryptedNote {
             nonce_hex: c.nonce_hex,
             ciphertext_hex: c.ciphertext_hex,
             expiry_slot,
+            submitted: false,
+            alternates: Vec::new(),
         }
     }
 
@@ -875,7 +1003,8 @@ impl PrivacyEdgeState {
         let l1_client = l1_config
             .rpc_url
             .clone()
-            .and_then(|url| SolanaL1Client::new(url).ok());
+            .and_then(|url| SolanaL1Client::new(url).ok())
+            .map(|c| c.with_fetch_concurrency(l1_config.fetch_concurrency));
         let allow_legacy_witness = matches!(
             std::env::var("PIPE_PRIVACY_ALLOW_LEGACY_WITNESS")
                 .ok()
@@ -975,15 +1104,17 @@ impl PrivacyEdgeState {
                 known_notes: HashMap::new(),
                 missing_notes: BTreeMap::new(),
                 transfers: HashMap::new(),
+                broadcast: HashMap::new(),
                 relayer: relayer_pubkey,
                 board_backlog: VecDeque::new(),
                 board_listed_until: None,
                 board_caught_up: false,
                 board_bundles: NoteBundleAssembler::default(),
-                l1_cursor: None,
+                l1_started: false,
                 l1_backlog: VecDeque::new(),
                 l1_listed_until: None,
                 l1_caught_up: false,
+                l1_seen: (0, 0),
                 l1_mismatches: 0,
                 l1_rebuild_not_before: 0,
                 l1_checkpoints: VecDeque::new(),
@@ -1277,9 +1408,15 @@ impl PrivacyEdgeState {
             Ok(raw) => {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 // A torn last line after a crash is skipped.
-                for note in raw.lines().filter_map(|l| serde_json::from_str(l).ok()) {
+                for line in raw.lines() {
+                    if let Ok(note) = serde_json::from_str(line) {
+                        g.remember_note(note);
+                    } else if let Some((key, expiry)) = parse_broadcast_record(line) {
+                        g.broadcast.insert(key, expiry);
+                    } else {
+                        continue;
+                    }
                     lines += 1;
-                    g.remember_note(note);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1293,14 +1430,29 @@ impl PrivacyEdgeState {
         Ok(())
     }
 
+    /// Note that this PoP broadcast a transfer, so that it still trusts its notes after a restart.
+    fn journal_broadcast(&self, first_nullifier: &[u8; 32], expiry_slot: u64) {
+        let record = BroadcastRecord {
+            broadcast_first_nullifier_hex: hex::encode(first_nullifier),
+            expiry_slot,
+        };
+        if let Err(e) = self.journal(&[record]) {
+            eprintln!("pipe-edge: {e}");
+        }
+    }
+
     fn journal_notes(&self, notes: &[StagedEncryptedNote]) -> Result<(), String> {
+        self.journal(notes)
+    }
+
+    fn journal<T: Serialize>(&self, records: &[T]) -> Result<(), String> {
         use std::io::Write;
         let mut journal = self.note_journal.lock().unwrap_or_else(|e| e.into_inner());
         let Some(journal) = journal.as_mut() else {
             return Ok(());
         };
         let mut buf = String::from("\n"); // terminates a line torn by a crash
-        for n in notes {
+        for n in records {
             buf.push_str(&serde_json::to_string(n).map_err(|e| e.to_string())?);
             buf.push('\n');
         }
@@ -1312,7 +1464,7 @@ impl PrivacyEdgeState {
         f.write_all(buf.as_bytes())
             .and_then(|()| f.sync_data())
             .map_err(|e| format!("write note journal: {e}"))?;
-        journal.lines += notes.len();
+        journal.lines += records.len();
         Ok(())
     }
 
@@ -1329,7 +1481,7 @@ impl PrivacyEdgeState {
         }
         // An envelope is written here before it reaches `inner`, so a line that `inner` does not
         // know is judged by its own expiry.
-        let (settled, wanted, slot) = {
+        let (settled, wanted, settled_transfers, slot) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.l1_caught_up || !g.board_caught_up {
                 return Ok(());
@@ -1345,23 +1497,43 @@ impl PrivacyEdgeState {
             }
             g.known_notes
                 .retain(|_, n| n.expiry_slot.saturating_add(PENDING_EXPIRY_MARGIN_SLOTS) >= slot);
-            (settled, wanted, slot)
+            // The same for the records of what was broadcast.
+            let settled_transfers: HashMap<[u8; 32], bool> = g
+                .transfers
+                .iter()
+                .map(|(key, t)| (*key, t.published))
+                .collect();
+            g.broadcast
+                .retain(|key, expiry| match settled_transfers.get(key) {
+                    Some(published) => !published,
+                    None => expiry.saturating_add(PENDING_EXPIRY_MARGIN_SLOTS) >= slot,
+                });
+            (settled, wanted, settled_transfers, slot)
         };
         let raw = std::fs::read_to_string(&journal.path)
             .map_err(|e| format!("read note journal: {e}"))?;
         let mut seen = HashSet::new();
         let mut kept = String::new();
         for line in raw.lines() {
+            let can_land = |expiry: u64| expiry.saturating_add(PENDING_EXPIRY_MARGIN_SLOTS) >= slot;
+            if let Some((key, expiry)) = parse_broadcast_record(line) {
+                let published = settled_transfers.get(&key);
+                let keep = published.map_or_else(|| can_land(expiry), |published| !published);
+                if keep && seen.insert(format!("broadcast {}", hex::encode(key))) {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+                continue;
+            }
             let Ok(n) = serde_json::from_str::<StagedEncryptedNote>(line) else {
                 continue;
             };
-            let can_land = n.expiry_slot.saturating_add(PENDING_EXPIRY_MARGIN_SLOTS) >= slot;
             let keep = if settled.contains(&n.commitment_hex) {
                 wanted.contains(&n.commitment_hex)
             } else {
-                can_land
+                can_land(n.expiry_slot)
             };
-            if keep && seen.insert(n.commitment_hex) {
+            if keep && seen.insert(format!("{} {}", n.commitment_hex, n.submitted)) {
                 kept.push_str(line);
                 kept.push('\n');
             }
@@ -1503,7 +1675,8 @@ impl PrivacyEdgeState {
             ciphertext_hex: hex::encode(note.ciphertext),
             provisional: false,
             alternates: Vec::new(),
-            crowded: false,
+            crowded_slot: 0,
+            submitted_here: false,
             settled_slot: None,
         });
         Some((idx, root_be))
@@ -1528,7 +1701,8 @@ impl PrivacyEdgeState {
             ciphertext_hex: hex::encode(note.ciphertext),
             provisional: false,
             alternates: Vec::new(),
-            crowded: false,
+            crowded_slot: 0,
+            submitted_here: false,
             settled_slot: None,
         });
         Some((idx, root_be))
@@ -1572,41 +1746,52 @@ impl PrivacyEdgeState {
     /// Bring this PoP up to date with L1: index new ring transactions into the commitment tree,
     /// then refresh slot, root history and spent nullifiers.
     pub async fn sync_from_l1_once(&self, client: &SolanaL1Client) -> Result<L1SyncReport, String> {
-        // Read the slot first: everything published below is at least as recent as it, so a wallet
-        // that sees `slot > expiry_slot` also sees the nullifiers of a transaction that landed.
-        let slot = client.get_slot().await?;
+        // Settle on a slot first: everything published below is at least as recent as it, so a
+        // wallet that sees `slot > expiry_slot` also sees the nullifiers of a transaction that
+        // landed.
+        // Never an older one than before: behind a load balancer, a node may lag, and what it does
+        // not know yet would look like a mismatch.
+        let (seen_slot, seen_leaves) = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.l1_seen
+        };
+        let mut slot = client.get_slot().await?.max(seen_slot);
         let (root_pda, _) = root_buffer_pda(&self.ring_program_id).map_err(|e| e.to_string())?;
         let index_tree = self.strict_l1_confirmed_tree.load(Ordering::Relaxed);
 
         // How many leaves there must be. The listing alone cannot tell that something is missing
         // from it, e.g. because the node has pruned old transactions or indexes them late.
-        let ring_pda = ring_state_pda(&self.ring_program_id)
-            .map_err(|e| e.to_string())?
-            .0;
-        let expected_leaves = if index_tree {
-            match client.get_account_data(&ring_pda, slot).await? {
-                Some(ring) => {
-                    decode_ring_state_account(&ring)
-                        .map_err(|e| e.to_string())?
-                        .next_leaf_index
-                }
-                None => 0,
+        let mut expected_leaves = 0;
+        if index_tree {
+            let ring_pda = ring_state_pda(&self.ring_program_id)
+                .map_err(|e| e.to_string())?
+                .0;
+            let (at, ring) = client.get_account_at(&ring_pda, slot).await?;
+            slot = at;
+            if let Some(ring) = ring {
+                expected_leaves = decode_ring_state_account(&ring)
+                    .map_err(|e| e.to_string())?
+                    .next_leaf_index;
             }
-        } else {
-            0
-        };
+            if expected_leaves < seen_leaves {
+                return Err(format!(
+                    "the RPC node reports {expected_leaves} leaves after {seen_leaves} earlier; \
+                     if that is right, restart this PoP"
+                ));
+            }
+        }
 
-        let (cursor, listed_until) = {
+        let listed_until = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             // After a mismatch, wait before listing everything again: that is the expensive part.
             // Until then the slot stands still, so nobody trusts this PoP with a conclusion.
-            if index_tree && g.l1_cursor.is_none() && slot < g.l1_rebuild_not_before {
+            if index_tree && !g.l1_started && slot < g.l1_rebuild_not_before {
                 return Err(format!(
                     "waiting until slot {} before rebuilding the commitment tree from L1",
                     g.l1_rebuild_not_before
                 ));
             }
-            (g.l1_cursor.clone(), g.l1_listed_until.clone())
+            g.l1_listed_until.clone()
         };
         let listed = if index_tree {
             client
@@ -1615,7 +1800,7 @@ impl PrivacyEdgeState {
         } else {
             Vec::new()
         };
-        let new_sigs = {
+        let (listed_until, to_fetch, missing_leaves) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.l1_listed_until != listed_until {
                 return Err("L1 index was reset during sync".to_string());
@@ -1623,41 +1808,73 @@ impl PrivacyEdgeState {
             if let Some(last) = listed.last() {
                 g.l1_listed_until = Some(last.signature.clone());
             }
-            g.l1_backlog
-                .extend(listed.into_iter().filter(|s| !s.failed));
-            // Anybody can mention the ring's accounts in a transaction. With every leaf in place,
-            // whatever else was listed up to `slot` is no transfer and need not be fetched.
-            let leaves = g.tree.next_index();
-            if leaves == expected_leaves && (cursor.is_some() || leaves == 0) {
-                g.l1_backlog.retain(|s| s.slot > slot);
+            let new = listed.into_iter().filter(|s| !s.failed);
+            g.l1_backlog.extend(new.map(|info| ListedTransaction {
+                info,
+                transfers: None,
+            }));
+            if index_tree {
+                g.l1_seen = (slot, expected_leaves);
+                g.add_checkpoint(slot, expected_leaves);
             }
-            // Only up to `slot`: the root history read below is at least that recent, but it may
-            // come from a node that has not seen what is newer.
-            let ready = g.l1_backlog.partition_point(|s| s.slot <= slot);
-            // Never split a slot between rounds: ordering inside a slot is checked per batch.
-            let mut take = ready.min(MAX_L1_TXS_PER_SYNC);
-            while take > 0 && take < ready && g.l1_backlog[take].slot == g.l1_backlog[take - 1].slot
-            {
-                take += 1;
-            }
-            g.l1_backlog.iter().take(take).cloned().collect::<Vec<_>>()
+            g.drop_listed_spam();
+            let ready = g.l1_backlog.iter().take_while(|s| s.info.slot <= slot);
+            let to_fetch: Vec<_> = ready
+                .clone()
+                .filter(|s| s.transfers.is_none())
+                .take(MAX_L1_TXS_PER_SYNC)
+                .map(|s| s.info.clone())
+                .collect();
+            let found: usize = ready.flat_map(|s| &s.transfers).map(Vec::len).sum();
+            let have = g.indexed_leaves() + (found * DEFAULT_N_OUT) as u64;
+            (
+                g.l1_listed_until.clone(),
+                to_fetch,
+                expected_leaves.saturating_sub(have),
+            )
         };
-        let txs: Vec<SettledTransact> = client
-            .get_ring_transactions(&new_sigs, &self.ring_program_id)
-            .await?
-            .into_iter()
-            .flat_map(|(slot, tx)| {
-                let fee_payer = tx.fee_payer;
-                tx.transacts
-                    .into_iter()
-                    .map(move |effects| SettledTransact {
-                        slot,
-                        fee_payer,
-                        effects,
-                    })
-            })
-            .collect();
-        // Read the root buffer after listing: it then covers every transaction listed above.
+        let mut fetched = HashMap::new();
+        let mut fetch_error = None;
+        {
+            let (mut found, mut failures) = (0, 0);
+            let mut txs = std::pin::pin!(
+                client.ring_transactions_unordered(&to_fetch, &self.ring_program_id)
+            );
+            // Whatever is left when all leaves have been found is spam.
+            while found < missing_leaves && failures < MAX_FETCH_FAILURES {
+                match txs.next().await {
+                    Some((listed, Ok(tx))) => {
+                        let fee_payer = tx.fee_payer;
+                        found += (tx.transacts.len() * DEFAULT_N_OUT) as u64;
+                        let transfers = tx.transacts.into_iter().map(|effects| SettledTransact {
+                            slot: listed.slot,
+                            fee_payer,
+                            effects,
+                        });
+                        fetched.insert(listed.signature.as_str(), transfers.collect::<Vec<_>>());
+                    }
+                    Some((_, Err(e))) => {
+                        failures += 1;
+                        fetch_error = Some(e);
+                    }
+                    None => break,
+                }
+            }
+        }
+        {
+            // Keep what was fetched, whatever happens next: a node that limits requests would
+            // otherwise keep this PoP from ever getting through a backlog.
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.l1_listed_until != listed_until {
+                return Err("L1 index was reset during sync".to_string());
+            }
+            for s in g.l1_backlog.iter_mut().filter(|s| s.transfers.is_none()) {
+                s.transfers = fetched.remove(s.info.signature.as_str());
+            }
+            g.drop_listed_spam();
+        }
+        // A failed fetch may not matter, and what was found is worth applying in any case.
+        // Read the root buffer after listing: it then covers every transaction up to `slot`.
         let loaded_roots = match client.get_account_data(&root_pda, slot).await? {
             Some(bytes) => Some(decode_root_buffer_account(&bytes).map_err(|e| e.to_string())?),
             None => None,
@@ -1673,13 +1890,25 @@ impl PrivacyEdgeState {
         };
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.l1_backlog.front().map(|s| &s.signature) != new_sigs.first().map(|s| &s.signature) {
-            return Err("L1 index changed during sync".to_string());
+        if g.l1_listed_until != listed_until {
+            return Err("L1 index was reset during sync".to_string());
         }
-        let caught_up = g
+        // Everything before the first transaction that has not been looked at can be applied, in
+        // whole slots: ordering inside a slot is checked over all of it.
+        let ready = g.l1_backlog.partition_point(|s| s.info.slot <= slot);
+        let first_unknown = g.l1_backlog.iter().find(|s| s.transfers.is_none());
+        let first_unknown = first_unknown.map_or(u64::MAX, |s| s.info.slot);
+        let caught_up = first_unknown > slot;
+        let take = g
             .l1_backlog
-            .get(new_sigs.len())
-            .is_none_or(|next| next.slot > slot);
+            .partition_point(|s| s.info.slot < first_unknown)
+            .min(ready);
+        let txs: Vec<SettledTransact> = g
+            .l1_backlog
+            .iter()
+            .take(take)
+            .flat_map(|s| s.transfers.iter().flatten().cloned())
+            .collect();
         let mut transactions_indexed = txs.len();
         let mut index_error = None;
         // The slot up to which every transfer is known to be in the tree.
@@ -1687,26 +1916,29 @@ impl PrivacyEdgeState {
         if index_tree {
             let known: HashSet<[u8; 32]> =
                 loaded_roots.iter().flat_map(|b| b.recent_roots()).collect();
-            let (base, base_leaves) = if cursor.is_none() {
-                (MerkleFrontier::empty(), 0)
+            let base = if g.l1_started {
+                g.tree.frontier()
             } else {
-                (g.tree.frontier(), g.tree.next_index())
+                MerkleFrontier::empty()
             };
-            let leaves = base_leaves + (txs.len() * DEFAULT_N_OUT) as u64;
+            let leaves = g.indexed_leaves() + (txs.len() * DEFAULT_N_OUT) as u64;
             let nothing_new = txs.is_empty();
             let (ordered, end) = order_by_onchain_roots(base, txs, &known)?;
             let root_known = known.contains(&end.root().to_be_bytes()) || leaves == 0;
             // While catching up, intermediate roots may have left the 1024-entry history already.
             let short = caught_up && leaves < expected_leaves;
-            let wrong = caught_up && !root_known && !(short && nothing_new);
+            let ready = g.l1_backlog.iter().take(ready);
+            let found: usize = ready.flat_map(|s| &s.transfers).map(Vec::len).sum();
+            let too_many = g.indexed_leaves() + (found * DEFAULT_N_OUT) as u64 > expected_leaves;
+            let wrong = too_many || (caught_up && !root_known && !(short && nothing_new));
             // The node may list transfers a little late, so give it a moment.
-            g.l1_checkpoints.push_back((slot, expected_leaves));
-            let overdue = |&(at, n): &(u64, u64)| leaves < n && slot >= at + REBUILD_BACKOFF_SLOTS;
+            let overdue =
+                |c: &Checkpoint| leaves < c.leaves && slot >= c.since + REBUILD_BACKOFF_SLOTS;
             let missing = caught_up && g.l1_checkpoints.front().is_some_and(overdue);
             if wrong || missing {
                 // Missed or rolled-back transactions. Rebuild from the first one next round
                 // rather than serve Merkle paths the program would reject.
-                g.l1_cursor = None;
+                g.l1_started = false;
                 g.l1_backlog.clear();
                 g.l1_listed_until = None;
                 g.l1_caught_up = false;
@@ -1728,24 +1960,29 @@ impl PrivacyEdgeState {
                 ));
                 transactions_indexed = 0;
             } else {
-                if cursor.is_none() && g.tree.next_index() > 0 {
-                    g.reset_tree();
+                // Before a rebuild has found anything, the old tree is better than none.
+                if !g.l1_started && (!ordered.is_empty() || expected_leaves == 0) {
+                    if g.tree.next_index() > 0 {
+                        g.reset_tree();
+                    }
+                    g.l1_started = true;
                 }
+                g.l1_backlog.drain(..take);
                 for t in &ordered {
                     g.apply_settled(t);
                 }
-                if let Some(last) = new_sigs.last() {
-                    g.l1_cursor = Some(last.signature.clone());
-                }
-                g.l1_backlog.drain(..new_sigs.len());
                 if !caught_up {
-                    g.l1_checkpoints.clear();
+                    // Nothing is overdue while there is more to look at.
+                    g.l1_checkpoints.iter_mut().for_each(|c| c.since = slot);
                 }
-                while let Some(&(at, n)) = g.l1_checkpoints.front() {
-                    if n > leaves {
+                while let Some(&Checkpoint {
+                    slot, leaves: n, ..
+                }) = g.l1_checkpoints.front()
+                {
+                    if n > leaves || !root_known {
                         break;
                     }
-                    complete_to = Some(at);
+                    complete_to = Some(slot);
                     g.l1_checkpoints.pop_front();
                 }
             }
@@ -1779,23 +2016,25 @@ impl PrivacyEdgeState {
             transactions_indexed,
             caught_up,
             complete: complete_to.is_some(),
+            fetch_error,
         })
     }
 
-    /// Read encrypted notes that were published on chain. Run after `sync_from_l1_once`.
-    pub async fn sync_note_board(&self, client: &SolanaL1Client) -> Result<usize, String> {
+    /// Read encrypted notes that were published on chain. Run after `sync_from_l1_once`. Returns
+    /// whether there are more to read.
+    pub async fn sync_note_board(&self, client: &SolanaL1Client) -> Result<bool, String> {
         let board = note_board_address(&self.ring_program_id).map_err(|e| e.to_string())?;
         let (listed_until, slot) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.l1_caught_up {
-                return Ok(0);
+                return Ok(false);
             }
             (g.board_listed_until.clone(), g.current_slot)
         };
         let listed = client
             .get_signatures_since(&board, listed_until.as_deref(), slot)
             .await?;
-        let batch: Vec<_> = {
+        let (listed_until, batch) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.board_listed_until != listed_until {
                 return Err("note index was reset during sync".to_string());
@@ -1807,31 +2046,44 @@ impl PrivacyEdgeState {
                 .extend(listed.into_iter().filter(|s| !s.failed));
             // Transfers are indexed up to `slot`; notes newer than that may be ahead of theirs.
             let ready = g.board_backlog.iter().take_while(|s| s.slot <= slot);
-            ready.take(MAX_L1_TXS_PER_SYNC).cloned().collect()
+            let batch: Vec<_> = ready.take(MAX_L1_TXS_PER_SYNC).cloned().collect();
+            (g.board_listed_until.clone(), batch)
         };
-        let txs = client
-            .get_ring_transactions(&batch, &self.ring_program_id)
-            .await?;
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.board_backlog.front().map(|s| &s.signature) != batch.first().map(|s| &s.signature)
-            && !batch.is_empty()
+        let mut txs = Vec::new();
+        let mut fetch_error = None;
         {
-            return Err("note index changed during sync".to_string());
+            let mut fetches =
+                std::pin::pin!(client.ring_transactions(&batch, &self.ring_program_id));
+            while let Some(tx) = fetches.next().await {
+                match tx {
+                    Ok(tx) => txs.push(tx),
+                    Err(e) => {
+                        fetch_error = Some(e);
+                        break;
+                    }
+                }
+            }
         }
-        g.board_backlog.drain(..batch.len());
-        let mut bundles = 0;
-        for (_, tx) in &txs {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.board_listed_until != listed_until {
+            return Err("note index was reset during sync".to_string());
+        }
+        g.board_backlog.drain(..txs.len());
+        for (at, tx) in &txs {
             for chunk in &tx.note_chunks {
                 if let Some(bundle) = g.board_bundles.push(&tx.fee_payer, chunk) {
-                    g.apply_bundle(&tx.fee_payer, &bundle);
-                    bundles += 1;
+                    g.apply_bundle(*at, &tx.fee_payer, &bundle);
                 }
             }
         }
         g.board_caught_up = g.board_backlog.front().is_none_or(|s| s.slot > slot);
+        let more = !g.board_caught_up;
         drop(g);
+        if let Some(e) = fetch_error {
+            return Err(e);
+        }
         self.compact_note_journal(JOURNAL_SLACK_LINES)?;
-        Ok(bundles)
+        Ok(more)
     }
 
     /// Publish encrypted notes of settled transfers that are not on chain yet. Returns the number
@@ -1847,11 +2099,12 @@ impl PrivacyEdgeState {
         let due: Vec<NoteBundle> = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let slot = g.current_slot;
-            let (relayer, board_caught_up) = (g.relayer, g.board_caught_up);
+            let board_caught_up = g.board_caught_up;
             // What was settled before a restart may be published already: read the board first.
             let is_due = |t: &TransferNotes| {
                 !t.published
-                    && (t.sent_here || (board_caught_up && relayer == Some(t.fee_payer)))
+                    && t.ours
+                    && (t.just_sent || board_caught_up)
                     && t.publish_sent
                         .is_none_or(|at| slot >= at.saturating_add(PUBLISH_NOTES_RETRY_SLOTS))
             };
@@ -1927,25 +2180,40 @@ impl PrivacyEdgeState {
         if self.note_peers.is_empty() {
             return filled;
         }
-        let buckets: std::collections::BTreeSet<u64> = {
+        let buckets: Vec<u64> = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.missing_notes.retain(|_, n| *n < MAX_NOTE_PEER_ATTEMPTS);
-            let mut set = std::collections::BTreeSet::new();
-            for (leaf, attempts) in g.missing_notes.iter_mut() {
-                let bucket = leaf / NOTE_SYNC_BUCKET_SIZE as u64;
-                if set.len() == BUCKETS_PER_ROUND && !set.contains(&bucket) {
-                    break;
-                }
-                set.insert(bucket);
-                *attempts += 1;
+            let slot = g.current_slot;
+            g.missing_notes
+                .retain(|_, (attempts, _)| *attempts < MAX_NOTE_PEER_ATTEMPTS);
+            // Those asked about least, then the newest: old leaves that nobody has notes for must
+            // not hold up new ones.
+            let mut asked: BTreeMap<u64, u32> = BTreeMap::new();
+            let due = g.missing_notes.iter().filter(|(_, (_, due))| *due <= slot);
+            for (leaf, (attempts, _)) in due {
+                let bucket = asked
+                    .entry(leaf / NOTE_SYNC_BUCKET_SIZE as u64)
+                    .or_insert(*attempts);
+                *bucket = (*bucket).min(*attempts);
             }
-            set
+            let mut buckets: Vec<u64> = asked.keys().copied().collect();
+            buckets.sort_by_key(|b| (asked[b], std::cmp::Reverse(*b)));
+            buckets.truncate(BUCKETS_PER_ROUND);
+            for (leaf, (attempts, due)) in g.missing_notes.iter_mut() {
+                if *due <= slot && buckets.contains(&(leaf / NOTE_SYNC_BUCKET_SIZE as u64)) {
+                    // Less and less often, but until the notes of the transfer are final.
+                    *due = slot + (1 << *attempts).min(MAX_NOTE_PEER_WAIT_SLOTS);
+                    *attempts += 1;
+                }
+            }
+            buckets
         };
-        for peer in self
+        let peers: Vec<&String> = self
             .note_peers
             .iter()
             .filter(|p| self.is_allowed_hop_url(p))
-        {
+            .collect();
+        let mut answers = HashMap::new();
+        for peer in &peers {
             for bucket in &buckets {
                 let url = format!("{peer}{PRIVACY_HTTP_PREFIX}notes?bucket={bucket}");
                 let Ok(resp) = self.hop_http.get(&url).send().await else {
@@ -1959,18 +2227,31 @@ impl PrivacyEdgeState {
                 else {
                     continue;
                 };
-                filled += self.fill_missing_notes(notes);
+                filled += self.fill_missing_notes(notes, &mut answers);
             }
         }
+        // Only once all of them have answered: one that vouches may have been fooled, and another
+        // one may have better.
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.missing_notes.retain(|leaf, _| {
+            answers
+                .get(leaf)
+                .is_none_or(|a: &PeerAnswers| !a.vouched || a.peers < peers.len())
+        });
         filled
     }
 
-    fn fill_missing_notes(&self, notes: Vec<StoredEncryptedNote>) -> usize {
+    fn fill_missing_notes(
+        &self,
+        notes: Vec<StoredEncryptedNote>,
+        answers: &mut HashMap<u64, PeerAnswers>,
+    ) -> usize {
         let mut accepted = Vec::new();
+        let mut counted = HashSet::new();
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for n in notes {
-                if n.is_unknown() || !g.missing_notes.contains_key(&n.leaf_index) {
+                if !g.missing_notes.contains_key(&n.leaf_index) {
                     continue;
                 }
                 let Some(slot) = g.notes.get_mut(n.leaf_index as usize) else {
@@ -1979,22 +2260,32 @@ impl PrivacyEdgeState {
                 if slot.commitment_hex != n.commitment_hex {
                     continue;
                 }
-                let leaf = n.leaf_index;
+                let answer = answers.entry(n.leaf_index).or_default();
+                answer.peers += usize::from(counted.insert(n.leaf_index));
+                if n.is_unknown() {
+                    continue;
+                }
                 let first = slot.is_unknown();
                 // Peers cannot tell garbage from genuine notes either.
                 slot.provisional |= first;
-                let from = if n.provisional {
-                    Source::Anybody
-                } else {
+                let vouched = n.submitted_here || !n.provisional;
+                let from = if vouched {
                     Source::Vouched
+                } else {
+                    Source::Anybody
                 };
-                slot.offer(n.ciphertext(), from);
-                for c in n.alternates.iter().take(MAX_ALTERNATE_CIPHERTEXTS) {
-                    slot.offer(c.clone(), Source::Anybody);
+                // Not the current slot: the wallet would take a version that is offered again and
+                // again for a new one.
+                let at = slot.settled_slot.unwrap_or(0);
+                slot.offer(n.ciphertext(), from, at);
+                let most = MAX_ALTERNATE_CIPHERTEXTS + RESERVED_ALTERNATES;
+                for c in n.alternates.iter().take(most) {
+                    slot.offer(c.clone(), Source::Anybody, at);
                 }
-                if !n.provisional {
-                    g.missing_notes.remove(&leaf);
+                if !slot.submitted_here {
+                    slot.crowded_slot = slot.crowded_slot.max(n.crowded_slot);
                 }
+                answer.vouched |= vouched;
                 if !first {
                     continue;
                 }
@@ -2210,14 +2501,21 @@ impl PrivacyEdgeState {
                     }
                 },
             }
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if self.strict_l1_confirmed_tree.load(Ordering::Relaxed) {
-                if let Some(t) = g.pending_txs.get_mut(&key) {
-                    t.sent = Some((current_slot, env.clone()));
-                    t.first_sent.get_or_insert(current_slot);
+            let mut first_time = false;
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if self.strict_l1_confirmed_tree.load(Ordering::Relaxed) {
+                    if let Some(t) = g.pending_txs.get_mut(&key) {
+                        t.sent = Some((current_slot, env.clone()));
+                        t.first_sent.get_or_insert(current_slot);
+                        first_time = g.broadcast.insert(key, expiry).is_none();
+                    }
+                } else {
+                    g.release_pending(&key);
                 }
-            } else {
-                g.release_pending(&key);
+            }
+            if first_time {
+                self.journal_broadcast(&key, expiry);
             }
         }
         if !sigs.is_empty() {
@@ -2316,7 +2614,8 @@ impl PrivacyEdgeState {
                     let mut note = note.clone();
                     let recent =
                         |at: u64| at.saturating_add(RECENT_TRANSFER_SLOTS) > g.current_slot;
-                    note.provisional |= note.crowded || note.settled_slot.is_some_and(recent);
+                    note.provisional |=
+                        note.crowded_slot > 0 || note.settled_slot.is_some_and(recent);
                     out.push(note);
                 } else {
                     out.push(unknown_note(idx as u64, "00".repeat(32)));
@@ -2512,6 +2811,8 @@ impl PrivacyEdgeState {
                     nonce_hex: hex::encode(n.nonce),
                     ciphertext_hex: hex::encode(n.ciphertext),
                     expiry_slot,
+                    submitted: true,
+                    alternates: Vec::new(),
                 });
             }
             let n = &v2.as_ref()?.2[i];
@@ -2523,6 +2824,8 @@ impl PrivacyEdgeState {
                 nonce_hex: hex::encode(n.nonce),
                 ciphertext_hex: hex::encode(n.ciphertext),
                 expiry_slot,
+                submitted: true,
+                alternates: Vec::new(),
             })
         };
         let mut batch_window_ms = 0u64;
@@ -3191,6 +3494,8 @@ mod settlement_tests {
             nonce_hex: "22".repeat(12),
             ciphertext_hex: "33".repeat(8),
             expiry_slot: 100,
+            submitted: true,
+            alternates: Vec::new(),
         });
         assert_eq!(inner.apply_final_transaction(&t), DEFAULT_N_OUT);
         assert_eq!(inner.notes.len(), DEFAULT_N_OUT);
@@ -3332,7 +3637,7 @@ mod settlement_tests {
             let g = st.inner.lock().unwrap();
             assert_eq!(g.tree.root().to_be_bytes(), root_after(&[b, a, c]));
             assert_eq!(g.notes.len(), 3 * DEFAULT_N_OUT);
-            assert_eq!(g.l1_cursor.as_deref(), Some("C"));
+            assert_eq!(g.l1_listed_until.as_deref(), Some("C"));
             assert!(g.pending_txs.is_empty() && g.pending_nullifiers.is_empty());
         }
         assert!(st.is_nullifier_spent(&a.nullifiers[0]) && st.is_nullifier_spent(&c.nullifiers[3]));
@@ -3419,10 +3724,11 @@ mod settlement_tests {
         st.set_l1_confirmed_only_mode(true);
         let client = crate::privacy_l1::SolanaL1Client::new(server.uri()).unwrap();
         let first = st.sync_from_l1_once(&client).await.unwrap();
-        assert_eq!(first.transactions_indexed, MAX_L1_TXS_PER_SYNC + 1);
+        // The slot shared by 255 and 256 waits until both are there.
+        assert_eq!(first.transactions_indexed, MAX_L1_TXS_PER_SYNC - 1);
         assert!(!first.caught_up);
         let second = st.sync_from_l1_once(&client).await.unwrap();
-        assert_eq!(second.transactions_indexed, n - MAX_L1_TXS_PER_SYNC - 1);
+        assert_eq!(second.transactions_indexed, n - MAX_L1_TXS_PER_SYNC + 1);
         assert!(second.caught_up);
         assert_eq!(full_listings.load(Ordering::SeqCst), 1);
         let g = st.inner.lock().unwrap();
@@ -3527,6 +3833,10 @@ mod settlement_tests {
         down: bool,
         commitments_asked: HashSet<String>,
         fetched: usize,
+        /// Refuse `getTransaction` after this many.
+        fetch_limit: Option<usize>,
+        /// Land one more transaction that does nothing right after telling the slot.
+        spam_after_slot: bool,
     }
 
     const PROGRAM: [u8; 32] = [0x50; 32];
@@ -3594,7 +3904,13 @@ mod settlement_tests {
                 self.commitments_asked.insert(c.to_string());
             }
             match v["method"].as_str().unwrap() {
-                "getSlot" => serde_json::json!(self.slot),
+                "getSlot" => {
+                    let slot = self.slot;
+                    if self.spam_after_slot {
+                        self.spam(false);
+                    }
+                    serde_json::json!(slot)
+                }
                 "getSignaturesForAddress" => {
                     let board = bs58::encode(note_board_address(&PROGRAM).unwrap()).into_string();
                     if params[0].as_str() == Some(&board) {
@@ -3645,6 +3961,10 @@ mod settlement_tests {
                         return ResponseTemplate::new(503);
                     }
                     let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                    let refuse = chain.fetch_limit.is_some_and(|most| chain.fetched >= most);
+                    if refuse && v["method"] == "getTransaction" {
+                        return ResponseTemplate::new(429);
+                    }
                     let result = chain.answer(&v);
                     ResponseTemplate::new(200).set_body_json(
                         serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result}),
@@ -3699,7 +4019,10 @@ mod settlement_tests {
         (0..DEFAULT_N_OUT)
             .map(|i| {
                 let note = split_note(bundle, i).unwrap();
-                StagedEncryptedNote::new(hex::encode(fx.out_commitments[i]), note, expiry)
+                let cm = hex::encode(fx.out_commitments[i]);
+                let mut note = StagedEncryptedNote::new(cm, note, expiry);
+                note.submitted = true;
+                note
             })
             .collect()
     }
@@ -3861,7 +4184,7 @@ mod settlement_tests {
         sync(&st, &client).await;
         assert_eq!(candidates(&st, 0), ["11", "e1", "e2", "e3", "e0"]);
         let note = &st.build_note_bucket(0).notes[1];
-        assert!(note.crowded && note.provisional);
+        assert!(note.crowded_slot > 0 && note.provisional);
     }
 
     #[tokio::test]
@@ -3934,6 +4257,196 @@ mod settlement_tests {
         chain.lock().unwrap().slot += REBUILD_BACKOFF_SLOTS;
         let err = pruned.sync_from_l1_once(&client).await.unwrap_err();
         assert!(err.contains("lists 0 of 8 leaves"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn one_transaction_per_slot_does_not_stop_the_index() {
+        // Whenever the PoP asks, the only news is newer than the slot it asked about.
+        let mut chain = MockChain {
+            spam_after_slot: true,
+            ..MockChain::default()
+        };
+        chain.transfer(fx(1));
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        for _ in 0..5 {
+            let slot = chain.lock().unwrap().slot;
+            assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+            assert_eq!(st.inner.lock().unwrap().current_slot, slot);
+        }
+        assert_eq!(chain.lock().unwrap().fetched, 1);
+    }
+
+    #[tokio::test]
+    async fn spam_costs_time_only_around_a_transfer() {
+        let (chain, _server, client) = MockChain::default().serve().await;
+        let st = edge();
+        // While transactions cannot be fetched, a backlog builds up: spam with one transfer in it,
+        // then only spam, then again some with a transfer.
+        chain.lock().unwrap().fetch_limit = Some(0);
+        for (before, transfer, after) in [(5, Some(1), 5), (300, None, 300), (4, Some(2), 9)] {
+            {
+                let mut c = chain.lock().unwrap();
+                (0..before).for_each(|_| c.spam(false));
+                transfer.into_iter().for_each(|t| c.transfer(fx(t)));
+                (0..after).for_each(|_| c.spam(false));
+            }
+            let round = st.sync_from_l1_once(&client).await.unwrap();
+            assert!(round.fetch_error.is_some() && !round.complete);
+        }
+        assert_eq!(st.inner.lock().unwrap().current_slot, 1);
+        // A node that answers three requests per round: progress is kept.
+        let mut rounds = 0;
+        loop {
+            {
+                let mut c = chain.lock().unwrap();
+                c.fetch_limit = Some(c.fetched + 3);
+            }
+            rounds += 1;
+            assert!(rounds < 30, "no progress");
+            let done = st.sync_from_l1_once(&client).await;
+            if done.is_ok_and(|r| r.complete && r.caught_up) {
+                break;
+            }
+        }
+        // At most those around the transfers and a few that were asked for at the same time, not
+        // the 600 in between.
+        let fetched = chain.lock().unwrap().fetched;
+        assert!((2..100).contains(&fetched), "{fetched}");
+        assert_eq!(st.current_root(), root_after(&[fx(1), fx(2)]));
+        let slot = chain.lock().unwrap().slot;
+        assert_eq!(st.inner.lock().unwrap().current_slot, slot);
+    }
+
+    #[tokio::test]
+    async fn own_notes_are_trusted_after_a_restart_and_a_rebuild() {
+        let dir = std::env::temp_dir().join(format!("pipe-privacy-sent-{}", std::process::id()));
+        let path = dir.join("notes.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let (a, b) = (fx(1), fx(2));
+        let mut chain = MockChain {
+            slot: 1_000,
+            ..MockChain::default()
+        };
+        // Somebody else (`relayer()`) copied both transfers and got them in first, with garbage.
+        for t in [a, b] {
+            chain.transfer(t);
+            chain.publish(&relayer(), &bundle(&t, 0xEE));
+        }
+        let (chain, _server, client) = chain.serve().await;
+        let before = edge();
+        before.set_note_journal_path(path.clone()).unwrap();
+        accept(&before, &a, &bundle(&a, 0x11), 2_000);
+        before.journal_broadcast(&a.nullifiers[0], 2_000);
+        accept(&before, &b, &bundle(&b, 0x22), 2_000); // but it never got to broadcast this one
+        drop(before);
+
+        let st = edge();
+        st.set_note_journal_path(path.clone()).unwrap();
+        let key = SigningKey::from_bytes(&[8; 32]);
+        for rebuilt in [false, true] {
+            if rebuilt {
+                let mut g = st.inner.lock().unwrap();
+                g.l1_started = false;
+                g.l1_listed_until = None;
+            }
+            st.sync_from_l1_once(&client).await.unwrap();
+            // The notes may be on chain already, so not before reading what is there.
+            assert_eq!(st.publish_notes_to_l1(&client, &key).await.unwrap(), 0);
+            st.sync_note_board(&client).await.unwrap();
+            assert_eq!(candidates(&st, 0), ["11", "ee"]);
+            assert!(st.build_note_bucket(0).notes[1].submitted_here);
+            assert_eq!(candidates(&st, 1), ["ee", "22"]);
+            assert!(!st.build_note_bucket(0).notes[DEFAULT_N_OUT + 1].submitted_here);
+            // The record outlives compaction while the genuine notes are not on chain.
+            st.compact_note_journal(0).unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains(&hex::encode(a.nullifiers[0])));
+        }
+        assert!(st.publish_notes_to_l1(&client, &key).await.unwrap() > 0);
+        {
+            let mut c = chain.lock().unwrap();
+            let sent = std::mem::take(&mut c.sent);
+            sent.iter().for_each(|wire| c.land(wire));
+        }
+        sync(&st, &client).await;
+        // Now they are, and nothing needs to be kept. (Stale lines, so that it is worth compacting.)
+        (0..40).for_each(|_| st.journal_broadcast(&[0xFF; 32], 1));
+        st.compact_note_journal(0).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains(&hex::encode(a.nullifiers[0])));
+        assert!(st.inner.lock().unwrap().broadcast.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lagging_node_does_not_cost_the_index() {
+        let mut chain = MockChain::default();
+        chain.transfer(fx(1));
+        chain.transfer(fx(2));
+        let (chain, _server, client) = chain.serve().await;
+        let st = edge();
+        sync(&st, &client).await;
+        let root = st.current_root();
+        let newest = {
+            let mut c = chain.lock().unwrap();
+            c.slot -= 1;
+            c.effects.pop().unwrap()
+        };
+        let err = st.sync_from_l1_once(&client).await.unwrap_err();
+        assert!(err.contains("reports 4 leaves after 8"), "{err}");
+        assert_eq!(st.current_root(), root);
+        {
+            let mut c = chain.lock().unwrap();
+            c.slot += 1;
+            c.effects.push(newest);
+        }
+        assert!(st.sync_from_l1_once(&client).await.unwrap().complete);
+    }
+
+    #[test]
+    fn garbage_never_becomes_the_pops_own() {
+        // This PoP paid for the transfer but lost its notes, and knows only what strangers offer.
+        let a = fx(1);
+        let settled = at(1, a);
+        let st = edge();
+        let mut g = st.inner.lock().unwrap();
+        g.relayer = Some(settled.fee_payer);
+        for _ in 0..2 {
+            g.apply_settled(&settled);
+            g.apply_bundle(1, &[0x40; 32], &bundle(&a, 0xEE));
+            assert!(!g.transfers[&a.nullifiers[0]].ours);
+            assert!(!g.notes[1].is_unknown() && !g.notes[1].submitted_here);
+            assert!(g.notes[1].provisional);
+            g.reset_tree();
+        }
+    }
+
+    #[test]
+    fn a_peer_vouches_for_what_was_submitted_there() {
+        let a = fx(1);
+        let settled = at(1, a);
+        let peer = edge();
+        accept(&peer, &a, &bundle(&a, 0x11), 2_000);
+        let st = edge();
+        for e in [&peer, &st] {
+            let mut g = e.inner.lock().unwrap();
+            g.apply_settled(&settled);
+            // Strangers' garbage, more than there is room for.
+            for i in 0..6u8 {
+                g.apply_bundle(1, &[0x40 + i; 32], &bundle(&a, 0xE0 + i));
+            }
+        }
+        let served = peer.build_note_bucket(0).notes;
+        assert!(served[1].submitted_here && served[1].provisional && served[1].crowded_slot == 0);
+        assert!(
+            !st.inner.lock().unwrap().missing_notes.is_empty(),
+            "asks although it knows a version"
+        );
+        let mut answers = HashMap::new();
+        st.fill_missing_notes(served, &mut answers);
+        assert!(answers[&1].vouched && answers[&1].peers == 1);
+        assert!(candidates(&st, 0).contains(&"11".to_string()));
     }
 
     #[test]

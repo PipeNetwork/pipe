@@ -542,6 +542,9 @@ pub struct ShieldedWalletState {
     /// from L1 is sure to find a note there.
     #[serde(default)]
     pub crowded_leaves: BTreeSet<u64>,
+    /// Everything up to this slot was read from L1 itself.
+    #[serde(default)]
+    pub l1_synced_slot: u64,
     /// Last old bucket that was read again because of them.
     #[serde(default)]
     pub reread_cursor: u64,
@@ -592,6 +595,7 @@ impl ShieldedWalletState {
             l1_board_cursor: None,
             unread_leaves: BTreeSet::new(),
             crowded_leaves: BTreeSet::new(),
+            l1_synced_slot: 0,
             reread_cursor: 0,
             outgoing_notes: Vec::new(),
         }

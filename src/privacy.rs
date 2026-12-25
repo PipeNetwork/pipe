@@ -2230,7 +2230,8 @@ async fn sync_note_bucket(
         } else {
             wallet.unread_leaves.remove(&leaf_index);
         }
-        if item["crowded"].as_bool().unwrap_or(false) {
+        // What was dropped before the last sync from L1 was tried then.
+        if item["crowded_slot"].as_u64().unwrap_or(0) > wallet.l1_synced_slot {
             wallet.crowded_leaves.insert(leaf_index);
         }
         if wallet.notes.iter().any(|n| n.leaf_index == leaf_index) {
@@ -2478,6 +2479,9 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
 
     let settled_spends = wallet.reconcile_pending_spends(head_slot);
     wallet.last_synced_slot = head_slot;
+    for n in &wallet.notes {
+        wallet.crowded_leaves.remove(&n.leaf_index);
+    }
     wallet.save_encrypted(&dir, &passphrase)?;
     report_settled(&settled_spends);
     if !wallet.crowded_leaves.is_empty() {

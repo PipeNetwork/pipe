@@ -205,16 +205,37 @@ run_mutant \
 run_mutant \
   "ignore_missing_transfers" \
   "crates/pipe-edge/src/privacy.rs" \
-  "if n > leaves {" \
+  "if n > leaves || !root_known {" \
   "if false {" \
   pipe-edge "--lib" privacy::settlement_tests::spam_is_not_fetched_and_a_short_history_is_noticed
 
 run_mutant \
   "let_a_front_runner_replace_notes" \
   "crates/pipe-edge/src/privacy.rs" \
-  "let ours = tx.sent_here || self.relayer == Some(tx.fee_payer);" \
+  "let ours = tx.ours;" \
   "let ours = false;" \
   pipe-edge "--lib" privacy::settlement_tests::a_front_runner_cannot_replace_the_genuine_notes
+
+run_mutant \
+  "forget_broadcasts_on_restart" \
+  "crates/pipe-edge/src/privacy.rs" \
+  "let sent_here = just_sent || self.broadcast.contains_key(&key);" \
+  "let sent_here = just_sent;" \
+  pipe-edge "--lib" privacy::settlement_tests::own_notes_are_trusted_after_a_restart_and_a_rebuild
+
+run_mutant \
+  "fetch_all_spam" \
+  "crates/pipe-edge/src/privacy.rs" \
+  "if leaves == c.leaves {" \
+  "if false {" \
+  pipe-edge "--lib" privacy::settlement_tests::spam_costs_time_only_around_a_transfer
+
+run_mutant \
+  "vouch_for_garbage" \
+  "crates/pipe-edge/src/privacy.rs" \
+  "self.notes[first_leaf..].iter().all(|n| n.submitted_here);" \
+  "self.notes[first_leaf..].iter().all(|n| !n.is_unknown());" \
+  pipe-edge "--lib" privacy::settlement_tests::garbage_never_becomes_the_pops_own
 
 [ "$KILLED" -gt 0 ] || { echo "no such mutant"; exit 1; }
 echo "=== $KILLED PRIVACY MUTANTS KILLED ==="
