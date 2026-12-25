@@ -86,5 +86,6 @@ local_*
 !/scripts/build-privacy-program.sh
 !/scripts/test-privacy-localnet.sh
 !/docs/privacy-ring-runbook.md
+!/docs/privacy-ring-audit.md
 /crates/pipe-privacy-ring-program/svm-tests/target/
 /lean/pipe-lean-sbpf/.lake/

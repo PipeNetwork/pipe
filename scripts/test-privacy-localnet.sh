@@ -9,6 +9,14 @@
 #   PIPE_BIN, EDGE_BIN, PROGRAM_SO   use these instead of building or the default path
 #   ROUNDS=2                         private transfers to send
 #   KEEP=1                           keep the working directory
+#
+# On devnet instead, with the real cluster's rules and load:
+#
+#   RPC_URL=https://... DEPLOYER=key.json WORK_DIR=DIR scripts/test-privacy-localnet.sh
+#
+#   RPC_URL    the node to use; no validator is started then. Mainnet is refused
+#   DEPLOYER   a key with 1 SOL on devnet. A local validator charges more rent: 2 SOL there
+#   WORK_DIR   a new directory for the ring's keys, which is kept
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -16,7 +24,17 @@ TARGET=${CARGO_TARGET_DIR:-$PWD/target}
 PROGRAM_SO=${PROGRAM_SO:-$TARGET/sbpfv3-solana-solana/release/pipe_privacy_ring_program.so}
 ROUNDS=${ROUNDS:-2}
 RPC_PORT=${RPC_PORT:-18899}
-RPC=http://127.0.0.1:$RPC_PORT
+RPC=${RPC_URL:-http://127.0.0.1:$RPC_PORT}
+FUND=10 SETTLE=10
+if [ -n "${RPC_URL:-}" ]; then
+  : "${DEPLOYER:?a key with SOL on that cluster}" "${WORK_DIR:?a new directory for the keys}"
+  FUND=0.05 SETTLE=60 KEEP=1
+  # Asked first, and without an answer nothing is sent.
+  GENESIS=$(solana --url "$RPC" genesis-hash)
+  if [ "$GENESIS" = 5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d ]; then
+    echo "this is mainnet: follow docs/privacy-ring-runbook.md instead" >&2; exit 1
+  fi
+fi
 [ -f "$PROGRAM_SO" ] || { echo "no $PROGRAM_SO: run scripts/build-privacy-program.sh" >&2; exit 1; }
 if [ -z "${PIPE_BIN:-}" ] || [ -z "${EDGE_BIN:-}" ]; then
   cargo build --locked --release -p pipe --bin pipe
@@ -25,7 +43,8 @@ if [ -z "${PIPE_BIN:-}" ] || [ -z "${EDGE_BIN:-}" ]; then
   EDGE_BIN=$TARGET/release/examples/privacy_edge
 fi
 
-W=$(mktemp -d)
+umask 077
+if [ -n "${WORK_DIR:-}" ]; then mkdir "$WORK_DIR"; W=$(cd "$WORK_DIR" && pwd); else W=$(mktemp -d); fi
 PIDS=()
 cleanup() {
   local status=$?
@@ -71,16 +90,19 @@ until_eq() {
   echo "$what: expected $want, got '$got'" >&2; tail -n 3 "$W/poll.err" >&2; exit 1
 }
 
-step "Start a validator and deploy the program"
-for k in deployer program multisig guardian relayer1 relayer2 relayer3 recipient; do key $k; done
+step "Deploy the program"
+if [ -n "${RPC_URL:-}" ]; then cp "$DEPLOYER" "$W/deployer.json"; else key deployer; fi
+for k in program multisig guardian relayer1 relayer2 relayer3 recipient; do key $k; done
 PROGRAM_ID=$(pub program)
-solana-test-validator --quiet --reset --bind-address 127.0.0.1 --ledger "$W/ledger" --rpc-port "$RPC_PORT" \
-  --faucet-port $((RPC_PORT + 1001)) --mint "$(pub deployer)" >"$W/validator.log" 2>&1 &
-PIDS+=($!)
+if [ -z "${RPC_URL:-}" ]; then
+  solana-test-validator --quiet --reset --bind-address 127.0.0.1 --ledger "$W/ledger" --rpc-port "$RPC_PORT" \
+    --faucet-port $((RPC_PORT + 1001)) --mint "$(pub deployer)" >"$W/validator.log" 2>&1 &
+  PIDS+=($!)
+fi
 for _ in $(seq 60); do sol cluster-version >/dev/null 2>&1 && break; sleep 1; done
 # Not with --upgradeable-program: that skips the checks a real deployment has to pass.
 sol program deploy --use-rpc --program-id "$W/program.json" "$PROGRAM_SO" >/dev/null
-for k in multisig guardian relayer1 relayer2 relayer3; do sol transfer --allow-unfunded-recipient "$(pub $k)" 10 >/dev/null; done
+for k in multisig guardian relayer1 relayer2 relayer3; do sol transfer --allow-unfunded-recipient "$(pub $k)" "$FUND" >/dev/null; done
 
 step "Create a token"
 MINT=$(spl create-token --decimals 0 --mint-authority "$W/deployer.json" --output json \
@@ -137,7 +159,8 @@ EDGE=http://127.0.0.1:$((RPC_PORT + 101))
 until_eq "audit with edges" True audited "${CHECK[@]}"
 
 step "Deposit"
-ALICE_SEED=$(printf 'a1%.0s' $(seq 32)); BOB_SEED=$(printf 'b2%.0s' $(seq 32))
+seed() { python3 -I -c 'import secrets; print(secrets.token_hex(32))'; }
+ALICE_SEED=$(seed); BOB_SEED=$(seed)
 pipe alice restore --from-l1 --seed-hex "$ALICE_SEED" --wait-slots 0 >/dev/null
 BOB=$(pipe bob restore --from-l1 --seed-hex "$BOB_SEED" --wait-slots 0 | get shielded_address)
 SHIELD=(shield --mint "$MINT" "${AS_DEPLOYER[@]}")
@@ -177,7 +200,7 @@ until_eq "Alice, through the restarted edge" $alice synced alice
 until_eq "audit with edges" True audited "${CHECK[@]}"
 
 step "Every edge is gone: recover both wallets from their seeds"
-sleep 10 # let the relayer's note publications become final
+sleep "$SETTLE" # let the relayer's note publications become final
 for p in "${EDGES[@]}"; do kill -9 "$p" 2>/dev/null || true; done
 recovered() { rm -rf "$W/$1"; pipe "$1" restore --from-l1 --seed-hex "$2" | get recovered_atoms; }
 until_eq "Alice, from the chain" $alice recovered alice2 "$ALICE_SEED"

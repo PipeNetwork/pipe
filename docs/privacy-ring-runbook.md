@@ -5,12 +5,18 @@ the same steps against a throwaway validator. `scripts/test-privacy-cluster.py` 
 load on several validators while validators, edges and the network between them fail. Run both
 before touching a public cluster.
 
+Then run the first script on devnet, which keeps the ring's keys in `WORK_DIR`:
+
+```sh
+RPC_URL=https://api.devnet.solana.com DEPLOYER=key.json WORK_DIR=devnet-ring scripts/test-privacy-localnet.sh
+```
+
 ## Before mainnet
 
 All of these must be true. None can be replaced by a passing test suite.
 
 - [ ] An independent auditor has reviewed the circuit, the program, the wallet and the edge, and
-      every finding is fixed.
+      every finding is fixed. `docs/privacy-ring-audit.md` is the brief to give them.
 - [ ] The key ceremony ran after the last circuit change, with independent participants
       (see below).
 - [ ] The multisig exists, with a time delay, and its members have practised signing.
@@ -49,6 +55,17 @@ pipe privacy ceremony init --out-dir ceremony --ptau-file FILE.ptau --contributo
 pipe privacy ceremony contribute --dir ceremony --contributor NAME   # each participant, in turn
 pipe privacy ceremony verify --dir ceremony --require-production --min-contributions N
 ```
+
+Before the first contribution, agree on the commit and the `.ptau` file and publish both hashes.
+Then, one after the other, every participant:
+
+1. builds `pipe` from that commit on a machine of their own, ideally one that is wiped afterwards;
+2. receives the directory, runs `verify` on it, then `contribute`;
+3. publishes the SHA-256 of every file they pass on, where the others can see it;
+4. sends the directory to the next one, and wipes the machine.
+
+At least three participants who would not plot together, not all from one organization. At the end
+each of them runs `verify` again and checks that their own contribution is in the transcript.
 
 Publish the transcript. Any later change to the circuit needs a new ceremony, and a new ring.
 
