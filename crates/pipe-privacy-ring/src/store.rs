@@ -898,22 +898,30 @@ impl ShieldedWalletState {
         settled
     }
 
-    /// Settle payments that expired before `at`, which was read from L1. `None` if the wallet does
-    /// not have every leaf the ring had then.
+    /// Whether the wallet has every leaf the ring had at `at`, which was read from L1. An error if
+    /// it has others.
+    pub fn covers(&self, at: &RingCheckpoint) -> Result<bool, StoreError> {
+        let Some(leaves) = self.synced_commitments_hex.get(..at.leaves as usize) else {
+            return Ok(false);
+        };
+        if hex::encode(tree_of(leaves)?.root().to_be_bytes()) != at.root_hex {
+            return Err(StoreError::Format(
+                "the synced tree is not the one on Solana; an edge or an RPC node is wrong. Run `pipe privacy sync --from-l1`, with another node if this persists",
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Settle payments that expired before `at`. `None` if the wallet does not have every leaf the
+    /// ring had then.
     pub fn settle_at_checkpoint(
         &mut self,
         at: &RingCheckpoint,
     ) -> Result<Option<Vec<SettledSpend>>, StoreError> {
-        if (self.synced_commitments_hex.len() as u64) < at.leaves {
-            return Ok(None);
-        }
-        let tree = tree_of(&self.synced_commitments_hex[..at.leaves as usize])?;
-        if hex::encode(tree.root().to_be_bytes()) != at.root_hex {
-            return Err(StoreError::Format(
-                "the synced tree is not the one on Solana; run `pipe privacy sync --from-l1`",
-            ));
-        }
-        Ok(Some(self.reconcile_pending_spends(at.slot)))
+        Ok(match self.covers(at)? {
+            true => Some(self.reconcile_pending_spends(at.slot)),
+            false => None,
+        })
     }
 
     /// No history that a dishonest Edge PoP could contradict.

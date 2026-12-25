@@ -17,7 +17,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK" "$LOG"' EXIT
 git ls-files -z --cached --others --exclude-standard \
   | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
-  | tar --null -T - -cf - | tar -xf - -C "$WORK"
+  | tar --null -T - -cf - | tar -xmf - -C "$WORK" # -m: or cargo takes an older build for current
 cd "$WORK"
 
 ONLY=("$@")
@@ -243,6 +243,20 @@ run_mutant \
   "wallet.reconcile_pending_spends(0);" \
   "wallet.reconcile_pending_spends(head_slot);" \
   pipe "--test privacy_chain_recovery" a_lying_edge_cannot_make_anybody_pay_twice
+
+run_mutant \
+  "ignore_what_the_second_node_knows" \
+  "src/privacy/chain.rs" \
+  "wallet.covers(at)?," \
+  "wallet.covers(at)? || true," \
+  pipe "--test privacy_chain_recovery" a_second_solana_node_notices_what_the_first_one_hides
+
+run_mutant \
+  "settle_by_the_first_node_alone" \
+  "src/privacy/chain.rs" \
+  "if main.leaves > check.leaves {" \
+  "if main.leaves > 0 {" \
+  pipe "--test privacy_chain_recovery" a_second_solana_node_notices_what_the_first_one_hides
 
 run_mutant \
   "believe_older_roots_unchecked" \

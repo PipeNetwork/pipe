@@ -147,7 +147,8 @@ Withdrawals and private transfers keep working. Nobody can stop those, on purpos
   fees (`PIPE_PRIVACY_PRIORITY_FEE_MICROLAMPORTS`). Unsettled payments expire after about two
   minutes. `pipe privacy sync --l1-rpc-url URL` then says so and releases the money; nobody should
   pay again before. Without a Solana RPC node the wallet keeps the money reserved, because an edge
-  alone could hide that a payment landed, and have it made twice.
+  alone could hide that a payment landed, and have it made twice. A Solana node could lie as well;
+  `--l1-check-rpc-url`, with a node of another operator, notices that.
 - **Edges fall behind although their RPC nodes work.** Somebody may be sending transactions that
   mention the ring's accounts. An edge has to look at those that land within a few seconds of a real
   transfer, and skips the rest. So it only falls behind while more of them arrive than it can fetch,

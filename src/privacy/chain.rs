@@ -1,11 +1,10 @@
 //! Rebuild a wallet from finalized Solana data alone, and put a wallet's own encrypted notes on
 //! chain. No Edge PoP is involved, so none can hide a note or invent a spent one.
 
-use super::ScanKeys;
+use super::{Candidates, ScanKeys};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use pipe_edge::privacy_l1::{order_by_onchain_roots, SettledTransact, SolanaL1Client};
 use pipe_privacy_ring::{
-    encryption::{EncryptedNotePayload, HybridEncryptedNotePayload},
     field::Fr,
     solana_l1::{
         build_publish_notes_solana_txs, decode_ring_state_account, decode_root_buffer_account,
@@ -33,11 +32,45 @@ pub struct ChainReport {
     pub settled_spends: Vec<SettledSpend>,
 }
 
+/// The Solana RPC nodes a wallet asks.
+pub struct Nodes {
+    main: SolanaL1Client,
+    /// Of another operator, so that neither can hide a payment or invent one.
+    check: Option<SolanaL1Client>,
+}
+
+impl Nodes {
+    pub fn of(common: &super::CommonArgs) -> Result<Self> {
+        Ok(Self {
+            main: super::l1_client(common)?,
+            check: super::l1_check_client(common)?,
+        })
+    }
+
+    /// A slot, and leaves that include everything that had landed by then if at least one of the
+    /// nodes is honest.
+    pub async fn ring_checkpoint(&self, program_id: &[u8; 32]) -> Result<RingCheckpoint> {
+        let main = ring_checkpoint(&self.main, program_id).await?;
+        let Some(check) = &self.check else {
+            return Ok(main);
+        };
+        let check = ring_checkpoint(check, program_id).await?;
+        ensure!(
+            main.leaves != check.leaves || main.root_hex == check.root_hex,
+            "the two Solana RPC nodes disagree about the ring; one of them is wrong"
+        );
+        let slot = main.slot.min(check.slot);
+        let most = if main.leaves > check.leaves {
+            main
+        } else {
+            check
+        };
+        Ok(RingCheckpoint { slot, ..most })
+    }
+}
+
 /// How many leaves the ring has, and under which root.
-pub async fn ring_checkpoint(
-    client: &SolanaL1Client,
-    program_id: &[u8; 32],
-) -> Result<RingCheckpoint> {
+async fn ring_checkpoint(client: &SolanaL1Client, program_id: &[u8; 32]) -> Result<RingCheckpoint> {
     let ring_pda = ring_state_pda(program_id)?.0;
     let (slot, ring) = client
         .get_account_at(&ring_pda, 0)
@@ -54,19 +87,27 @@ pub async fn ring_checkpoint(
 
 /// Bring `wallet` up to date with L1. The caller saves it.
 pub async fn sync_from_chain(
-    client: &SolanaL1Client,
+    nodes: &Nodes,
     wallet: &mut ShieldedWalletState,
     keys: &ScanKeys,
 ) -> Result<ChainReport> {
+    let client = &nodes.main;
     let l1 = |e: String| anyhow!("read L1: {e}");
     let program_id = wallet.ring_program_id()?;
+    // What the other node knows already, the first one must show as well.
+    let check = match &nodes.check {
+        Some(check) => Some(ring_checkpoint(check, &program_id).await?),
+        None => None,
+    };
     let ring_pda = ring_state_pda(&program_id)?.0;
     let root_pda = root_buffer_pda(&program_id)?.0;
     let mut slot = client.get_slot().await.map_err(l1)?;
     // Going back would undo what this wallet has learned, e.g. which notes are spent. What it read
     // from L1 is certain. What an Edge PoP reported may be a few seconds ahead of this node, or
     // plain wrong, so far beyond the node it does not count.
-    let (from_l1, from_pops) = (wallet.l1_synced_slot, wallet.last_synced_slot);
+    let seen_by_check = check.as_ref().map_or(0, |at| at.slot);
+    let from_l1 = wallet.l1_synced_slot.max(seen_by_check);
+    let from_pops = wallet.last_synced_slot;
     let behind = |slot: u64| slot < from_l1 || (slot < from_pops && from_pops - slot <= 1_000);
     for _ in 0..30 {
         // Waiting only helps if it is a matter of seconds.
@@ -78,7 +119,7 @@ pub async fn sync_from_chain(
     }
     ensure!(
         !behind(slot),
-        "this Solana RPC node is behind what this wallet has already seen; try again in a minute"
+        "this Solana RPC node is behind what this wallet or the second node has already seen; try again in a minute"
     );
     // From here on, "everything" means up to the slot at which the ring looked like this.
     let (slot, ring) = client.get_account_at(&ring_pda, slot).await.map_err(l1)?;
@@ -140,7 +181,7 @@ pub async fn sync_from_chain(
     if !complete && wallet.l1_cursor.take().is_some() {
         // A transfer may have been listed only after the cursor had passed it: read it all again.
         wallet.l1_transfers.clear();
-        return Box::pin(sync_from_chain(client, wallet, keys)).await;
+        return Box::pin(sync_from_chain(nodes, wallet, keys)).await;
     }
     ensure!(
         complete,
@@ -172,6 +213,13 @@ pub async fn sync_from_chain(
         eprintln!("warning: an Edge PoP had served commitments that are not on L1; removed");
         wallet.rewind_to_leaf(leaves);
     }
+    if let Some(at) = &check {
+        ensure!(
+            wallet.covers(at)?,
+            "the second Solana RPC node knows {} notes, the first one shows only {leaves}: it hides some",
+            at.leaves
+        );
+    }
     wallet.adopt_l1_nullifiers();
     if let Some(last) = listed.last() {
         wallet.l1_cursor = Some(last.signature.clone());
@@ -193,10 +241,10 @@ pub async fn sync_from_chain(
         .map(|(i, t)| (t.first_nullifier_hex().to_string(), i))
         .collect();
     let mut discovered = 0;
+    let mut candidates = Candidates::default();
     let mut pool = NoteBundleAssembler::default();
     for part in listed.chunks(PROGRESS_STEP) {
         let txs = client.get_ring_transactions(part, &program_id).await;
-        let (mut v1, mut v2) = (Vec::new(), Vec::new());
         for (_, tx) in txs.map_err(l1)? {
             for chunk in &tx.note_chunks {
                 let Some(bundle) = pool.push(&tx.fee_payer, chunk) else {
@@ -224,16 +272,15 @@ pub async fn sync_from_chain(
                         .and_then(|b| Fr::from_be_bytes_canonical(&b.try_into().ok()?))
                         .context("corrupt commitment in the wallet")?;
                     let Some(note) = bundle.note(i) else { continue };
-                    if let Some(n) = EncryptedNotePayload::from_bytes(note) {
-                        v1.push((leaf as u64, n, commitment));
-                    } else if let Some(n) = HybridEncryptedNotePayload::from_bytes(note) {
-                        v2.push((leaf as u64, n, commitment));
-                    }
+                    candidates.push(leaf as u64, note, commitment);
                 }
             }
         }
-        discovered += keys.scan(wallet, &program_id, &v1, &v2, slot);
+        if let Some(full) = candidates.take_if_full() {
+            discovered += keys.scan(wallet, &program_id, full, slot);
+        }
     }
+    discovered += keys.scan(wallet, &program_id, candidates, slot);
     let resume = listed
         .iter()
         .rev()

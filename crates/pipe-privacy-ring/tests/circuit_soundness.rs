@@ -341,7 +341,8 @@ fn a_transfer(rng: &mut StdRng) -> (Public, Witness) {
             let kind = usize::from(two_assets && rng.gen_bool(0.5));
             let is_real = i < real;
             let (nullifier_sk, owner_diversifier) = (random_fr(rng), random_fr(rng));
-            let amount = if is_real {
+            // Notes without value are real, too.
+            let amount = if is_real && rng.gen_bool(0.7) {
                 rng.gen_range(0..1u64 << 62)
             } else {
                 0
@@ -426,53 +427,63 @@ fn two_to_the(n: u32) -> Fr {
     (0..n).fold(Fr::ONE, |x, _| x + x)
 }
 
-/// Ways to get more out than went in, for somebody who is free to choose every private value.
+/// Ways to get more out than went in, for somebody who is free to choose every private value. The
+/// sums are right again afterwards, so that nothing but the rule in question can refuse them.
 fn forge(rng: &mut StdRng, w: &mut Witness) {
     let extra = Fr::from_u64(rng.gen_range(1..1 << 40));
-    let (i, j) = (rng.gen_range(0..4), rng.gen_range(0..3));
+    let (i, j) = (rng.gen_range(0..4), rng.gen_range(1..4));
+    let input = &mut w.inputs[i];
     match rng.gen_range(0..12) {
-        // More than there is, or less than nothing.
-        0 => w.outputs[j].amount = w.outputs[j].amount + extra,
-        1 => {
-            w.outputs[j].asset = w.outputs[j + 1].asset;
+        // More than there is, or something valuable for something worthless.
+        0 => {
             w.outputs[j].amount = w.outputs[j].amount + extra;
-            w.outputs[j + 1].amount = Fr::ZERO - extra;
+            return;
         }
-        // Amounts that wrap around in 64 bits.
-        2 => w.outputs[j].amount = w.outputs[j].amount + two_to_the(64),
-        3 => w.inputs[i].utxo.amount = w.inputs[i].utxo.amount + extra,
-        // A dummy with money, or a note that is not in the tree.
-        4 => {
-            w.inputs[i].is_dummy = Fr::ONE;
-            w.inputs[i].utxo.amount = extra;
-            w.outputs[0].amount = w.outputs[0].amount + extra;
+        1 => {
+            w.outputs[j].asset = random_fr(rng);
+            return;
         }
-        5 => {
-            w.inputs[i].is_dummy = Fr::from_u64(rng.gen_range(2..9));
-            w.inputs[i].utxo.amount = extra;
-            w.outputs[0].amount = w.outputs[0].amount + extra;
+        // Less than nothing, or more than fits, so that another output can have more.
+        2 => w.outputs[1].amount = Fr::ZERO - extra,
+        3 => w.outputs[1].amount = w.outputs[1].amount + two_to_the(64),
+        // A dummy with money, by its flag or by something else than a flag.
+        4 | 5 => {
+            input.is_dummy = Fr::from_u64([1, 1, 2, 3][rng.gen_range(0..4)]);
+            input.utxo.asset = w.outputs[0].asset;
+            input.utxo.amount = extra;
         }
-        6 => {
-            w.inputs[i].is_dummy = Fr::ZERO;
-            w.inputs[i].utxo.amount = extra;
-            w.outputs[0].amount = w.outputs[0].amount + extra;
+        // A note that is in the tree but has no value, with another nullifier.
+        6 => input.is_dummy = Fr::from_u64(rng.gen_range(2..9)),
+        // A note that is not in the tree.
+        7 => {
+            input.is_dummy = Fr::ZERO;
+            input.utxo.asset = w.outputs[0].asset;
+            input.utxo.amount = extra;
         }
         // The same note at another place, which would give it a second nullifier.
-        7 => w.inputs[i].leaf_index = w.inputs[i].leaf_index + two_to_the(MERKLE_DEPTH as u32),
-        8 => w.inputs[i].leaf_index = w.inputs[i].leaf_index + Fr::ONE,
-        // Something worthless for something valuable.
-        9 => w.outputs[j].asset = random_fr(rng),
+        8 => input.leaf_index = input.leaf_index + two_to_the(MERKLE_DEPTH as u32),
+        9 => input.leaf_index = input.leaf_index + Fr::ONE,
         // A deposit that counts twice, or a negative fee.
-        10 => {
-            w.tx_ctx.is_shield = Fr::from_u64(2);
-            let paid = w.tx_ctx.public_delta_amount;
-            w.outputs[0].amount = w.outputs[0].amount + paid;
-        }
-        _ => {
-            w.tx_ctx.relayer_fee = w.tx_ctx.relayer_fee - extra - Fr::from_u64(1 << 41);
-            w.outputs[0].amount = w.outputs[0].amount + extra + Fr::from_u64(1 << 41);
-        }
+        10 => w.tx_ctx.is_shield = Fr::from_u64(2),
+        _ => w.tx_ctx.relayer_fee = Fr::ZERO - extra,
     }
+    let missing = surplus(w, w.outputs[0].asset);
+    w.outputs[0].amount = w.outputs[0].amount + missing;
+}
+
+/// What goes in minus what comes out.
+fn surplus(w: &Witness, asset: Fr) -> Fr {
+    let sum = |amounts: &mut dyn Iterator<Item = &Utxo>| {
+        let same = amounts.filter(|u| u.asset == asset);
+        same.fold(Fr::ZERO, |sum, u| sum + u.amount)
+    };
+    let notes = sum(&mut w.inputs.iter().map(|i| &i.utxo)) - sum(&mut w.outputs.iter());
+    let c = &w.tx_ctx;
+    if c.public_delta_asset != asset {
+        return notes;
+    }
+    let paid_in = c.is_shield * c.public_delta_amount;
+    notes + paid_in - (c.public_delta_amount - paid_in) - c.relayer_fee
 }
 
 #[test]
@@ -522,9 +533,6 @@ fn the_circuit_accepts_exactly_the_allowed_transfers() {
             restate || !allowed || is_path_of_a_dummy(case / 2, &w),
             "case {case}"
         );
-        if case >= SWEEP {
-            assert!(!allowed || harmless(&w), "case {case}: money from nothing");
-        }
         accepted_changes.fetch_add(allowed.into(), Relaxed);
     };
     std::thread::scope(|s| {
@@ -543,15 +551,4 @@ fn is_path_of_a_dummy(field: usize, w: &Witness) -> bool {
     field < 4 * per_input
         && field % per_input >= 12
         && w.inputs[field / per_input].is_dummy == Fr::ONE
-}
-
-/// Some forgeries turn out to change nothing that matters, e.g. where a dummy pretends to be, or
-/// what an empty output is of.
-fn harmless(w: &Witness) -> bool {
-    let sum = |amounts: &mut dyn Iterator<Item = Fr>| amounts.fold(Fr::ZERO, |a, b| a + b);
-    let c = &w.tx_ctx;
-    let paid_in = c.is_shield * c.public_delta_amount;
-    let paid_out = c.public_delta_amount - paid_in + c.relayer_fee;
-    sum(&mut w.inputs.iter().map(|i| i.utxo.amount)) + paid_in
-        == sum(&mut w.outputs.iter().map(|o| o.amount)) + paid_out
 }

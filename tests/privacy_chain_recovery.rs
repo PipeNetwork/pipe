@@ -42,6 +42,8 @@ struct Chain {
     tree: MerkleTree,
     commitments: Vec<[u8; 32]>,
     nullifiers: Vec<[u8; 32]>,
+    /// Everything sent, to tell another node.
+    sent: Vec<Vec<u8>>,
     roots: MerkleRootRingBuffer,
     /// Accept transactions but never include them.
     drop_all: bool,
@@ -62,6 +64,7 @@ impl Chain {
             tree,
             commitments: Vec::new(),
             nullifiers: Vec::new(),
+            sent: Vec::new(),
             roots,
             drop_all: false,
             drop_notes: false,
@@ -71,6 +74,7 @@ impl Chain {
 
     fn send(&mut self, wire: &[u8]) -> String {
         let tx = decode_legacy_solana_tx(wire).unwrap();
+        self.sent.push(wire.to_vec());
         let signature = b58(&wire[1..65]);
         let known = |t: &(String, u64, Value)| t.0 == signature;
         if self.drop_all || self.ring.iter().chain(&self.board).any(known) {
@@ -241,6 +245,20 @@ impl Cli<'_> {
     }
 }
 
+async fn serve(chain: Arc<Mutex<Chain>>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |req: &Request| {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            let result = chain.lock().unwrap().answer(&v);
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": result}))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
 /// A Solana node over `chain`, and the depositor's keypair file.
 async fn start_chain(dir: &Path) -> (Arc<Mutex<Chain>>, MockServer, PathBuf) {
     let payer = dir.join("payer.json");
@@ -248,17 +266,7 @@ async fn start_chain(dir: &Path) -> (Arc<Mutex<Chain>>, MockServer, PathBuf) {
     let key = serde_json::to_vec(&key.to_bytes().to_vec()).unwrap();
     std::fs::write(&payer, key).unwrap();
     let chain = Arc::new(Mutex::new(Chain::new()));
-    let state = chain.clone();
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(move |req: &Request| {
-            let v: Value = serde_json::from_slice(&req.body).unwrap();
-            let result = state.lock().unwrap().answer(&v);
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"jsonrpc": "2.0", "id": 1, "result": result}))
-        })
-        .mount(&server)
-        .await;
+    let server = serve(chain.clone()).await;
     (chain, server, payer)
 }
 
@@ -500,6 +508,72 @@ async fn a_lying_edge_cannot_make_anybody_pay_twice() {
     cli.restore(&restored, &"a7".repeat(32)).unwrap();
     let err = cli.run_without_solana(&restored, &sync).unwrap_err();
     assert!(err.contains("has never used"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_solana_node_notices_what_the_first_one_hides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chain, honest, payer) = start_chain(dir.path()).await;
+    let lie = Arc::new(Mutex::new(Lie::OldTree));
+    let edge = start_lying_edge(chain.clone(), lie).await;
+    let cli = |rpc: &MockServer| Cli {
+        rpc: rpc.uri(),
+        payer: &payer,
+    };
+    let (seed, wallet) = ("a7".repeat(32), dir.path().join("wallet"));
+    cli(&honest).restore(&wallet, &seed).unwrap();
+    cli(&honest).shield(&wallet, "64").unwrap();
+    cli(&honest).run(&wallet, &["sync", "--from-l1"]).unwrap();
+    let mut before = ShieldedWalletState::load_encrypted(&wallet, PASSPHRASE).unwrap();
+    let sent_before = chain.lock().unwrap().sent.len();
+    let second = cli(&honest).shield(&wallet, "32").unwrap();
+    // A node that consistently pretends that the second deposit did not happen.
+    let liar = Arc::new(Mutex::new(Chain::new()));
+    {
+        let mut c = chain.lock().unwrap();
+        c.slot = 5_000;
+        let mut l = liar.lock().unwrap();
+        for wire in &c.sent[..sent_before] {
+            l.send(wire);
+        }
+        l.slot = 5_000;
+    }
+    let liar = serve(liar).await;
+
+    let restore = |name: &str, rpc: &MockServer, check: Option<&MockServer>| {
+        let mut args = vec!["restore", "--from-l1", "--seed-hex", &seed];
+        let check = check.map(MockServer::uri);
+        args.extend(check.iter().flat_map(|c| ["--l1-check-rpc-url", c]));
+        cli(rpc).run(&dir.path().join(name), &args)
+    };
+    let atoms = |r: &Value| r["recovered_atoms"].clone();
+    assert_eq!(atoms(&restore("alone", &liar, None).unwrap()), 64); // nothing to notice it by
+    let err = restore("checked", &liar, Some(&honest)).unwrap_err();
+    assert!(err.contains("hides some"), "{err}");
+    // The other way round there is nothing wrong with what the wallet reads.
+    assert_eq!(atoms(&restore("ok", &honest, Some(&liar)).unwrap()), 96);
+    assert_eq!(atoms(&restore("both", &honest, Some(&honest)).unwrap()), 96);
+
+    // The node and an edge together hide that a payment landed. The second node does not let the
+    // wallet call it failed.
+    before.record_pending_spend(PendingSpend {
+        tx_binding_hash_hex: "landed".into(),
+        nullifiers_hex: vec![second["first_nullifier_hex"].as_str().unwrap().into()],
+        out_commitments_hex: {
+            let c = chain.lock().unwrap();
+            c.commitments[4..].iter().map(hex::encode).collect()
+        },
+        expiry_slot: 4_000,
+        submitted_at_unix: 0,
+        amount: 30,
+        asset_hex: String::new(),
+    });
+    before.save_encrypted(&wallet, PASSPHRASE).unwrap();
+    let (edge, honest) = (edge.uri(), honest.uri());
+    let sync = ["sync", "--edge-url", &edge, "--l1-check-rpc-url", &honest];
+    let report = cli(&liar).run(&wallet, &sync).unwrap();
+    assert_eq!(report["settled_spends"], json!([]));
+    assert_eq!(report["overdue_spends"], 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

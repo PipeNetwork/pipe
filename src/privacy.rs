@@ -160,6 +160,10 @@ pub struct CommonArgs {
     /// Optional Solana L1 JSON-RPC URL to cross-check the Merkle root against the on-chain root buffer.
     #[arg(long, env = "PIPE_PRIVACY_L1_RPC_URL")]
     pub l1_rpc_url: Option<String>,
+    /// Second Solana RPC URL, of another operator. One node alone could hide recent payments or
+    /// invent some; whatever the two do not agree on is then refused.
+    #[arg(long, env = "PIPE_PRIVACY_L1_CHECK_RPC_URL", requires = "l1_rpc_url")]
+    pub l1_check_rpc_url: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -452,6 +456,45 @@ fn l1_client(common: &CommonArgs) -> Result<pipe_edge::privacy_l1::SolanaL1Clien
     pipe_edge::privacy_l1::SolanaL1Client::new(url).map_err(|e| anyhow!("{e}"))
 }
 
+/// The node that is only asked to confirm what the first one says.
+fn l1_check_client(common: &CommonArgs) -> Result<Option<pipe_edge::privacy_l1::SolanaL1Client>> {
+    let url = common.l1_check_rpc_url.clone();
+    url.map(|url| {
+        pipe_edge::privacy_l1::SolanaL1Client::new(url)
+            .map_err(|e| anyhow!("invalid --l1-check-rpc-url: {e}"))
+    })
+    .transpose()
+}
+
+/// Ciphertexts to try, as `(leaf, ciphertext, commitment)`.
+///
+/// A note of ours takes longer to process than somebody else's. Whoever answers the wallet's
+/// requests would see that in the pause before the next one, and learn whose note it is. So
+/// everything is read first and decrypted afterwards.
+#[derive(Default)]
+struct Candidates {
+    v1: Vec<(u64, EncryptedNotePayload, Fr)>,
+    v2: Vec<(u64, HybridEncryptedNotePayload, Fr)>,
+}
+
+impl Candidates {
+    /// Beyond this many (about 100 MB) they are decrypted in between after all. A pause then says
+    /// no more than that one of so many is ours.
+    const MOST: usize = 65_536;
+
+    fn push(&mut self, leaf: u64, wire: &[u8], commitment: Fr) {
+        if let Some(n) = EncryptedNotePayload::from_bytes(wire) {
+            self.v1.push((leaf, n, commitment));
+        } else if let Some(n) = HybridEncryptedNotePayload::from_bytes(wire) {
+            self.v2.push((leaf, n, commitment));
+        }
+    }
+
+    fn take_if_full(&mut self) -> Option<Self> {
+        (self.v1.len() + self.v2.len() >= Self::MOST).then(|| std::mem::take(self))
+    }
+}
+
 /// What a wallet needs to recognize its notes.
 struct ScanKeys {
     ivk: IncomingViewingKey,
@@ -481,16 +524,15 @@ impl ScanKeys {
         })
     }
 
-    /// Try to decrypt candidates `(leaf, ciphertext, commitment)` and store the notes that are
-    /// ours. Returns how many were new.
+    /// Try to decrypt the candidates and store the notes that are ours. Returns how many were new.
     fn scan(
         &self,
         wallet: &mut ShieldedWalletState,
         program_id: &[u8; 32],
-        v1: &[(u64, EncryptedNotePayload, Fr)],
-        v2: &[(u64, HybridEncryptedNotePayload, Fr)],
+        candidates: Candidates,
         slot: u64,
     ) -> u64 {
+        let Candidates { v1, v2 } = &candidates;
         let mut matched = trial_decrypt_bucket_uniform(&self.ivk.viewing_sk, program_id, v1);
         matched.extend(trial_decrypt_diversified_bucket_uniform(
             &self.hybrid_pool,
@@ -875,7 +917,8 @@ async fn run_restore(args: RestoreArgs, json_flag: bool) -> Result<()> {
     let (state, head_slot) = if args.from_l1 {
         let mut state = ShieldedWalletState::new(seed, program_id);
         let keys = ScanKeys::of(&state)?;
-        let report = chain::sync_from_chain(&l1_client(&args.common)?, &mut state, &keys).await?;
+        let report =
+            chain::sync_from_chain(&chain::Nodes::of(&args.common)?, &mut state, &keys).await?;
         state.restored_at_slot = Some(report.slot);
         state.restore_wait_until_slot = report.slot.saturating_add(args.wait_slots);
         (state, report.slot)
@@ -998,9 +1041,11 @@ async fn fetch_roots_and_root_fr(
         .await?;
         roots.retain(|r| confirmed.contains(&r.to_ascii_lowercase()));
     }
-    if let Some(ref l1_url) = common.l1_rpc_url {
-        let l1_client = pipe_edge::privacy_l1::SolanaL1Client::new(l1_url.clone())
-            .map_err(|e| anyhow!("invalid --l1-rpc-url: {e}"))?;
+    let nodes = match common.l1_rpc_url {
+        Some(_) => vec![Some(l1_client(common)?), l1_check_client(common)?],
+        None => Vec::new(),
+    };
+    for l1_client in nodes.into_iter().flatten() {
         let (root_pda, _) = pipe_privacy_ring::solana_l1::root_buffer_pda(&expected_pid)
             .map_err(|e| anyhow!("derive root_buffer_pda failed: {e}"))?;
         let (l1_slot, acct_bytes) = l1_client
@@ -2220,15 +2265,14 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
 /// Most ciphertexts tried per leaf besides the first.
 const MAX_ALTERNATES: usize = 8;
 
-/// Read one bucket of 64 leaves. Returns the notes found and the size of the Edge PoP's tree.
+/// Read one bucket of 64 leaves. Returns the size of the Edge PoP's tree.
 async fn sync_note_bucket(
     client: &reqwest::Client,
     wallet: &mut ShieldedWalletState,
     args: &SyncArgs,
-    keys: &ScanKeys,
+    candidates: &mut Candidates,
     bucket: u64,
-    head_slot: u64,
-) -> Result<(u64, u64)> {
+) -> Result<u64> {
     let program_id = wallet.ring_program_id()?;
     let url = format!(
         "{}/_pipe/privacy/v1/notes?bucket={bucket}",
@@ -2308,8 +2352,6 @@ async fn sync_note_bucket(
         &label,
     )?;
 
-    let mut v1_candidates = Vec::new();
-    let mut v2_candidates = Vec::new();
     for item in &notes_arr {
         let leaf_index = item["leaf_index"].as_u64().unwrap_or(u64::MAX);
         if leaf_index >= total_leaves {
@@ -2339,9 +2381,6 @@ async fn sync_note_bucket(
         if item["crowded_slot"].as_u64().unwrap_or(0) > wallet.l1_synced_slot {
             wallet.crowded_leaves.insert(leaf_index);
         }
-        if wallet.notes.iter().any(|n| n.leaf_index == leaf_index) {
-            continue;
-        }
         let commitment = item["commitment_hex"]
             .as_str()
             .and_then(|h| Fr::from_be_bytes_canonical(&hex::decode(h).ok()?.try_into().ok()?));
@@ -2357,22 +2396,11 @@ async fn sync_note_bucket(
                 let part = candidate[part].as_str().unwrap_or_default();
                 wire.extend(hex::decode(part).unwrap_or_default());
             }
-            if let Some(n) = EncryptedNotePayload::from_bytes(&wire) {
-                v1_candidates.push((leaf_index, n, commitment));
-            } else if let Some(n) = HybridEncryptedNotePayload::from_bytes(&wire) {
-                v2_candidates.push((leaf_index, n, commitment));
-            }
+            candidates.push(leaf_index, &wire, commitment);
         }
     }
 
-    let found = keys.scan(
-        wallet,
-        &program_id,
-        &v1_candidates,
-        &v2_candidates,
-        head_slot,
-    );
-    Ok((found, total_leaves))
+    Ok(total_leaves)
 }
 
 fn commitments_hex(outputs: &[Utxo]) -> Vec<String> {
@@ -2408,7 +2436,8 @@ async fn run_publish_notes(args: PublishNotesArgs, json_flag: bool) -> Result<()
     let client = l1_client(&args.common)?;
     // Find out which transfers landed, and which notes somebody has published already.
     let keys = ScanKeys::of(&wallet)?;
-    let report = chain::sync_from_chain(&client, &mut wallet, &keys).await?;
+    let report =
+        chain::sync_from_chain(&chain::Nodes::of(&args.common)?, &mut wallet, &keys).await?;
     wallet.save_encrypted(&dir, &passphrase)?;
     report_settled(&report.settled_spends);
     let landed: Vec<_> = wallet
@@ -2445,7 +2474,8 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
     let program_id = wallet.ring_program_id()?;
     let keys = ScanKeys::of(&wallet)?;
     if args.from_l1 {
-        let report = chain::sync_from_chain(&l1_client(&args.common)?, &mut wallet, &keys).await?;
+        let report =
+            chain::sync_from_chain(&chain::Nodes::of(&args.common)?, &mut wallet, &keys).await?;
         wallet.save_encrypted(&dir, &passphrase)?;
         report_settled(&report.settled_spends);
         return emit_json(
@@ -2471,9 +2501,11 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
     // Before asking the edge, which will most likely have indexed this much. The same request for
     // every wallet, so it does not tell the RPC node which payments are waiting.
     let ring_now = match &args.common.l1_rpc_url {
-        Some(_) if !wallet.pending_spends.is_empty() => {
-            Some(chain::ring_checkpoint(&l1_client(&args.common)?, &program_id).await?)
-        }
+        Some(_) if !wallet.pending_spends.is_empty() => Some(
+            chain::Nodes::of(&args.common)?
+                .ring_checkpoint(&program_id)
+                .await?,
+        ),
         _ => None,
     };
     let client = anonymous_http_client()?;
@@ -2484,29 +2516,24 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
     // 1. Sync fixed 64-note buckets with hybrid Ed25519 + ML-DSA-65 witness pinning. Older buckets
     // with leaves whose ciphertext was missing or doubtful are read again.
     let mut discovered = 0u64;
+    let mut candidates = Candidates::default();
     let leaves_before = wallet.synced_commitments_hex.len();
     let mut bucket = wallet.synced_bucket_cursor;
     let reread = wallet.buckets_to_reread();
     for old in reread {
-        let (found, _) =
-            sync_note_bucket(&client, &mut wallet, &args, &keys, old, head_slot).await?;
-        discovered += found;
+        sync_note_bucket(&client, &mut wallet, &args, &mut candidates, old).await?;
     }
     let latest_total_leaves = loop {
-        let (found, total_leaves) =
-            sync_note_bucket(&client, &mut wallet, &args, &keys, bucket, head_slot).await?;
-        discovered += found;
+        let total_leaves =
+            sync_note_bucket(&client, &mut wallet, &args, &mut candidates, bucket).await?;
+        if let Some(full) = candidates.take_if_full() {
+            discovered += keys.scan(&mut wallet, &program_id, full, head_slot);
+        }
         if (bucket + 1).saturating_mul(NOTE_SYNC_BUCKET_SIZE as u64) >= total_leaves {
             wallet.synced_bucket_cursor = bucket;
             break total_leaves;
         }
         bucket += 1;
-    };
-
-    // Self-created notes are matched by commitment, so they are found even without a ciphertext.
-    let resolved_outputs = match keys.nullifier_sk {
-        Some(nsk) => wallet.resolve_pending_outputs(nsk, head_slot),
-        None => 0,
     };
 
     // Every leaf this wallet accepts must be under a verified root. Whether the edge admits that
@@ -2617,6 +2644,12 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
         nf_bucket += 1;
     }
 
+    // 3. The edge has answered everything. Only now look at what is ours.
+    discovered += keys.scan(&mut wallet, &program_id, candidates, head_slot);
+    // Self-created notes are matched by commitment, so they are found even without a ciphertext.
+    if let Some(nsk) = keys.nullifier_sk {
+        discovered += wallet.resolve_pending_outputs(nsk, head_slot) as u64;
+    }
     let mut settled_spends = wallet.reconcile_pending_spends(0);
     wallet.last_synced_slot = head_slot;
     for n in &wallet.notes {
@@ -2669,7 +2702,7 @@ async fn run_sync(args: SyncArgs, json_flag: bool) -> Result<()> {
             "hybrid_witness_verified": true,
             "local_merkle_leaves": wallet.synced_commitments_hex.len(),
             "watch_only": wallet.watch_only,
-            "discovered_notes": discovered + resolved_outputs as u64,
+            "discovered_notes": discovered,
             "pending_outputs": wallet.pending_outputs.len(),
             "total_owned_notes": wallet.notes.len(),
             "pending_spends": wallet.pending_spends.len(),
