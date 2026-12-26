@@ -18,6 +18,17 @@ struct Host {
     listeners: Vec<tokio::task::JoinHandle<Result<()>>>,
 }
 impl Host {
+    /// `serve_relay` opens its TCP port in a task of its own. Until it has, connections are refused.
+    async fn relay_listening(&self) -> Result<()> {
+        let address = self.service.me.node.address;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokio::net::TcpStream::connect(address).await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
     async fn shutdown(self) -> Result<TempDir> {
         drop(self.stop);
         for listener in self.listeners {
@@ -100,7 +111,14 @@ impl NetworkFixture {
         }
         let key = identity();
         let tls = Id::random().0;
-        let addr = UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        // A relay serves UDP and TCP on the same port, so it has to be free for both.
+        let addr = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0")?;
+            let addr = udp.local_addr()?;
+            if std::net::TcpListener::bind(addr).is_ok() {
+                break addr;
+            }
+        };
         let node = Node {
             keys: key.keys(),
             tls: cert_pin(&tls)?,
@@ -353,6 +371,7 @@ async fn relay_checks_both_authorizations_and_never_stores_payload() -> Result<(
     let (v, c) = data();
     let host = net.host()?;
     let relay = net.start(true)?;
+    relay.relay_listening().await?;
     let other = net.host()?;
     let node = &host.service;
     let hop = &relay.service;
