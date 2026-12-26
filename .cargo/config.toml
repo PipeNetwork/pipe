@@ -1,0 +1,9 @@
+# Password hashing (Argon2id) is slow on purpose, and far slower still without optimisation: tests
+# that derive a key ran 14 to 20 times longer, and every started `pipe` that opens the secret store
+# paid for it. Only these two crates are optimised in dev and test builds; release builds do not
+# change.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

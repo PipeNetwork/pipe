@@ -224,28 +224,6 @@ fn stream_program_pass_drop_emit_and_map_isolation() {
     }
     ro_full.extend_from_slice(b"k1"); // offset 8
 
-    let code = emit_code(&[
-        // r6 = *(u8*)(r1 + 72)
-        insn(ebpf::LD_B_REG, 6, 1, 72, 0),
-        // if r6 == 'd' (100) goto drop (+6)
-        insn(ebpf::JEQ64_IMM, 6, 0, 6, b'd' as i32),
-        // if r6 == 'e' (101) goto emit (+1)
-        insn(ebpf::JEQ64_IMM, 6, 0, 1, b'e' as i32),
-        // pass: r0 = 0; exit
-        insn(ebpf::MOV64_IMM, 0, 0, 0, 0),
-        insn(ebpf::EXIT, 0, 0, 0, 0),
-        // emit: set_output(0, 3); map_put(8, 2, 0, 3); r0 = 2; exit
-        insn(ebpf::MOV64_IMM, 1, 0, 0, 0),
-        insn(ebpf::MOV64_IMM, 2, 0, 0, 3),
-        insn(ebpf::CALL_IMM, 0, 0, 0, set_out),
-        insn(ebpf::MOV64_IMM, 1, 0, 0, key_off),
-        insn(ebpf::MOV64_IMM, 2, 0, 0, 2),
-        insn(ebpf::MOV64_IMM, 3, 0, 0, 0),
-        insn(ebpf::MOV64_IMM, 4, 0, 0, 3),
-        insn(ebpf::CALL_IMM, 0, 0, 0, map_put),
-        insn(ebpf::MOV64_IMM, 0, 0, 0, 2),
-        insn(ebpf::EXIT, 0, 0, 0, 0),
-    ]);
     // Fix jump offset for 'd' and 'e' cleanly.
     let drop_pc = 13usize;
     let code_fixed = emit_code(&[
@@ -275,7 +253,6 @@ fn stream_program_pass_drop_emit_and_map_isolation() {
         insn(ebpf::MOV64_IMM, 0, 0, 0, 1),
         insn(ebpf::EXIT, 0, 0, 0, 0),
     ]);
-    let _ = code;
     let mut code_final = code_fixed;
     // Patch pc=1 jump target to pc=15 (drop): off = 15 - 2 = 13.
     code_final[8..16].copy_from_slice(&insn(ebpf::JEQ64_IMM, 6, 0, 13, b'd' as i32));
