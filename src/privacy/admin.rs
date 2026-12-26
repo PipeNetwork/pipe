@@ -16,7 +16,10 @@ use pipe_privacy_ring::{
         decode_ring_state_account, decode_root_buffer_account, decode_vault_account,
         program_data_address, ring_state_pda, root_buffer_pda, vault_pda, AdminAction, SigningKey,
     },
-    state::{DepositLimits, SPL_TOKEN_PROGRAM_ID, VERIFIER_MODE_V1_GROTH16_ONLY},
+    state::{
+        DepositLimits, SPL_TOKEN_PROGRAM_ID, VERIFIER_MODE_V1_GROTH16_ONLY,
+        WITHDRAWALS_ONLY_FROM_LEAF,
+    },
     verifier::Groth16VerifyingKey,
 };
 use serde_json::{json, Value};
@@ -537,6 +540,16 @@ async fn audit(args: &AuditArgs, json_flag: bool) -> Result<()> {
         );
     }
 
+    // Early enough to have another ring ready before this one stops taking deposits.
+    check(
+        ring.next_leaf_index < WITHDRAWALS_ONLY_FROM_LEAF / 2,
+        format!(
+            "{} of {} transactions used; after that the ring only pays out. Prepare its successor",
+            ring.next_leaf_index / pipe_privacy_ring::DEFAULT_N_OUT as u64,
+            WITHDRAWALS_ONLY_FROM_LEAF / pipe_privacy_ring::DEFAULT_N_OUT as u64
+        ),
+    );
+
     let mut vaults = Vec::new();
     for (i, mint) in args.mints.iter().enumerate() {
         let vault = decode_vault_account(account(3 + 2 * i, "vault")?)?;
@@ -553,7 +566,7 @@ async fn audit(args: &AuditArgs, json_flag: bool) -> Result<()> {
             ),
         );
         check(
-            vault.total_shielded.checked_sub(vault.total_unshielded) == Some(vault.tracked_balance),
+            vault.total_shielded.wrapping_sub(vault.total_unshielded) == vault.tracked_balance,
             format!("vault {mint}: deposits minus withdrawals is not what it owes"),
         );
         check(
@@ -610,6 +623,9 @@ async fn audit(args: &AuditArgs, json_flag: bool) -> Result<()> {
             "program_upgrade_authority": upgrader_text,
             "vk_sha256": hex::encode(ring.vk_hash),
             "transfers": ring.next_leaf_index / pipe_privacy_ring::DEFAULT_N_OUT as u64,
+            "transfers_until_withdrawals_only":
+                WITHDRAWALS_ONLY_FROM_LEAF.saturating_sub(ring.next_leaf_index)
+                    / pipe_privacy_ring::DEFAULT_N_OUT as u64,
             "vaults": vaults,
             "edges": edges,
         }),
@@ -641,6 +657,8 @@ async fn edge_status(
         .map_err(|_| anyhow!("malformed root"))?;
     let problem = if cap["vk_sha256"].as_str() != Some(hex::encode(vk_hash).as_str()) {
         Some("uses another verifying key")
+    } else if cap["l1_stalled"].as_bool() == Some(true) {
+        Some("sees no new Solana blocks")
     } else if cap["l1_index_current"].as_bool() != Some(true) {
         Some("has not caught up with L1")
     } else if cap["l1_relay_stuck"].as_bool() == Some(true) {

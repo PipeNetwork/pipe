@@ -1,6 +1,6 @@
 use pipe_privacy_ring::{
     solana_l1::*,
-    state::{DepositLimits, TOKEN_2022_PROGRAM_ID},
+    state::{DepositLimits, TOKEN_2022_PROGRAM_ID, WITHDRAWALS_ONLY_FROM_LEAF},
     RingError,
 };
 use pipe_privacy_ring_svm_tests::*;
@@ -144,6 +144,54 @@ fn deposits_are_capped_and_pausable_but_withdrawals_are_not() {
     let w = pause(&ring, &authority, false);
     ring.send(&w).unwrap();
     ring.deposit(8).unwrap();
+}
+
+/// Replace a counter in an account of the program.
+fn set_counter(ring: &mut Ring, key: [u8; 32], at: usize, value: u64) {
+    let mut account = ring.svm.get_account(&Address::from(key)).unwrap();
+    account.data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    ring.svm.set_account(Address::from(key), account).unwrap();
+}
+
+#[test]
+fn a_nearly_full_tree_still_pays_out() {
+    let mut ring = Ring::new(5);
+    let (_, notes) = ring.deposit(64).unwrap();
+    let state = ring_state_pda(&RING).unwrap().0;
+    set_counter(&mut ring, state, 232, WITHDRAWALS_ONLY_FROM_LEAF - 4);
+    // From here on the tree on chain is another one than the test's. The root from before stays
+    // valid, so prove everything against that.
+    let try_it = |ring: &mut Ring, inputs: &[Note], out: &[u64], public, fee, is_deposit| {
+        let (ix, _) = ring.prove(inputs, out, public, fee, is_deposit);
+        let wire = ring.wire(&ix);
+        ring.send(&wire)
+    };
+    try_it(&mut ring, &[], &[8], 8, 0, true).unwrap();
+    assert_eq!(ring.state().next_leaf_index, WITHDRAWALS_ONLY_FROM_LEAF);
+    for (inputs, out, public, fee, is_deposit) in [
+        (&[][..], &[8][..], 8, 0, true),
+        (&[], &[], 0, 0, false), // costs nothing but rent, so anybody could fill the tree with it
+        (&notes, &[64], 0, 0, false),
+        (&notes, &[61], 0, 3, false),
+    ] {
+        let refused = try_it(&mut ring, inputs, out, public, fee, is_deposit);
+        assert_code(refused, RingError::MerkleTreeFull);
+    }
+    try_it(&mut ring, &notes, &[29], 32, 3, false).unwrap();
+    assert_eq!(ring.tokens(&USER), 32);
+}
+
+#[test]
+fn lifetime_totals_may_wrap_around() {
+    let mut ring = Ring::new(6);
+    for at in [176, 184] {
+        set_counter(&mut ring, vault_address(), at, u64::MAX - 10);
+    }
+    let (_, notes) = ring.deposit(32).unwrap();
+    assert_eq!(ring.vault().total_shielded, 21);
+    ring.transact(&notes, &[], 32, 0, false).unwrap();
+    assert_eq!(ring.vault().total_unshielded, 21);
+    assert_eq!(ring.vault().tracked_balance, 0);
 }
 
 #[test]

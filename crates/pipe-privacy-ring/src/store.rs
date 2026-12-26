@@ -490,6 +490,13 @@ pub struct KnownEdge {
     pub nullifier_bucket_cursor: u64,
 }
 
+/// An Edge PoP that payments were sent through, and what it said about itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownHop {
+    pub capability: serde_json::Value,
+    pub fetched_at_unix: u64,
+}
+
 /// What the ring account on L1 said at a finalized slot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RingCheckpoint {
@@ -563,6 +570,9 @@ pub struct ShieldedWalletState {
     /// Edge PoPs this wallet has used, by URL.
     #[serde(default)]
     pub edges: BTreeMap<String, KnownEdge>,
+    /// Mix hops this wallet uses, by URL.
+    #[serde(default)]
+    pub hops: BTreeMap<String, KnownHop>,
     #[serde(default)]
     pub watch_only: bool,
     #[serde(default)]
@@ -630,6 +640,7 @@ impl ShieldedWalletState {
             restore_wait_until_slot: 0,
             synced_commitments_hex: Vec::new(),
             edges: BTreeMap::new(),
+            hops: BTreeMap::new(),
             watch_only: false,
             ivk_encoded: None,
             l1_transfers: Vec::new(),
@@ -658,6 +669,33 @@ impl ShieldedWalletState {
     /// so spends never leak owned leaf indices via `/witness?leaf=N`.
     pub fn build_local_merkle_tree(&self) -> Result<crate::utxo::MerkleTree, StoreError> {
         tree_of(&self.synced_commitments_hex)
+    }
+
+    /// The tree to prove a payment of the notes at `leaves` against, among those whose roots are
+    /// known to be valid.
+    ///
+    /// The root is public. The newest one would tell everybody up to which transfer the payer has
+    /// synced, and the edge that served the sync would recognize the payer. So take the state after
+    /// the last full bucket, which is the same for many wallets, unless a note is newer than that.
+    pub fn spend_anchor(
+        &self,
+        leaves: &[u64],
+    ) -> Result<Option<crate::utxo::MerkleTree>, StoreError> {
+        let all = self.synced_commitments_hex.len();
+        let shared = all - all % crate::NOTE_SYNC_BUCKET_SIZE;
+        for size in [shared, all] {
+            if (size == 0 && all > 0) || leaves.iter().any(|leaf| *leaf >= size as u64) {
+                continue;
+            }
+            let tree = tree_of(&self.synced_commitments_hex[..size])?;
+            if self
+                .known_roots_hex
+                .contains(&hex::encode(tree.root().to_be_bytes()))
+            {
+                return Ok(Some(tree));
+            }
+        }
+        Ok(None)
     }
 
     /// Restore a wallet from backup seed and enforce the Link-or-Wait expiry delay
@@ -940,6 +978,13 @@ impl ShieldedWalletState {
             .any(|p| p.nullifiers_hex.iter().any(|nf| nf == nullifier_hex))
     }
 
+    /// When a payment made at `slot` should expire: up to [`DEFAULT_MAX_EXPIRY_SLOT_DELTA`] later.
+    /// It is public, so all payments made within about a minute get the same.
+    pub fn default_expiry_slot(slot: u64) -> u64 {
+        const GRID: u64 = 150;
+        slot.saturating_add(DEFAULT_MAX_EXPIRY_SLOT_DELTA) / GRID * GRID
+    }
+
     /// Enforce strict `expiry_slot` bounds relative to the observed chain head slot.
     pub fn validate_expiry_slot(
         current_slot: u64,
@@ -1071,6 +1116,39 @@ mod tests {
         assert_eq!((w.notes.len(), w.pending_outputs.len()), (1, 1));
         watching.rewind_to_leaf(1);
         assert_eq!(watching.pending_outputs.len(), 0);
+    }
+
+    #[test]
+    fn what_a_payment_shows_is_the_same_for_many_wallets() {
+        let expiry = ShieldedWalletState::default_expiry_slot;
+        let first = 900_000u64;
+        let same: BTreeSet<u64> = (first..first + 150).map(expiry).collect();
+        assert_eq!(same.len(), 1);
+        for slot in first..first + 400 {
+            assert!((450..=DEFAULT_MAX_EXPIRY_SLOT_DELTA).contains(&(expiry(slot) - slot)));
+        }
+
+        let mut w = ShieldedWalletState::new([1; 32], [2; 32]);
+        let mut tree = crate::utxo::MerkleTree::new();
+        let mut roots = vec![hex::encode(tree.root().to_be_bytes())];
+        for i in 0..136u64 {
+            let cm = crate::field::Fr::from_u64(i + 1);
+            tree.insert(cm).unwrap();
+            w.synced_commitments_hex.push(hex::encode(cm.to_be_bytes()));
+            roots.push(hex::encode(tree.root().to_be_bytes()));
+        }
+        w.known_roots_hex = roots.clone();
+        let anchor = |w: &ShieldedWalletState, leaves: &[u64]| {
+            let tree = w.spend_anchor(leaves).unwrap()?;
+            let root = hex::encode(tree.root().to_be_bytes());
+            roots.iter().position(|r| *r == root)
+        };
+        assert_eq!(anchor(&w, &[3, 127]), Some(128));
+        assert_eq!(anchor(&w, &[3, 128]), Some(136), "the note is newer");
+        w.known_roots_hex.retain(|r| *r != roots[128]);
+        assert_eq!(anchor(&w, &[3]), Some(136), "too old for the program");
+        w.known_roots_hex.clear();
+        assert_eq!(anchor(&w, &[3]), None);
     }
 
     #[test]

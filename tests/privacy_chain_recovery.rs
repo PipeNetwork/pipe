@@ -554,6 +554,42 @@ async fn a_second_solana_node_notices_what_the_first_one_hides() {
     assert_eq!(atoms(&restore("ok", &honest, Some(&liar)).unwrap()), 96);
     assert_eq!(atoms(&restore("both", &honest, Some(&honest)).unwrap()), 96);
 
+    // A node that claims it is much later than it is makes no payment look expired.
+    before.record_pending_spend(PendingSpend {
+        tx_binding_hash_hex: "still possible".into(),
+        nullifiers_hex: vec!["19".repeat(32)],
+        out_commitments_hex: vec!["1a".repeat(32)],
+        expiry_slot: 9_000,
+        submitted_at_unix: 0,
+        amount: 1,
+        asset_hex: String::new(),
+    });
+    before.save_encrypted(&wallet, PASSPHRASE).unwrap();
+    let early = Arc::new(Mutex::new(Chain::new()));
+    {
+        let mut e = early.lock().unwrap();
+        for wire in &chain.lock().unwrap().sent {
+            e.send(wire);
+        }
+        e.slot = 1_000_000;
+    }
+    let (early, check) = (serve(early).await, honest.uri());
+    let sync = ["sync", "--from-l1", "--l1-check-rpc-url", &check];
+    let report = cli(&early).run(&wallet, &sync).unwrap();
+    assert_eq!(report["settled_spends"], json!([]), "{report}");
+    let after = ShieldedWalletState::load_encrypted(&wallet, PASSPHRASE).unwrap();
+    assert_eq!(after.pending_spends.len(), 1);
+    assert_eq!(after.last_synced_slot, 5_000);
+    // On its own nobody contradicts it.
+    let report = cli(&early).run(&wallet, &["sync", "--from-l1"]).unwrap();
+    assert_eq!(report["settled_spends"][0]["landed"], false, "{report}");
+    before.pending_spends.clear();
+
+    // An edge on another computer is not believed without a Solana node.
+    let far = ["sync", "--edge-url", "http://192.0.2.1:6882"];
+    let err = cli(&honest).run_without_solana(&wallet, &far).unwrap_err();
+    assert!(err.contains("--l1-rpc-url"), "{err}");
+
     // The node and an edge together hide that a payment landed. The second node does not let the
     // wallet call it failed.
     before.record_pending_spend(PendingSpend {

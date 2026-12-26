@@ -1077,7 +1077,13 @@ fn test_15_phase2_ceremony_signatures_persistence_and_tamper_detection() {
     assert!(verify_ceremony_transcript(&stripped_pq, &reloaded.vk).is_err());
 
     // Single-party `init_ceremony` (no Phase-1 PTAU) MUST be rejected for production.
-    assert!(pipe_privacy_ring::ceremony::verify_ceremony_for_production(&reloaded, 1).is_err());
+    let srs = {
+        use pipe_privacy_ring::ceremony::init_phase1_ptau;
+        init_phase1_ptau(2, &mut rng, "p1", None).unwrap().0
+    };
+    let refused = pipe_privacy_ring::ceremony::verify_ceremony_for_production(&reloaded, &srs, 1);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("another Phase-1"), "{refused}");
 
     // Swapping pk.ark from another ceremony MUST fail `load_from_dir` and `verify_pk_matches_vk`.
     let dev = devnet_ceremony_bundle();
@@ -1107,7 +1113,7 @@ fn test_23_phase1_ptau_to_phase2_real_groth16_production_ceremony() {
     use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError};
     use pipe_privacy_ring::ceremony::{
         contribute_phase1_ptau, contribute_phase2, init_phase1_ptau,
-        init_phase2_from_ptau_for_circuit, verify_ceremony_for_production,
+        init_phase2_from_ptau_for_circuit, verify_ceremony_for_production_with_circuit,
         verify_phase1_transcript, PowersOfTauSrs,
     };
 
@@ -1176,7 +1182,71 @@ fn test_23_phase1_ptau_to_phase2_real_groth16_production_ceremony() {
     )
     .unwrap();
     contribute_phase2(&mut bundle, &mut rng, "p2-bob", Some((&ed_b, Some(&pq_b)))).unwrap();
-    verify_ceremony_for_production(&bundle, 2).unwrap();
+    let empty = MulCircuit {
+        x: None,
+        y: None,
+        z: None,
+    };
+    let verify = |bundle: &CeremonyKeyBundle, srs: &PowersOfTauSrs, least| {
+        let circuit = empty.clone();
+        verify_ceremony_for_production_with_circuit(bundle, circuit, "mul-test-v1", srs, least)
+            .map_err(|e| e.to_string())
+    };
+    verify(&bundle, &srs, 2).unwrap();
+    assert!(verify(&bundle, &srs, 3)
+        .unwrap_err()
+        .contains("insufficient"));
+
+    // Somebody starts the ceremony from secrets of their own, but names the agreed file. The
+    // others contribute honestly. Those secrets would be enough to forge proofs.
+    let (own_srs, _) = init_phase1_ptau(4, &mut rng, "p1-mallory", None).unwrap();
+    let ed_m = SigningKey::from_bytes(&[0x65u8; 32]);
+    let mallory: Option<(&SigningKey, Option<&[u8; 32]>)> = Some((&ed_m, Some(&pq_a)));
+    let mut forged = init_phase2_from_ptau_for_circuit(
+        empty.clone(),
+        "mul-test-v1",
+        &own_srs,
+        "phase1.ptau",
+        &mut rng,
+        "p2-mallory",
+        mallory,
+    )
+    .unwrap();
+    contribute_phase2(&mut forged, &mut rng, "p2-bob", Some((&ed_b, Some(&pq_b)))).unwrap();
+    verify(&forged, &own_srs, 2).unwrap();
+    let honest_looking = bundle.transcript.clone();
+    assert!(verify(&forged, &srs, 2)
+        .unwrap_err()
+        .contains("another Phase-1"));
+    forged.transcript.phase1_ptau_sha256 = honest_looking.phase1_ptau_sha256.clone();
+    assert!(verify(&forged, &srs, 2).unwrap_err().contains("start from"));
+    // Even a transcript that names it everywhere does not help: the key itself is compared.
+    let mut swapped = forged;
+    swapped.pk.vk.delta_g2 = bundle.pk.vk.delta_g2;
+    swapped.pk.delta_g1 = bundle.pk.delta_g1;
+    swapped.pk.beta_g1 = bundle.pk.beta_g1;
+    swapped.pk.vk.beta_g2 = bundle.pk.vk.beta_g2;
+    swapped.vk = pipe_privacy_ring::groth16::vk_to_wire(&swapped.pk.vk);
+    swapped.vk_sha256 = hex::encode(swapped.vk.hash());
+    swapped.transcript = honest_looking;
+    swapped.transcript.vk_sha256 = swapped.vk_sha256.clone();
+    assert!(verify(&swapped, &srs, 2)
+        .unwrap_err()
+        .contains("not made from"));
+
+    // A wrong point among those divided by delta, and one participant counted twice.
+    let rebuild = |b: &CeremonyKeyBundle| CeremonyKeyBundle {
+        pk: b.pk.clone(),
+        vk: b.vk.clone(),
+        vk_sha256: b.vk_sha256.clone(),
+        transcript: b.transcript.clone(),
+    };
+    let mut bent = rebuild(&bundle);
+    bent.pk.h_query[1] = bent.pk.h_query[0];
+    assert!(verify(&bent, &srs, 2).unwrap_err().contains("h or l"));
+    let mut twice = rebuild(&bundle);
+    contribute_phase2(&mut twice, &mut rng, "p2-carol", Some((&ed_b, Some(&pq_b)))).unwrap();
+    assert!(verify(&twice, &srs, 3).unwrap_err().contains("same key"));
 
     // Real BN254 Groth16 proof generated from PTAU-specialized pk MUST verify on ArkBn254Backend!
     use ark_snark::SNARK as _;

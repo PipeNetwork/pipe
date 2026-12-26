@@ -101,6 +101,57 @@ async fn privacy_cli_ceremony_real_groth16_and_anonymity_guards() {
     assert_eq!(c_vjson["result"]["verified"], true);
     assert_eq!(c_vjson["result"]["contributions"], 2);
 
+    // A signed contribution is listed with the key people can compare.
+    let ceremony = |args: &[&str]| {
+        let out = run_privacy(
+            wallet_dir.path(),
+            &[&["--output", "json", "privacy", "ceremony"], args].concat(),
+        );
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        (out.status.success(), result, out)
+    };
+    let key_dir = tempfile::tempdir().unwrap();
+    let key = key_dir.path().join("key");
+    let key = key.to_str().unwrap();
+    let bob = ["contribute", "--dir", cdir, "--contributor", "bob"];
+    let (ok, first, out) = ceremony(&[&bob[..], &["--signing-key-file", key]].concat());
+    assert!(ok, "{}", String::from_utf8_lossy(&out.stderr));
+    let secret = std::fs::read_to_string(key).unwrap();
+    assert_eq!(hex::decode(secret.trim()).unwrap().len(), 64);
+    let (ok, second, _) = ceremony(&[&bob[..], &["--signing-key-file", key]].concat());
+    assert!(ok);
+    let public = |v: &Value, i: usize| v["result"]["contributors"][i].clone();
+    assert_eq!(public(&first, 1)["ed25519_pubkey"], Value::Null, "alice");
+    assert_eq!(public(&first, 2)["name"], "bob");
+    let bobs = public(&first, 2)["ed25519_pubkey"].clone();
+    assert_eq!(bobs.as_str().unwrap().len(), 64);
+    assert_eq!(
+        public(&second, 3)["ed25519_pubkey"],
+        bobs,
+        "the key is kept"
+    );
+
+    // For production, everybody compares the key with the public file it should come from. Nobody
+    // contributes to one that does not.
+    let ptau = key_dir.path().join("ptau");
+    pipe_privacy_ring::ceremony::init_phase1_ptau(2, &mut rand::rngs::OsRng, "p1", None)
+        .unwrap()
+        .0
+        .save_to_file(&ptau)
+        .unwrap();
+    let ptau = ["--ptau-file", ptau.to_str().unwrap()];
+    let verify = ["verify", "--dir", cdir, "--require-production"];
+    let (ok, _, out) = ceremony(&verify);
+    assert!(!ok && String::from_utf8_lossy(&out.stderr).contains("--ptau-file"));
+    let before = std::fs::read(ceremony_dir.path().join("ceremony_transcript.json")).unwrap();
+    for args in [&verify[..], &bob[..]] {
+        let (ok, result, _) = ceremony(&[args, &ptau[..]].concat());
+        assert!(!ok);
+        assert!(result.to_string().contains("another Phase-1"), "{result}");
+    }
+    let after = std::fs::read(ceremony_dir.path().join("ceremony_transcript.json")).unwrap();
+    assert_eq!(after, before);
+
     let d1 = tempfile::tempdir().unwrap();
     let d2 = tempfile::tempdir().unwrap();
     let d3 = tempfile::tempdir().unwrap();
@@ -133,6 +184,34 @@ async fn privacy_cli_ceremony_real_groth16_and_anonymity_guards() {
     let wallet_bytes = std::fs::read(wallet_dir.path().join("wallet.enc")).unwrap();
     assert_eq!(&wallet_bytes[..8], b"PIPEENC2");
     assert_eq!(wallet_bytes[8], 2);
+
+    // 1a. The seed can be backed up, once per file, and brings back the same wallet.
+    let backup = ceremony_dir.path().join("seed-backup");
+    let backup = backup.to_str().unwrap();
+    let export = ["privacy", "export-seed", "--out", backup];
+    let out = run_privacy(wallet_dir.path(), &export);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    let seed = std::fs::read_to_string(backup).unwrap();
+    assert_eq!(hex::decode(seed.trim()).unwrap().len(), 32);
+    assert!(!err.contains(seed.trim()));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(seed.trim()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(backup).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert!(!run_privacy(wallet_dir.path(), &export).status.success());
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), seed);
+    let restored_dir = tempfile::tempdir().unwrap();
+    let args = ["--output", "json", "privacy", "restore", "--edge-url", &u3];
+    let out = run_privacy(
+        restored_dir.path(),
+        &[&args[..], &["--seed-file", backup]].concat(),
+    );
+    let restored: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(restored["result"]["shielded_address"], addr);
 
     // 2. shield 256 (power of two) directly to hop3 with real BN254 Groth16 proof.
     let shield_out = run_privacy(
@@ -346,6 +425,11 @@ async fn privacy_cli_ceremony_real_groth16_and_anonymity_guards() {
         "send stderr: {}",
         String::from_utf8_lossy(&send_out.stderr)
     );
+    // The wallet had to ask the last hop for its keys just before paying, and says so.
+    let asked_the_last_hop = |out: &std::process::Output| {
+        String::from_utf8_lossy(&out.stderr).contains("sees this computer's address")
+    };
+    assert!(asked_the_last_hop(&send_out));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while hop1.privacy_ring_state().unwrap().forwarded_packets_count() < 1
         || hop2.privacy_ring_state().unwrap().forwarded_packets_count() < 1
@@ -438,6 +522,8 @@ async fn privacy_cli_ceremony_real_groth16_and_anonymity_guards() {
         "unshield stderr: {}",
         String::from_utf8_lossy(&unshield_out.stderr)
     );
+    // This time it knows them from the sync before.
+    assert!(!asked_the_last_hop(&unshield_out));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     while hop3.privacy_ring_state().unwrap().exit_envelopes_count() < 3 {
         assert!(

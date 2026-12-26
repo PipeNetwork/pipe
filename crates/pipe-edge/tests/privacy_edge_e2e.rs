@@ -1164,6 +1164,8 @@ async fn privacy_edge_three_hop_real_groth16_cover_and_l1_sync_submit() {
     assert_eq!(r_staged.status(), reqwest::StatusCode::OK);
     // Tree root MUST NOT advance until L1 confirmation promotes the staged batch.
     assert_eq!(pss.current_root(), initial_staged_root);
+    // Nor is it queued: anybody can make such proofs, and nothing would ever take them out.
+    assert_eq!(pss.pending_batch_len(), 0);
     // Relayer must skip user-funded is_shield=1 envelopes when allow_relayer_funded_shields=false.
     let skipped = pss
         .flush_exit_batch_to_l1(&l1_client, &relayer_key, flush2_ms + 10_000)

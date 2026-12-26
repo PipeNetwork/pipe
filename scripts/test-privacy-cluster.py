@@ -11,7 +11,8 @@ script
   3. kills a validator, and starts it again,
   4. kills an edge, and starts it again,
   5. cuts the cluster in two halves, so that nothing can become final, and joins them again,
-  6. sends transactions that mention the ring's accounts but do nothing (spam).
+  6. sends transactions that mention the ring's accounts but do nothing (spam), after sending as
+     many to other accounts, to tell what the edges suffer from what this machine does.
 
 At the end every atom must be accounted for: the vault holds what the wallets own; every payment
 that was reported as landed arrived exactly once and every other one not at all; wallets restored
@@ -43,6 +44,7 @@ import random
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -331,6 +333,19 @@ class Cluster:
                                               str(self.w / f"edge{i}")],
                                              stdout=log, stderr=subprocess.STDOUT, **opts)
 
+    def edge_lag(self):
+        """Slots that the edges are behind the validators, for each edge that answers."""
+        newest, lag = max(self.finalized(i) for i in self.nodes), []
+        for i, p in self.edges.items():
+            if p.poll() is None:
+                try:
+                    url = f"{self.edge_url(i)}/_pipe/privacy/v1/roots"
+                    with urllib.request.urlopen(url, timeout=2) as r:
+                        lag.append(max(0, newest - json.load(r)["head_slot"]))
+                except (OSError, ValueError):
+                    pass
+        return lag
+
     def audit(self, *extra, rpc=1):
         return self.pipe("admin", "admin", "audit", "--mint", self.mint, "--expect-authority",
                          self.keys["multisig"], "--expect-upgrade-authority",
@@ -400,7 +415,7 @@ class Wallet(threading.Thread):
             self.payments[key][2] = landed
             if landed:
                 # Unknown for payments whose command failed.
-                self.landed.append(self.made_at.get(key, 0))
+                self.landed.append((self.made_at.get(key, 0), time.monotonic()))
 
     def balance(self):
         return self.pipe("balance")["total_atoms"]
@@ -548,21 +563,28 @@ def scenario(c):
                 raise w.crash
 
     def load(name, seconds=None, minimum=1):
-        start = time.monotonic()
+        start, lag = time.monotonic(), []
+
+        def times():
+            """Of payments both made and landed in this phase: those made before prove nothing."""
+            return [end - made for w in wallets for made, end in list(w.landed) if made >= start]
 
         def landed():
-            """Payments both made and landed in this phase: those made before prove nothing."""
-            return sum(made >= start for w in wallets for made in list(w.landed))
+            return len(times())
 
         while time.monotonic() - start < (seconds or c.phase):
             healthy()
-            time.sleep(0.5)
+            lag += c.edge_lag()
+            time.sleep(2)
         # A minimum shows that people can still pay. Give slow machines time to reach it.
         while landed() < minimum and time.monotonic() - start < 6 * c.phase:
             healthy()
             time.sleep(0.5)
         got = landed()
-        say(f"{name}: {got} payments landed in {time.monotonic() - start:.0f} s")
+        say(f"{name}: {got} payments landed in {time.monotonic() - start:.0f} s"
+            + (f", half of them within {statistics.median(times()):.0f} s" if got else "")
+            + (f"; edges behind by {statistics.median(lag):.0f} slots, at most {max(lag)}"
+               if lag else ""))
         if got < minimum:
             c.report_errors()
             raise Failure(f"{name}: payments stopped")
@@ -602,23 +624,28 @@ def scenario(c):
     c.eventually("the cluster finalizes slots again", 240, progress(c.nodes, 10))
     load("after the halves were joined")
 
-    targets = [ring["ring_state_pda"], ring["root_buffer_pda"]]
-    stop_spam, spam = threading.Event(), [0]
+    def spam(name, targets):
+        stop, sent = threading.Event(), []
 
-    def spammer():
-        while not stop_spam.is_set():
-            try:
-                c.sol("transfer", "--no-wait", random.choice(targets), "0.001")
-                spam[0] += 1
-            except (Failure, subprocess.TimeoutExpired):
-                pass
+        def spammer():
+            while not stop.is_set():
+                try:
+                    c.sol("transfer", "--no-wait", random.choice(targets), "0.001")
+                    sent.append(1)
+                except (Failure, subprocess.TimeoutExpired):
+                    pass
 
-    spammers = [threading.Thread(target=spammer, daemon=True) for _ in range(3)]
-    for t in spammers:
-        t.start()
-    load("spam")
-    stop_spam.set()
-    say(f"spam sent: {spam[0]} transactions to {len(targets)} accounts")
+        spammers = [threading.Thread(target=spammer, daemon=True) for _ in range(3)]
+        for t in spammers:
+            t.start()
+        load(name)
+        stop.set()
+        for t in spammers:
+            t.join()
+        say(f"  {len(sent)} transactions sent")
+
+    spam("spam that has nothing to do with the ring", [c.keys["guardian"], c.keys["multisig"]])
+    spam("spam that mentions the ring", [ring["ring_state_pda"], ring["root_buffer_pda"]])
 
     # ---- the books
     say("stop paying and settle")

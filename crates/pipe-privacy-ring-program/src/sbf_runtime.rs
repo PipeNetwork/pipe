@@ -954,6 +954,10 @@ fn handle_transact_inner<R: SolanaRuntime>(
     if data.is_shield == 1 && data.relayer_fee != 0 {
         return Err(RingError::VaultInvariantViolation);
     }
+    let is_withdrawal = data.is_shield == 0 && data.public_delta_amount > 0;
+    if ring.only_withdrawals_left() && !is_withdrawal {
+        return Err(RingError::MerkleTreeFull);
+    }
     let vk = verify_and_load_vk(rt, 1, &ring.vk_hash)?;
 
     // Strict `init`-only deterministic nullifier PDAs checked BEFORE pairing.

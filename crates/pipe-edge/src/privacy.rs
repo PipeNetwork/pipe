@@ -64,7 +64,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const PRIVACY_HTTP_PREFIX: &str = "/_pipe/privacy/v1/";
 pub const PRIVACY_ROOTS_DOMAIN: &[u8] = b"pipe-privacy-roots-v1\n";
@@ -93,6 +93,9 @@ const RELAY_STUCK_SLOTS: u64 = 2 * RESEND_AFTER_SLOTS;
 pub const MAX_ACCEPT_EXPIRY_HORIZON_SLOTS: u64 = 9_000;
 /// After an index/root mismatch, wait this many slots (doubling up to 64x) before rebuilding.
 const REBUILD_BACKOFF_SLOTS: u64 = 150;
+/// This long without a newly finalized slot, and the RPC node (or Solana) counts as stopped. A sync
+/// round may take several seconds when the node is slow or there is much to read.
+const L1_STALLED_AFTER: Duration = Duration::from_secs(30);
 /// Keep nullifiers reserved this long past `expiry_slot`, so confirmation lag cannot free them.
 pub const PENDING_EXPIRY_MARGIN_SLOTS: u64 = 64;
 /// Rounds of asking peers for the ciphertext of a leaf before giving up (direct L1 deposits may
@@ -174,9 +177,7 @@ fn grpc_err(status_code: &str, message: &str) -> Response<BoxBody> {
 /// Build an anonymous privacy HTTP client (`no_proxy`, no redirects, zero Pipe auth headers).
 /// Enforces strict TLS 1.3 post-quantum-only key exchange (`X25519MLKEM768` / `SECP256R1MLKEM768`)
 /// and 256-bit AEAD suites on HTTPS connections unless `PIPE_PRIVACY_ALLOW_CLASSICAL_TLS=1` is set.
-pub fn build_strict_pq_privacy_http_client(
-    timeout: std::time::Duration,
-) -> Result<reqwest::Client, String> {
+pub fn build_strict_pq_privacy_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     let allow_classical = matches!(
         std::env::var("PIPE_PRIVACY_ALLOW_CLASSICAL_TLS")
             .ok()
@@ -350,6 +351,12 @@ pub struct PrivacyCapability {
     /// queue length or timing: those would help link senders to transactions.)
     #[serde(default)]
     pub l1_relay_stuck: bool,
+    /// Nothing new has been finalized for a while, as far as the RPC node used here can tell. What
+    /// is sent through this exit now would probably expire, with the sender's notes reserved until
+    /// then, so wallets choose another one. (Refusing here would not help: the hop before has
+    /// already told the sender that all is well.)
+    #[serde(default)]
+    pub l1_stalled: bool,
     /// What a transfer has to pay to be settled here.
     #[serde(default)]
     pub min_relayer_fees: Vec<MinRelayerFee>,
@@ -493,6 +500,8 @@ struct PrivacyInner {
     l1_caught_up: bool,
     /// The newest slot the RPC node has answered for, and the leaves the ring had then.
     l1_seen: (u64, u64),
+    /// The newest finalized slot the RPC node has named, and when it was first named.
+    l1_finalized: (u64, Instant),
     /// Consecutive index/root mismatches, and the slot before which no rebuild starts.
     l1_mismatches: u32,
     l1_rebuild_not_before: u64,
@@ -1031,7 +1040,7 @@ impl PrivacyEdgeState {
         };
 
         // Strictly anonymous + PQ-only TLS 1.3 hop-forwarding HTTP client.
-        let hop_http = build_strict_pq_privacy_http_client(std::time::Duration::from_secs(10))
+        let hop_http = build_strict_pq_privacy_http_client(Duration::from_secs(10))
             .map_err(|_| PreVerifyError::Attestation("failed to build hop HTTP client"))?;
 
         let state = Self {
@@ -1115,6 +1124,7 @@ impl PrivacyEdgeState {
                 l1_listed_until: None,
                 l1_caught_up: false,
                 l1_seen: (0, 0),
+                l1_finalized: (0, Instant::now()),
                 l1_mismatches: 0,
                 l1_rebuild_not_before: 0,
                 l1_checkpoints: VecDeque::new(),
@@ -1588,7 +1598,13 @@ impl PrivacyEdgeState {
     }
 
     pub fn capability(&self) -> PrivacyCapability {
-        let (cover_packets_absorbed, l1_txs_submitted, l1_index_current, l1_relay_stuck) = {
+        let (
+            cover_packets_absorbed,
+            l1_txs_submitted,
+            l1_index_current,
+            l1_relay_stuck,
+            l1_stalled,
+        ) = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let stuck = g.pending_txs.values().any(|t| {
                 t.first_sent
@@ -1599,6 +1615,7 @@ impl PrivacyEdgeState {
                 g.l1_txs_submitted,
                 g.l1_caught_up,
                 stuck,
+                self.l1_client.is_some() && g.l1_finalized.1.elapsed() > L1_STALLED_AFTER,
             )
         };
         let l1_relayer_pubkey_hex = self
@@ -1634,6 +1651,7 @@ impl PrivacyEdgeState {
             l1_relayer_pubkey_hex,
             l1_index_current,
             l1_relay_stuck,
+            l1_stalled,
             min_relayer_fees: self
                 .l1_config
                 .min_relayer_fees
@@ -1755,7 +1773,14 @@ impl PrivacyEdgeState {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.l1_seen
         };
-        let mut slot = client.get_slot().await?.max(seen_slot);
+        let finalized = client.get_slot().await?;
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if finalized > g.l1_finalized.0 {
+                g.l1_finalized = (finalized, Instant::now());
+            }
+        }
+        let mut slot = finalized.max(seen_slot);
         let (root_pda, _) = root_buffer_pda(&self.ring_program_id).map_err(|e| e.to_string())?;
         let index_tree = self.strict_l1_confirmed_tree.load(Ordering::Relaxed);
 
@@ -2755,7 +2780,16 @@ impl PrivacyEdgeState {
             ));
         }
         let l1_final = self.strict_l1_confirmed_tree.load(Ordering::Relaxed);
-        if is_shield == Some(false) && !self.can_settle_on_l1() {
+        // The relayer never submits a deposit it would have to fund, so such an envelope only
+        // contributes ciphertexts. Everything else is sent to Solana from here.
+        let public_amount = ix
+            .as_ref()
+            .and_then(|ix| Fr::from_be_bytes_canonical(&ix.public_delta_amount)?.to_u64_checked())
+            .unwrap_or(0);
+        let settles_here = is_shield != Some(true)
+            || public_amount == 0
+            || self.allow_relayer_funded_shields.load(Ordering::Relaxed);
+        if ix.is_some() && settles_here && !self.can_settle_on_l1() {
             // Accepting would tell the sender "submitted" for something this PoP can never send.
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2873,19 +2907,11 @@ impl PrivacyEdgeState {
                     ),
                 ));
             }
-            // The relayer never submits a deposit it would have to fund, so such an envelope only
-            // contributes ciphertexts; reserving anything for it would let free-to-make proofs
-            // fill the pending table.
-            let public_amount = Fr::from_be_bytes_canonical(&ix.public_delta_amount)
-                .and_then(|f| f.to_u64_checked())
-                .unwrap_or(0);
-            let settles_here = is_shield != Some(true)
-                || public_amount == 0
-                || self.allow_relayer_funded_shields.load(Ordering::Relaxed);
             // Ciphertexts must be durable before the sender is told the envelope was accepted.
             // (Done before taking the lock: a duplicate journal line is harmless.)
             // The depositor publishes the notes of a deposit that is not settled here, and proofs for
-            // deposits that never happen are free, so those must not fill the disk.
+            // deposits that never happen are free, so those must not fill the disk, the table of
+            // pending transactions or the queue of the relayer.
             if settles_here {
                 self.journal_notes(&notes)
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, 500, e))?;
@@ -2941,7 +2967,9 @@ impl PrivacyEdgeState {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64;
-            batch_window_ms = g.batcher.enqueue(&mut rng, now_ms, l1_env);
+            if settles_here || !l1_final {
+                batch_window_ms = g.batcher.enqueue(&mut rng, now_ms, l1_env);
+            }
             g.exit_envelopes_count = g.exit_envelopes_count.saturating_add(1);
         }
         Ok((
@@ -3064,7 +3092,7 @@ impl PrivacyEdgeState {
                 let bytes = next_packet.as_bytes().to_vec();
                 tokio::spawn(async move {
                     if delay_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                     if let Ok(resp) = state_bg
                         .hop_http
@@ -4576,5 +4604,40 @@ mod settlement_tests {
         assert_eq!(st.current_root(), root_after(&[a, b, c]));
         assert!(st.capability().l1_index_current);
         assert!(st.is_nullifier_spent(&b.nullifiers[0]));
+    }
+
+    #[tokio::test]
+    async fn an_exit_says_when_solana_stands_still() {
+        let mut chain = MockChain::default();
+        chain.transfer(fx(1));
+        let (chain, _server, client) = chain.serve().await;
+        let mut st = edge();
+        st.l1_client = Some(client.clone());
+        let long_ago = || Instant::now().checked_sub(2 * L1_STALLED_AFTER).unwrap();
+        let wait = |st: &PrivacyEdgeState| st.inner.lock().unwrap().l1_finalized.1 = long_ago();
+        assert!(!st.capability().l1_stalled, "it has only just started");
+        wait(&st);
+        assert!(st.capability().l1_stalled, "the node never answered");
+        sync(&st, &client).await;
+        assert!(!st.capability().l1_stalled);
+
+        // The node answers, but with the same slot as before.
+        wait(&st);
+        sync(&st, &client).await;
+        assert!(st.capability().l1_stalled);
+        assert!(st.capability().l1_index_current, "what it serves is right");
+        chain.lock().unwrap().slot += 1;
+        sync(&st, &client).await;
+        assert!(!st.capability().l1_stalled);
+
+        // The node is gone.
+        chain.lock().unwrap().down = true;
+        wait(&st);
+        assert!(st.sync_from_l1_once(&client).await.is_err());
+        assert!(st.capability().l1_stalled);
+
+        // A PoP without a node has nothing that could stand still.
+        st.l1_client = None;
+        assert!(!st.capability().l1_stalled);
     }
 }

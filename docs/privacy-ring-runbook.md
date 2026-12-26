@@ -47,25 +47,37 @@ That must equal the "on-chain hash" the build script printed.
 
 ## Key ceremony
 
-The verifying key is only safe if at least one participant destroyed their randomness. Start from
-a public powers-of-tau file, never without `--ptau-file` on mainnet:
+The verifying key is only safe if at least one participant destroyed their randomness, and if it was
+made from a public powers-of-tau file. Whoever starts from a file of their own can forge proofs
+forever, whatever the others contribute, so everybody checks that against their own copy:
 
 ```sh
-pipe privacy ceremony init --out-dir ceremony --ptau-file FILE.ptau --contributor NAME
-pipe privacy ceremony contribute --dir ceremony --contributor NAME   # each participant, in turn
-pipe privacy ceremony verify --dir ceremony --require-production --min-contributions N
+pipe privacy ceremony init --out-dir ceremony --ptau-file FILE.ptau \
+  --contributor NAME --signing-key-file my-key
+pipe privacy ceremony contribute --dir ceremony --ptau-file FILE.ptau \
+  --contributor NAME --signing-key-file my-key
+pipe privacy ceremony verify --dir ceremony --ptau-file FILE.ptau --require-production \
+  --min-contributions N
 ```
 
-Before the first contribution, agree on the commit and the `.ptau` file and publish both hashes.
-Then, one after the other, every participant:
+`init` is run once and is the first contribution; every other participant runs `contribute`. The
+signing key is made on first use. Keep it until the end.
+
+Before that, agree on the commit and the `.ptau` file and publish both hashes. Then, one after the
+other, every participant:
 
 1. builds `pipe` from that commit on a machine of their own, ideally one that is wiped afterwards;
-2. receives the directory, runs `verify` on it, then `contribute`;
-3. publishes the SHA-256 of every file they pass on, where the others can see it;
-4. sends the directory to the next one, and wipes the machine.
+2. downloads the `.ptau` file from its public source, not from another participant, and compares its
+   hash with the published one;
+3. receives the directory and runs `contribute`, which refuses if the key was not made from that
+   file and this circuit;
+4. publishes, where the others can see it, the public key and transcript hash that were printed next
+   to their name, and the SHA-256 of every file they pass on;
+5. sends the directory to the next one, and wipes the machine, except for the signing key.
 
 At least three participants who would not plot together, not all from one organization. At the end
-each of them runs `verify` again and checks that their own contribution is in the transcript.
+each of them runs `verify` again. It lists all contributions: they compare names, public keys and
+transcript hashes with what everybody published.
 
 Publish the transcript. Any later change to the circuit needs a new ceremony, and a new ring.
 
@@ -127,6 +139,22 @@ forever. The relayer pays for them, usually far more than the fees. The price de
 Solana charges, which changed in 2026: ask the cluster with `solana rent 88`, times four. Set the
 minimum relayer fee to cover it, and alert well before the relayer key runs out of SOL.
 
+## What users need to know
+
+- **Back up the seed** before putting money in: `pipe privacy export-seed --out FILE`, then move the
+  file somewhere offline. If the wallet or its passphrase is lost, only that file brings the money
+  back, and whoever reads it can take the money.
+- **Name a Solana node of your own choice** with `--l1-rpc-url` (or `PIPE_PRIVACY_L1_RPC_URL`), and
+  a second one of another operator with `--l1-check-rpc-url`. The wallet refuses to work with an
+  edge on another computer without the first: that edge could claim that payments landed, or that
+  notes exist.
+- **Sync regularly, not only before paying**, and name the hops once:
+  `pipe privacy sync --hop-url HOP1 --hop-url HOP2`. The wallet then has their keys and need not
+  contact the last hop right before a payment, which would show it who is paying.
+- **The pool hides a payment only among other payments.** While few people use it, or right after a
+  deposit, somebody who watches can guess. The wallet warns when few transfers happened since a note
+  was made. Waiting helps, and so do common amounts.
+
 ## Watch
 
 Run the `admin audit` command above every minute or so. It exits with an error, and says why, if
@@ -171,6 +199,15 @@ Withdrawals and private transfers keep working. Nobody can stop those, on purpos
   transfer, and skips the rest. So it only falls behind while more of them arrive than it can fetch,
   each at a transaction fee. Payments expire at worst; nothing is lost. Raise
   `PIPE_PRIVACY_RPC_CONCURRENCY`, and use RPC nodes that allow more requests per second.
+- **An edge's RPC node has stopped.** After 30 seconds without a new finalized slot the edge says so
+  (`l1_stalled` in `/capability`, and `audit --check-edge`). Wallets then refuse to pay through it
+  as the last hop, before they reserve anything. Payments it accepted just before are delivered if
+  the node returns in time, and expire otherwise. If all edges say this at once, Solana itself has
+  stopped.
+- **The ring is nearly full.** It has room for 2^26 notes, four per transaction. `admin audit` warns
+  when half of the room for payments is used. When three quarters of the tree are full the program
+  refuses deposits and transfers (`MerkleTreeFull`) and accepts only withdrawals, so that everybody
+  can still leave. Launch a new ring well before, and ask users to move.
 - **An edge is gone.** Its users switch with `--edge-url` and `--hop-url`. A wallet accepts an edge
   it has never used only if it can compare the edge's tree with Solana, so they also pass
   `--l1-rpc-url`. Payments that were waiting inside the lost edge expire after about two minutes.

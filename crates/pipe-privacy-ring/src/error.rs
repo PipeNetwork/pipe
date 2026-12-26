@@ -37,7 +37,8 @@ pub enum RingError {
     ReentrancyDetected = 6015,
     /// Unexpected CPI target program (not allowlisted SPL Token / System program).
     InvalidCpiProgram = 6016,
-    /// Depth-26 Merkle tree is completely full (`2^26` leaves).
+    /// The depth-26 Merkle tree is full (`2^26` leaves), or so nearly full that only withdrawals
+    /// are accepted.
     MerkleTreeFull = 6017,
     /// Malformed instruction payload or account slice length.
     InvalidInstructionData = 6018,

@@ -360,5 +360,47 @@ run_mutant \
   "let _ = (derived_owner, owner_var);" \
   pipe-privacy-ring "--test circuit_soundness" the_circuit_accepts_exactly_the_allowed_transfers
 
+run_mutant \
+  "ceremony_key_from_another_phase1" \
+  "crates/pipe-privacy-ring/src/ceremony.rs" \
+  "if !same {" \
+  "if !same && num_constraints == 0 {" \
+  pipe-privacy-ring "--test security_suite" test_23_phase1_ptau_to_phase2_real_groth16_production_ceremony
+
+run_mutant \
+  "ceremony_h_and_l_unchecked" \
+  "crates/pipe-privacy-ring/src/ceremony.rs" \
+  "let pairs = [now.into_affine(), (-before).into_affine()];" \
+  "let pairs = [G1Affine::zero(); 2];" \
+  pipe-privacy-ring "--test security_suite" test_23_phase1_ptau_to_phase2_real_groth16_production_ceremony
+
+run_mutant \
+  "wallet_accepts_notes_beyond_the_tree" \
+  "src/privacy.rs" \
+  "(first..total_leaves).zip(items)" \
+  "(first..).zip(items)" \
+  pipe "--lib" privacy::tests::an_edge_cannot_place_a_note_where_none_is
+
+run_mutant \
+  "edge_chooses_the_expiry" \
+  "src/privacy.rs" \
+  "let now = self.l1_slot.unwrap_or(self.head_slot);" \
+  "let now = self.head_slot;" \
+  pipe "--lib" privacy::tests::an_edge_does_not_choose_when_a_payment_expires
+
+run_mutant \
+  "wallet_believes_one_node_about_the_time" \
+  "src/privacy/chain.rs" \
+  "let slot = check.as_ref().map_or(slot, |at| slot.min(at.slot));" \
+  "" \
+  pipe "--test privacy_chain_recovery" a_second_solana_node_notices_what_the_first_one_hides
+
+run_mutant \
+  "edge_queues_what_it_never_sends" \
+  "crates/pipe-edge/src/privacy.rs" \
+  "if settles_here || !l1_final {" \
+  "if settles_here || l1_final || !l1_final {" \
+  pipe-edge "--test privacy_edge_e2e" privacy_edge_three_hop_real_groth16_cover_and_l1_sync_submit
+
 [ "$KILLED" -gt 0 ] || { echo "no such mutant"; exit 1; }
 echo "=== $KILLED PRIVACY MUTANTS KILLED ==="

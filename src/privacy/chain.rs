@@ -289,7 +289,10 @@ pub async fn sync_from_chain(
         wallet.l1_board_cursor = Some(s.signature.clone());
     }
 
-    // 3. Settle what this wallet was waiting for. L1 was read completely up to `slot`.
+    // 3. Settle what this wallet was waiting for. L1 was read completely up to `slot`, if that is
+    // the slot: a node that names a later one would make payments look expired that can still land.
+    // The other node vouches for its own, up to which it has just confirmed every leaf.
+    let slot = check.as_ref().map_or(slot, |at| slot.min(at.slot));
     if let Some(nsk) = keys.nullifier_sk {
         discovered += wallet.resolve_pending_outputs(nsk, slot) as u64;
     }

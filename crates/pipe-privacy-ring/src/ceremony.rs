@@ -1348,26 +1348,16 @@ pub fn circuit_constraint_stats() -> Result<(usize, usize), CeremonyError> {
     Ok(s)
 }
 
-/// Initialize a Phase-2 Groth16 ceremony from an already-verified Phase-1 Powers-of-Tau SRS
-/// for ANY `ConstraintSynthesizer<ArkFr>`, never touching Phase-1 trapdoors `(τ, α, β)`.
+/// The key that every Phase-2 ceremony for `circuit` on `srs` starts from, with `δ = 1`, and the
+/// number of constraints. No randomness is involved, so anybody can compute it again and compare.
 ///
-/// Matches `ark_groth16::r1cs_to_qap::LibsnarkReduction` bit-for-bit, then immediately applies
-/// the first randomized Phase-2 `δ` contribution.
-#[allow(clippy::too_many_arguments)]
-pub fn init_phase2_from_ptau_for_circuit<
-    C: ConstraintSynthesizer<ArkFr>,
-    R: CryptoRng + RngCore,
->(
+/// Matches `ark_groth16::r1cs_to_qap::LibsnarkReduction` bit-for-bit, never touching the Phase-1
+/// trapdoors `(τ, α, β)`.
+fn specialize_ptau<C: ConstraintSynthesizer<ArkFr>>(
     circuit: C,
-    circuit_id: &str,
     srs: &PowersOfTauSrs,
-    ptau_source: &str,
-    rng: &mut R,
-    contributor_id: &str,
-    optional_signer: Option<(&SigningKey, Option<&[u8; 32]>)>,
-) -> Result<CeremonyKeyBundle, CeremonyError> {
+) -> Result<(ProvingKey<Bn254>, usize), CeremonyError> {
     srs.verify_pairings()?;
-    let ptau_sha = hex::encode(srs.sha256());
 
     let cs = ConstraintSystem::<ArkFr>::new_ref();
     cs.set_optimization_goal(OptimizationGoal::Constraints);
@@ -1471,7 +1461,7 @@ pub fn init_phase2_from_ptau_for_circuit<
     let b_g2_query = G2Projective::normalize_batch(&b_g2_query_p);
     let h_query = G1Projective::normalize_batch(&h_query_p);
 
-    let ark_vk = VerifyingKey::<Bn254> {
+    let vk = VerifyingKey::<Bn254> {
         alpha_g1: srs.alpha_tau_g1[0],
         beta_g2: srs.beta_g2,
         gamma_g2: G2Affine::generator(),
@@ -1479,7 +1469,7 @@ pub fn init_phase2_from_ptau_for_circuit<
         gamma_abc_g1,
     };
     let pk = ProvingKey::<Bn254> {
-        vk: ark_vk.clone(),
+        vk,
         beta_g1: srs.beta_tau_g1[0],
         delta_g1: G1Affine::generator(),
         a_query,
@@ -1488,15 +1478,41 @@ pub fn init_phase2_from_ptau_for_circuit<
         h_query,
         l_query,
     };
+    Ok((pk, num_constraints))
+}
 
-    let vk = vk_to_wire(&ark_vk);
+/// Name of entry 0 of a transcript. The entry's hash covers it, and with it what the ceremony
+/// starts from, so whoever signs a later entry signs that as well.
+fn specialization_id(circuit_id: &str, ptau_sha256_hex: &str) -> String {
+    format!("ptau-specialization:{circuit_id}:{ptau_sha256_hex}")
+}
+
+/// Initialize a Phase-2 Groth16 ceremony from an already-verified Phase-1 Powers-of-Tau SRS
+/// for ANY `ConstraintSynthesizer<ArkFr>`, and apply the first randomized `δ` contribution.
+#[allow(clippy::too_many_arguments)]
+pub fn init_phase2_from_ptau_for_circuit<
+    C: ConstraintSynthesizer<ArkFr>,
+    R: CryptoRng + RngCore,
+>(
+    circuit: C,
+    circuit_id: &str,
+    srs: &PowersOfTauSrs,
+    ptau_source: &str,
+    rng: &mut R,
+    contributor_id: &str,
+    optional_signer: Option<(&SigningKey, Option<&[u8; 32]>)>,
+) -> Result<CeremonyKeyBundle, CeremonyError> {
+    let ptau_sha = hex::encode(srs.sha256());
+    let (pk, num_constraints) = specialize_ptau(circuit, srs)?;
+    let vk = vk_to_wire(&pk.vk);
     let vk_sha256 = hex::encode(vk.hash());
-    let delta_hex = hex::encode(g2_to_eip197(&ark_vk.delta_g2));
+    let delta_hex = hex::encode(g2_to_eip197(&pk.vk.delta_g2));
     let genesis_hash = "00".repeat(32);
     let ts = now_unix();
+    let specialization_id = specialization_id(circuit_id, &ptau_sha);
     let new_hash = contribution_hash(
         0,
-        "ptau-specialization",
+        &specialization_id,
         &genesis_hash,
         &delta_hex,
         &delta_hex,
@@ -1510,13 +1526,13 @@ pub fn init_phase2_from_ptau_for_circuit<
         schema: CEREMONY_SCHEMA.to_string(),
         circuit_id: circuit_id.to_string(),
         num_constraints,
-        num_public_inputs: num_instance - 1,
+        num_public_inputs: pk.vk.gamma_abc_g1.len() - 1,
         vk_sha256: vk_sha256.clone(),
         phase1_ptau_sha256: Some(ptau_sha),
         phase1_source: Some(ptau_source.to_string()),
         contributions: vec![CeremonyContribution {
             index: 0,
-            contributor_id: "ptau-specialization".to_string(),
+            contributor_id: specialization_id,
             prev_transcript_hash: genesis_hash,
             new_transcript_hash: new_hash,
             prev_delta_g2_eip197_hex: delta_hex.clone(),
@@ -1840,16 +1856,110 @@ pub fn verify_ceremony_transcript(
     verify_ceremony_transcript_for_circuit(transcript, final_vk, CIRCUIT_ID_4X4_D26)
 }
 
+/// Whether the bundle was made from this SRS for this circuit, with nothing but `δ` changed since.
+///
+/// The transcript alone cannot show that. Whoever starts a ceremony could begin with `τ, α, β` of
+/// their own, or with a circuit that lacks a rule, name the agreed file in the transcript all the
+/// same, and forge proofs forever: later contributions only protect `δ`. So compute the first key
+/// again and compare.
+fn verify_starting_point<C: ConstraintSynthesizer<ArkFr>>(
+    bundle: &CeremonyKeyBundle,
+    circuit: C,
+    srs: &PowersOfTauSrs,
+) -> Result<(), CeremonyError> {
+    let err = |what| Err(CeremonyError::InvalidTranscript(what));
+    let ptau_sha = hex::encode(srs.sha256());
+    let transcript = &bundle.transcript;
+    if transcript.phase1_ptau_sha256.as_deref() != Some(&ptau_sha) {
+        return err("the ceremony names another Phase-1 file than this one");
+    }
+    let first = &transcript.contributions[0];
+    let one = hex::encode(g2_to_eip197(&G2Affine::generator()));
+    if first.contributor_id != specialization_id(&transcript.circuit_id, &ptau_sha)
+        || first.new_delta_g2_eip197_hex != one
+    {
+        return err("the ceremony does not start from the Phase-1 file");
+    }
+    let (start, num_constraints) = specialize_ptau(circuit, srs)?;
+    let pk = &bundle.pk;
+    let same = pk.vk.alpha_g1 == start.vk.alpha_g1
+        && pk.vk.beta_g2 == start.vk.beta_g2
+        && pk.vk.gamma_g2 == start.vk.gamma_g2
+        && pk.vk.gamma_abc_g1 == start.vk.gamma_abc_g1
+        && pk.beta_g1 == start.beta_g1
+        && pk.a_query == start.a_query
+        && pk.b_g1_query == start.b_g1_query
+        && pk.b_g2_query == start.b_g2_query
+        && pk.h_query.len() == start.h_query.len()
+        && pk.l_query.len() == start.l_query.len()
+        && transcript.num_constraints == num_constraints
+        && transcript.num_public_inputs + 1 == start.vk.gamma_abc_g1.len();
+    if !same {
+        return err("the key was not made from this Phase-1 file and circuit");
+    }
+    // These were divided by δ. Compare random combinations instead of every point.
+    let mut rng = rand::rngs::OsRng;
+    let mut now = G1Projective::zero();
+    let mut before = G1Projective::zero();
+    let divided = pk.h_query.iter().chain(&pk.l_query);
+    for (p, q) in divided.zip(start.h_query.iter().chain(&start.l_query)) {
+        let r = ArkFr::rand(&mut rng);
+        now += *p * r;
+        before += *q * r;
+    }
+    let pairs = [now.into_affine(), (-before).into_affine()];
+    if Bn254::multi_pairing(pairs, [pk.vk.delta_g2, G2Affine::generator()]).0 != Fq12::one() {
+        return err("the key's h or l points do not belong to this Phase-1 file and circuit");
+    }
+    Ok(())
+}
+
+/// Strict production verifier for the ring's circuit, see
+/// [`verify_ceremony_for_production_with_circuit`].
+pub fn verify_ceremony_for_production(
+    bundle: &CeremonyKeyBundle,
+    srs: &PowersOfTauSrs,
+    min_phase2_contributions: usize,
+) -> Result<(), CeremonyError> {
+    verify_ceremony_for_production_with_circuit(
+        bundle,
+        AnonRingCircuit::<DEFAULT_N_IN, DEFAULT_N_OUT>::empty(),
+        CIRCUIT_ID_4X4_D26,
+        srs,
+        min_phase2_contributions,
+    )
+}
+
+/// Before contributing: the same, except for the number and the signatures of the contributions.
+pub fn verify_ceremony_so_far(
+    bundle: &CeremonyKeyBundle,
+    srs: &PowersOfTauSrs,
+) -> Result<(), CeremonyError> {
+    verify_ceremony_transcript(&bundle.transcript, &bundle.vk)?;
+    verify_starting_point(
+        bundle,
+        AnonRingCircuit::<DEFAULT_N_IN, DEFAULT_N_OUT>::empty(),
+        srs,
+    )
+}
+
 /// Strict production verifier enforcing:
 /// 1. `pk` matches `vk` with valid `beta_g1`/`delta_g1` pairings.
 /// 2. Full Phase-2 pairing chain + bound pubkeys verify.
-/// 3. Phase-1 derives from an independent verified Powers-of-Tau SRS (`phase1_ptau_sha256`).
-/// 4. At least `min_phase2_contributions` signed (both Ed25519 AND ML-DSA-65) Phase-2 contributions.
-pub fn verify_ceremony_for_production(
+/// 3. The key was made from `srs`, the independent Phase 1, and `circuit`. The caller must know
+///    that the file `srs` was read from is the agreed one, by its published hash.
+/// 4. At least `min_phase2_contributions` Phase-2 contributions, all signed (both Ed25519 AND
+///    ML-DSA-65), with a key of their own each.
+pub fn verify_ceremony_for_production_with_circuit<C: ConstraintSynthesizer<ArkFr>>(
     bundle: &CeremonyKeyBundle,
+    circuit: C,
+    circuit_id: &str,
+    srs: &PowersOfTauSrs,
     min_phase2_contributions: usize,
 ) -> Result<(), CeremonyError> {
     verify_pk_matches_vk(&bundle.pk, &bundle.vk)?;
+    verify_ceremony_transcript_for_circuit(&bundle.transcript, &bundle.vk, circuit_id)?;
+    verify_starting_point(bundle, circuit, srs)?;
     let neg_g1 = -G1Affine::generator();
     let g2 = G2Affine::generator();
     if Bn254::multi_pairing([bundle.pk.beta_g1, neg_g1], [g2, bundle.pk.vk.beta_g2]).0
@@ -1866,33 +1976,22 @@ pub fn verify_ceremony_for_production(
             "proving key delta_g1/delta_g2 pairing mismatch",
         ));
     }
-    verify_ceremony_transcript_for_circuit(
-        &bundle.transcript,
-        &bundle.vk,
-        &bundle.transcript.circuit_id,
-    )?;
-    if bundle
-        .transcript
-        .phase1_ptau_sha256
-        .as_deref()
-        .unwrap_or("")
-        .len()
-        != 64
-    {
-        return Err(CeremonyError::InvalidTranscript(
-            "production ceremony requires verified Phase-1 PTAU SRS digest",
-        ));
-    }
     let phase2_count = bundle.transcript.contributions.len().saturating_sub(1);
     if phase2_count < min_phase2_contributions {
         return Err(CeremonyError::InvalidTranscript(
             "insufficient Phase-2 contributions for production",
         ));
     }
+    let mut keys = std::collections::HashSet::new();
     for c in &bundle.transcript.contributions[1..] {
         if c.ed25519_sig_hex.is_none() || c.mldsa65_sig_hex.is_none() {
             return Err(CeremonyError::InvalidTranscript(
                 "production Phase-2 contribution missing hybrid Ed25519+ML-DSA-65 signature",
+            ));
+        }
+        if !keys.insert(&c.ed25519_pubkey_hex) {
+            return Err(CeremonyError::InvalidTranscript(
+                "two Phase-2 contributions are signed with the same key",
             ));
         }
     }

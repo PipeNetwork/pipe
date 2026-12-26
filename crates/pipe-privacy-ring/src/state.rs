@@ -57,6 +57,10 @@ pub const TOKEN_2022_PROGRAM_ID: [u8; 32] = [
 ];
 
 /// Verifier lifecycle modes supporting clean post-quantum migration & classical sunset.
+/// From this many leaves on, three quarters of the tree, the program accepts only withdrawals: after
+/// 12.6 million transactions, with room for 4.2 million more.
+pub const WITHDRAWALS_ONLY_FROM_LEAF: u64 = 3 << (MERKLE_DEPTH - 2);
+
 pub const VERIFIER_MODE_V1_GROTH16_ONLY: u8 = 1;
 pub const VERIFIER_MODE_DUAL_MIGRATION: u8 = 2;
 pub const VERIFIER_MODE_V2_PQ_ONLY: u8 = 3;
@@ -670,6 +674,12 @@ impl RingState {
             .ok_or(RingError::InvalidInstructionData)
     }
 
+    /// Whether only withdrawals are accepted: the last quarter of the tree is kept for them. A tree
+    /// that anybody can fill to the end would lock everybody's money in.
+    pub fn only_withdrawals_left(&self) -> bool {
+        self.next_leaf_index >= WITHDRAWALS_ONLY_FROM_LEAF
+    }
+
     pub fn insert_leaf(&mut self, leaf: Fr) -> Result<(u64, Fr), RingError> {
         if self.next_leaf_index >= (1u64 << MERKLE_DEPTH) {
             return Err(RingError::MerkleTreeFull);
@@ -1053,10 +1063,9 @@ impl VaultAccountingState {
                 return Err(RingError::VaultInvariantViolation);
             }
             self.tracked_balance = next_tracked;
-            self.total_shielded = self
-                .total_shielded
-                .checked_add(public_delta_amount)
-                .ok_or(RingError::VaultInvariantViolation)?;
+            // Statistics. Moving the same tokens in and out often enough must not end deposits, so
+            // these wrap around. Their difference stays what the vault owes.
+            self.total_shielded = self.total_shielded.wrapping_add(public_delta_amount);
         } else {
             let expected_out = public_delta_amount
                 .checked_add(relayer_fee)
@@ -1075,10 +1084,7 @@ impl VaultAccountingState {
                 return Err(RingError::VaultInvariantViolation);
             }
             self.tracked_balance = next_tracked;
-            self.total_unshielded = self
-                .total_unshielded
-                .checked_add(expected_out)
-                .ok_or(RingError::VaultInvariantViolation)?;
+            self.total_unshielded = self.total_unshielded.wrapping_add(expected_out);
         }
         Ok(())
     }

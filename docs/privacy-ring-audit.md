@@ -45,13 +45,19 @@ confirm that the deployable program really refuses the last, and Token-2022 vaul
 - Nullifier accounts may have been given SOL before they are created.
 - A wallet decides whether a payment landed (`store.rs`: `reconcile_pending_spends`,
   `settle_at_checkpoint`). Calling a landed payment failed makes the user pay twice.
-- The ceremony's Phase 1 import and its contribution proofs.
+- The ceremony's Phase 1 import, its contribution proofs, and `verify_starting_point`: the first
+  key is computed again and compared, since a transcript can name any Phase 1.
+- What a payment shows on chain could identify the payer: the Merkle root (`spend_anchor`) and the
+  expiry (`default_expiry_slot`) are made the same for many wallets.
 
 ## Known limits
 
 - With one RPC node a wallet believes that node. `--l1-check-rpc-url` adds a second.
+- The tree holds 2^26 notes, about 16.7 million transactions. After three quarters of that the
+  program accepts only withdrawals, and a new ring is needed.
 - Small pools hide little; see the runbook.
-- A wallet's IP address is visible to the edge it uses.
+- A wallet's IP address is visible to the edge it uses, and to its mix hops whenever it syncs. The
+  last hop sees it right before a payment if the wallet has not asked that hop for ten minutes.
 - Groth16 and the BN254 curve are not post-quantum. Note encryption is hybrid.
 - Machine-checked proofs in `lean/` are about a model, not about the Rust code.
 
@@ -65,7 +71,7 @@ cargo test --release -p pipe-privacy-ring              # circuit_soundness, secu
 cargo test --release -p pipe --test privacy_cli_e2e --test privacy_chain_recovery
 cargo test --release -p pipe-edge privacy
 (cd crates/pipe-privacy-ring-program/svm-tests && cargo test)   # the deployable program
-scripts/test-privacy-mutants.sh                        # hours: 35 broken checks, all noticed
+scripts/test-privacy-mutants.sh                        # hours: 41 broken checks, all noticed
 scripts/test-privacy-localnet.sh                       # a launch, on a local validator
 scripts/test-privacy-cluster.py                        # several validators, with failures
 ```
