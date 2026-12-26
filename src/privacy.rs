@@ -252,7 +252,7 @@ pub struct ShieldArgs {
     /// Solana priority fee (micro-lamports/CU) for direct L1 shield submission.
     #[arg(long, default_value_t = 1_000)]
     pub priority_fee_microlamports: u64,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 600).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to 450 to 600 slots ahead, rounded).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -294,7 +294,7 @@ pub struct SendArgs {
     /// Submit the 16384-byte onion packet to the entry Edge PoP `/_pipe/privacy/v1/onion`.
     #[arg(long)]
     pub submit: bool,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 600).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to 450 to 600 slots ahead, rounded).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -345,7 +345,7 @@ pub struct UnshieldArgs {
     /// Submit the 16384-byte onion packet to the entry Edge PoP.
     #[arg(long)]
     pub submit: bool,
-    /// Optional expiry slot bound into tx_binding_hash (defaults to head_slot + 600).
+    /// Optional expiry slot bound into tx_binding_hash (defaults to 450 to 600 slots ahead, rounded).
     #[arg(long)]
     pub expiry_slot: Option<u64>,
     /// Allow expiry slots farther ahead than DEFAULT_MAX_EXPIRY_SLOT_DELTA.
@@ -2178,6 +2178,8 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         };
 
     let binding_hex = hex::encode(tx_binding_hash.to_be_bytes());
+    let out_commitments_hex = commitments_hex(&output_utxos);
+    let payment_id = out_commitments_hex[0].clone();
     // Before broadcasting: keep the change note's opening, whose blinding exists nowhere else, and
     // reserve the inputs. A lost reply or a refusal does not prove that the packet went nowhere,
     // and paying again from other notes could pay twice. The reservation ends at `expiry_slot`.
@@ -2200,7 +2202,7 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
         wallet.record_pending_spend(PendingSpend {
             tx_binding_hash_hex: binding_hex.clone(),
             nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
-            out_commitments_hex: commitments_hex(&output_utxos),
+            out_commitments_hex,
             expiry_slot,
             submitted_at_unix: now_unix_secs(),
             amount: args.amount,
@@ -2245,6 +2247,7 @@ async fn run_send(args: SendArgs, json_flag: bool) -> Result<()> {
             "privacy": privacy,
             "expiry_slot": expiry_slot,
             "envelope_version": envelope_version,
+            "payment_id": payment_id,
             "tx_binding_hash_hex": binding_hex,
             "onion_packet_bytes": onion.as_bytes().len(),
             "submitted": submitted,
@@ -2416,6 +2419,8 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
             .map_err(|e| anyhow!("build v2 onion packet failed: {e}"))?;
 
     let binding_hex = hex::encode(built.tx_binding_hash.to_be_bytes());
+    let out_commitments_hex = commitments_hex(&built.output_utxos);
+    let payment_id = out_commitments_hex[0].clone();
     // Before broadcasting: keep the change note's opening, whose blinding exists nowhere else, and
     // reserve the inputs. A lost reply or a refusal does not prove that the packet went nowhere,
     // and paying again from other notes could pay twice. The reservation ends at `expiry_slot`.
@@ -2439,7 +2444,7 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
         wallet.record_pending_spend(PendingSpend {
             tx_binding_hash_hex: binding_hex.clone(),
             nullifiers_hex: selected.iter().map(|sn| sn.nullifier_hex.clone()).collect(),
-            out_commitments_hex: commitments_hex(&built.output_utxos),
+            out_commitments_hex,
             expiry_slot,
             submitted_at_unix: now_unix_secs(),
             amount: args.amount,
@@ -2485,6 +2490,7 @@ async fn run_unshield(args: UnshieldArgs, json_flag: bool) -> Result<()> {
             "privacy": privacy,
             "expiry_slot": expiry_slot,
             "envelope_version": 2,
+            "payment_id": payment_id,
             "tx_binding_hash_hex": binding_hex,
             "onion_packet_bytes": onion.as_bytes().len(),
             "submitted": submitted,
@@ -2672,10 +2678,7 @@ fn report_settled(spends: &[SettledSpend]) {
         } else {
             "expired without landing; its notes are available again"
         };
-        eprintln!(
-            "payment of {} ({}): {fate}",
-            s.amount, s.tx_binding_hash_hex
-        );
+        eprintln!("payment of {} ({}): {fate}", s.amount, s.payment_id);
     }
 }
 

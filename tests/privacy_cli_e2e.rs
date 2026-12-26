@@ -522,6 +522,15 @@ async fn privacy_cli_ceremony_real_groth16_and_anonymity_guards() {
         "unshield stderr: {}",
         String::from_utf8_lossy(&unshield_out.stderr)
     );
+    // The sync before said that the payment landed, under the name that `send` had given it.
+    let result = |out: &std::process::Output| -> Value {
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["result"].clone()
+    };
+    let settled = &result(&sync2)["settled_spends"][0];
+    assert_eq!(settled["payment_id"], result(&send_out)["payment_id"]);
+    assert_eq!(settled["payment_id"].as_str().unwrap().len(), 64);
+    assert_eq!(settled["landed"], true);
+    assert_ne!(result(&unshield_out)["payment_id"], settled["payment_id"]);
     // This time it knows them from the sync before.
     assert!(!asked_the_last_hop(&unshield_out));
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);

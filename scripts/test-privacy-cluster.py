@@ -387,9 +387,9 @@ class Wallet(threading.Thread):
         self.c, self.name_, self.rng = cluster, f"wallet{number}", random.Random(seed)
         self.seed_hex = self.rng.randbytes(32).hex()
         self.address, self.others, self.quit = None, [], threading.Event()
-        # binding hash -> [recipient or None for a withdrawal, amount, landed (None: open)]
+        # payment id -> [recipient or None for a withdrawal, amount, landed (None: open)]
         self.payments, self.unknown = {}, {}
-        self.made_at = {}  # binding hash -> when the wallet started to make the payment
+        self.made_at = {}  # payment id -> when the wallet started to make the payment
         self.landed, self.errors, self.crash = [], [], None
 
     def pipe(self, *args, **kw):
@@ -404,7 +404,7 @@ class Wallet(threading.Thread):
 
     def book(self, report):
         for s in report["settled_spends"]:
-            key, landed = s["tx_binding_hash_hex"], s["landed"]
+            key, landed = s["payment_id"], s["landed"]
             if key not in self.payments:
                 # The command failed before it named the payment, but had sent it.
                 if s["amount"] not in self.unknown:
@@ -437,8 +437,10 @@ class Wallet(threading.Thread):
         start = time.monotonic()
         try:
             sent = self.pipe(*args)
-            self.made_at[sent["tx_binding_hash_hex"]] = start
-            self.payments[sent["tx_binding_hash_hex"]] = [to, amount, None]
+            key = sent["payment_id"]
+            if key in self.payments:
+                raise BooksWrong(f"{self.name_}: two payments are called {key}")
+            self.made_at[key], self.payments[key] = start, [to, amount, None]
         except (Failure, subprocess.TimeoutExpired) as e:
             # Expected while an edge or its validator is down. It may have been delivered or not.
             self.unknown[amount] = (to, amount)
@@ -676,6 +678,8 @@ def scenario(c):
     say(f"{len(ok)} payments landed, {len(done) - len(ok)} expired, "
         f"{sum(len(w.errors) for w in wallets)} commands failed while something was broken")
     c.report_errors()
+    leaves = wallets[0].pipe("sync", "--edge-url", c.edge_url(1))["local_merkle_leaves"]
+    check("deposits and payments on chain", leaves // 4, 2 * len(wallets) + len(ok))
     for w in wallets:
         def right():
             w.sync()

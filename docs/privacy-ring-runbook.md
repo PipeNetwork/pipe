@@ -63,8 +63,9 @@ pipe privacy ceremony verify --dir ceremony --ptau-file FILE.ptau --require-prod
 `init` is run once and is the first contribution; every other participant runs `contribute`. The
 signing key is made on first use. Keep it until the end.
 
-Before that, agree on the commit and the `.ptau` file and publish both hashes. Then, one after the
-other, every participant:
+Before that, agree on the commit and the `.ptau` file and publish both hashes. The circuit needs
+2^16 powers: take the file for exactly that size, since a larger one only makes every step slower.
+Even so each step takes minutes. Then, one after the other, every participant:
 
 1. builds `pipe` from that commit on a machine of their own, ideally one that is wiped afterwards;
 2. downloads the `.ptau` file from its public source, not from another participant, and compares its
@@ -151,6 +152,8 @@ minimum relayer fee to cover it, and alert well before the relayer key runs out 
 - **Sync regularly, not only before paying**, and name the hops once:
   `pipe privacy sync --hop-url HOP1 --hop-url HOP2`. The wallet then has their keys and need not
   contact the last hop right before a payment, which would show it who is paying.
+- **Compare payments by `payment_id`**, which `send` prints and `sync` repeats when the payment has
+  landed or expired. The `tx_binding_hash_hex` next to it is the same for many payments.
 - **The pool hides a payment only among other payments.** While few people use it, or right after a
   deposit, somebody who watches can guess. The wallet warns when few transfers happened since a note
   was made. Waiting helps, and so do common amounts.

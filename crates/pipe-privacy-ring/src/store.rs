@@ -378,6 +378,17 @@ pub struct PendingSpend {
     pub asset_hex: String,
 }
 
+impl PendingSpend {
+    /// Tells this payment from every other: its first output, which has a random blinding.
+    ///
+    /// `tx_binding_hash` covers only what everybody can see, and payments are made to look alike.
+    /// Many have the same.
+    pub fn payment_id(&self) -> &str {
+        let first = self.out_commitments_hex.first();
+        first.unwrap_or(&self.tx_binding_hash_hex)
+    }
+}
+
 /// Opening of a note this wallet created for itself (a deposit or change output) whose on-chain
 /// leaf index is not known yet.
 ///
@@ -467,6 +478,8 @@ impl L1Transfer {
 /// How a payment this wallet was waiting for ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SettledSpend {
+    /// [`PendingSpend::payment_id`]
+    pub payment_id: String,
     pub tx_binding_hash_hex: String,
     pub amount: u64,
     /// False: it expired, so it can never land and may be made again.
@@ -922,6 +935,7 @@ impl ShieldedWalletState {
                 }
                 if !open {
                     settled.push(SettledSpend {
+                        payment_id: p.payment_id().to_owned(),
                         tx_binding_hash_hex: p.tx_binding_hash_hex.clone(),
                         amount: p.amount,
                         landed,
@@ -1156,7 +1170,7 @@ mod tests {
         let mut w = ShieldedWalletState::new([1; 32], [2; 32]);
         for (tx, expiry_slot) in [("landed", 10), ("expired", 10), ("open", 30)] {
             w.record_pending_spend(PendingSpend {
-                tx_binding_hash_hex: tx.into(),
+                tx_binding_hash_hex: "the same for all".into(),
                 nullifiers_hex: vec![format!("nf-{tx}")],
                 out_commitments_hex: vec![format!("{tx}-1"), format!("{tx}-2")],
                 expiry_slot,
@@ -1172,9 +1186,9 @@ mod tests {
         let settled = w.reconcile_pending_spends(20);
         let fates: Vec<_> = settled
             .iter()
-            .map(|s| (s.tx_binding_hash_hex.as_str(), s.landed))
+            .map(|s| (s.payment_id.as_str(), s.landed))
             .collect();
-        assert_eq!(fates, [("landed", true), ("expired", false)]);
+        assert_eq!(fates, [("landed-1", true), ("expired-1", false)]);
         assert_eq!(w.pending_spends.len(), 1);
         assert!(w.spent_nullifiers_hex.contains("nf-landed"));
     }
