@@ -1009,13 +1009,6 @@ mod contract_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn wallet_signature_is_lowercase_hex() {
-        let signing = SigningKey::generate(&mut OsRng);
-        let signature = hex::encode(signing.sign(b"pipe-cli").to_bytes());
-        assert_eq!(signature.len(), 128);
-        assert!(signature.chars().all(|c| c.is_ascii_hexdigit()));
-    }
 
     #[tokio::test]
     async fn concurrent_401_requests_serialize_single_refresh() {

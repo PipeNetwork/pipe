@@ -16,6 +16,7 @@ const MAX_IPC_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_IPC_CONNS: usize = 16;
 const IPC_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const IPC_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const IPC_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const IPC_CLIENT_FAST_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const IPC_CLIENT_LONG_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -351,6 +352,7 @@ pub struct IpcServer {
     #[cfg(unix)]
     socket_path: PathBuf,
     task: tokio::task::JoinHandle<()>,
+    conn_sem: Arc<Semaphore>,
     shutdown_called: bool,
 }
 
@@ -362,6 +364,7 @@ impl IpcServer {
     pub async fn bind(data_dir: &Path, cmd_tx: mpsc::Sender<IncomingIpcCommand>) -> Result<Self> {
         crate::config::create_private_dir_all(data_dir)?;
         let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
+        let sessions = conn_sem.clone();
 
         #[cfg(unix)]
         {
@@ -410,6 +413,7 @@ impl IpcServer {
             Ok(Self {
                 socket_path: sock_path,
                 task,
+                conn_sem: sessions,
                 shutdown_called: false,
             })
         }
@@ -463,6 +467,7 @@ impl IpcServer {
             });
             Ok(Self {
                 task,
+                conn_sem: sessions,
                 shutdown_called: false,
             })
         }
@@ -482,6 +487,16 @@ impl IpcServer {
 
     pub fn shutdown(mut self) {
         self.shutdown_inner();
+    }
+
+    /// As [`Self::shutdown`], but first lets the open sessions finish: each reply is written by its
+    /// own task, so a daemon that exits right after answering `stop` could end before the answer
+    /// left, and `pipe bt stop` then reported an error for a stop that worked. Bounded, so a client
+    /// that never sends its request cannot hold the exit up.
+    pub async fn shutdown_after_replies(mut self) {
+        self.shutdown_inner();
+        let all = self.conn_sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32);
+        let _ = tokio::time::timeout(IPC_DRAIN_TIMEOUT, all).await;
     }
 }
 
@@ -676,6 +691,37 @@ mod tests {
         }
         responder.await.unwrap();
         server.shutdown();
+    }
+
+    /// The daemon answers `stop` and exits at once: the answer must still arrive.
+    #[cfg(unix)]
+    #[test]
+    fn stop_reply_arrives_although_the_daemon_exits_right_after_it() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        // One thread: the task that writes the reply runs only if the shutdown waits for it.
+        let daemon = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let server = daemon.block_on(IpcServer::bind(dir.path(), tx)).unwrap();
+        let mut client =
+            std::os::unix::net::UnixStream::connect(unix_socket_path(dir.path())).unwrap();
+        let mut request = serde_json::to_vec(&IpcRequest::Stop).unwrap();
+        request.push(b'\n');
+        client.write_all(&request).unwrap();
+        daemon.block_on(async {
+            let cmd = rx.recv().await.unwrap();
+            let _ = cmd.respond.send(IpcResponse::Ok {
+                data: serde_json::json!({"stopping": true}),
+            });
+            server.shutdown_after_replies().await;
+        });
+        drop(daemon);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("stopping"), "no reply: {reply:?}");
     }
 
     #[cfg(unix)]
