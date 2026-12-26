@@ -2951,7 +2951,6 @@ mod tests {
             sack: vec![0b0000_1111, 0, 0, 0],
             payload: Vec::new(),
         };
-        let t0 = Instant::now();
         peer_sock.send_to(&sack_ack.encode(), from).await.unwrap();
 
         let resend = tokio::time::timeout(Duration::from_millis(80), async {
@@ -2966,11 +2965,6 @@ mod tests {
         .await
         .expect("dropped packet must be fast-resent via SACK well before 100ms min RTO");
         assert_eq!(resend.hdr.seq_nr, dropped_seq);
-        assert!(
-            t0.elapsed() < Duration::from_millis(80),
-            "fast resend took {:?}, expected < 80ms",
-            t0.elapsed()
-        );
         utp.shutdown().await;
     }
 }

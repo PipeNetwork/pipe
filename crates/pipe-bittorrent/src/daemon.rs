@@ -1502,7 +1502,8 @@ impl SeederDaemon {
         }
         if self.stop_requested || *term_rx_main.borrow() {
             term_task.abort();
-            ipc_server.shutdown();
+            self.ipc_rx = None;
+            ipc_server.shutdown_after_replies().await;
             self.shutdown().await;
             return Ok(());
         }
@@ -1578,7 +1579,9 @@ impl SeederDaemon {
             });
         }
         term_task.abort();
-        ipc_server.shutdown();
+        // Commands still queued get "daemon closed before replying" instead of silence.
+        self.ipc_rx = None;
+        ipc_server.shutdown_after_replies().await;
         self.shutdown().await;
         Ok(())
     }
@@ -6002,6 +6005,16 @@ mod tests {
         assert_eq!(status["scrub"]["interval_days"], 14);
         assert!(status["scrub"]["running"].is_null());
 
+        async fn fetched_ranges(server: &MockServer) -> Vec<String> {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/blobs/model.gguf")
+                .map(|r| r.headers.get("range").unwrap().to_str().unwrap().to_owned())
+                .collect()
+        }
+        let fetched_before = fetched_ranges(&server).await.len();
+
         // Bit rot in the middle piece: size and mtime unchanged, so the fast-resume snapshot and
         // a restart cannot see it.
         let weight_dir = daemon.resolve_weight_dir(&ih2, &packed.manifest.torrent_name);
@@ -6040,13 +6053,20 @@ mod tests {
             "kept across restarts"
         );
 
-        // The swarm restarted without the damaged piece and fetched only that piece again.
+        // The damaged piece was fetched again, and only that piece.
         let sw = daemon.active_swarms.get(&ih2).unwrap().clone();
         tokio::time::timeout(Duration::from_secs(8), sw.wait_complete())
             .await
             .expect("repair download timed out");
         assert_eq!(fs::read(&gguf).unwrap(), weights);
-        assert_eq!(sw.stats().await.bytes_downloaded, PIECE as u64);
+        // Ask the server, not the swarm's own counter: on a slow disk the running swarm repairs the
+        // piece before its restart, and the restarted one then has nothing left to download.
+        let fetched = fetched_ranges(&server).await.split_off(fetched_before);
+        let damaged = format!("bytes={PIECE}-{}", 2 * PIECE - 1);
+        assert!(
+            !fetched.is_empty() && fetched.iter().all(|range| *range == damaged),
+            "{fetched:?}"
+        );
 
         // Not due again for another interval.
         daemon.reconcile_once().await.unwrap();

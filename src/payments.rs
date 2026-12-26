@@ -597,6 +597,7 @@ mod tests {
     use super::*;
     use crate::config::Profile;
     use ed25519_dalek::SigningKey;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use wiremock::{
         matchers::{header, method, path},
@@ -615,6 +616,34 @@ mod tests {
             .set("owner_wallet", &hex::encode(key.verifying_key().to_bytes()))
             .unwrap();
         client
+    }
+
+    /// Far more than any client here waits: whoever gets this answer has given up before.
+    const TOO_LATE: Duration = Duration::from_secs(30);
+
+    /// Gives up on an answer, but leaves a busy machine time for the quick requests before it.
+    fn impatient() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap()
+    }
+
+    /// The client can give up before the server has read what it sent.
+    async fn arrived(server: &MockServer, suffix: &str) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path().ends_with(suffix))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the request never arrived");
     }
 
     fn fixture(id: Uuid) -> Value {
@@ -675,10 +704,7 @@ mod tests {
         let server = MockServer::start().await;
         let directory = tempfile::tempdir().unwrap();
         let mut first = client(&server, directory.path());
-        first.http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap();
+        first.http = impatient();
         let id = Uuid::new_v4();
         let invoice = fixture(id);
         let journal_path = Journal::open(&first).unwrap().path;
@@ -697,11 +723,12 @@ mod tests {
                 );
                 ResponseTemplate::new(200)
                     .set_body_json(&delayed)
-                    .set_delay(Duration::from_millis(200))
+                    .set_delay(TOO_LATE)
             })
             .mount(&server)
             .await;
         assert!(create(&first, 1_000_000, None, None).await.is_err());
+        arrived(&server, "/wallet-topups").await;
         let data: JournalData = serde_json::from_slice(&fs::read(journal_path).unwrap()).unwrap();
         let key = *data.entries.keys().next().unwrap();
         assert!(data.entries[&key].invoice_id.is_none());
@@ -742,6 +769,7 @@ mod tests {
             .mount(&server)
             .await;
         let journal_path = Journal::open(&client).unwrap().path;
+        let first = AtomicBool::new(true);
         Mock::given(method("POST"))
             .and(path(format!("/v1/payments/wallet-topups/{id}/submit")))
             .respond_with(move |request: &wiremock::Request| {
@@ -754,16 +782,17 @@ mod tests {
                 );
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"invoice_id":id,"state":"confirming"}))
-                    .set_delay(Duration::from_millis(200))
+                    .set_delay(match first.swap(false, Ordering::SeqCst) {
+                        true => TOO_LATE,
+                        false => Duration::ZERO,
+                    })
             })
             .expect(2)
             .mount(&server)
             .await;
-        client.http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap();
+        client.http = impatient();
         assert!(pay(&client, &id.to_string()).await.is_err());
+        arrived(&server, "/submit").await;
         let saved = Journal::open(&client).unwrap().data.submissions[&id].clone();
         client.secrets.delete("wallet_private_key").unwrap();
         client.http = reqwest::Client::new();
@@ -873,6 +902,7 @@ mod tests {
             .unwrap();
         server.reset().await;
         let journal_path = Journal::open(&client).unwrap().path;
+        let first = AtomicBool::new(true);
         Mock::given(method("POST"))
             .and(path("/v1/payments/topups"))
             .and(header("idempotency-key", key))
@@ -885,16 +915,17 @@ mod tests {
                 );
                 ResponseTemplate::new(202)
                     .set_body_json(json!({"invoice_id":id,"state":"confirming"}))
-                    .set_delay(Duration::from_millis(200))
+                    .set_delay(match first.swap(false, Ordering::SeqCst) {
+                        true => TOO_LATE,
+                        false => Duration::ZERO,
+                    })
             })
             .expect(2)
             .mount(&server)
             .await;
-        client.http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap();
+        client.http = impatient();
         assert!(submit_x402(&client, key, &file).await.is_err());
+        arrived(&server, "/topups").await;
         // Both file representations must replay the exact durable header.
         let encoded = STANDARD.encode(serde_json::to_vec(&payload).unwrap());
         crate::keyring::atomic_private_write(&file, encoded.as_bytes()).unwrap();

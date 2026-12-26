@@ -280,8 +280,9 @@ async fn spawn_signed_origin_server(
     (addr, task)
 }
 
-/// Transparent TCP proxy adding deterministic synthetic RTT during the initial probe window
-/// so multi-node racing tests are 100% immune to CI VM scheduling jitter across OSes.
+/// Transparent TCP proxy that delays everything the client sends, so the node behind it always
+/// loses the startup race. It must not stop after a while: on a busy machine the TLS handshake
+/// alone can take longer than that, and the node would then look as fast as the other one.
 async fn spawn_delayed_tcp_proxy(
     target: SocketAddr,
     rtt_delay: Duration,
@@ -298,16 +299,13 @@ async fn spawn_delayed_tcp_proxy(
                 let _ = outbound.set_nodelay(true);
                 let (mut ri, mut wi) = inbound.split();
                 let (mut ro, mut wo) = outbound.split();
-                let start = Instant::now();
                 let c2s = async {
                     let mut buf = [0u8; 16 * 1024];
                     while let Ok(n) = tokio::io::AsyncReadExt::read(&mut ri, &mut buf).await {
                         if n == 0 {
                             break;
                         }
-                        if start.elapsed() < Duration::from_millis(600) {
-                            tokio::time::sleep(rtt_delay).await;
-                        }
+                        tokio::time::sleep(rtt_delay).await;
                         if tokio::io::AsyncWriteExt::write_all(&mut wo, &buf[..n])
                             .await
                             .is_err()
@@ -926,7 +924,7 @@ async fn e2e_rogue_tampered_frame_and_censored_seq_gap_trigger_instant_hot_failo
     )
     .await;
     let (honest_proxy_addr, _honest_proxy_task) =
-        spawn_delayed_tcp_proxy(honest_node.local_addr(), Duration::from_millis(80)).await;
+        spawn_delayed_tcp_proxy(honest_node.local_addr(), Duration::from_millis(150)).await;
     let honest_port = honest_proxy_addr.port();
 
     for (case_name, tamper_sig) in [("tampered_origin_sig", true), ("censored_seq_gap", false)] {

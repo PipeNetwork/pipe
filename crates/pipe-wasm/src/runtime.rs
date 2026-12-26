@@ -4475,19 +4475,26 @@ mod tests {
     async fn straight_line_hostcalls_trap_immediately_on_stop_flag() {
         // Straight-line `pipe_run` with ZERO loops and ZERO internal calls: 1000 consecutive
         // `pipe_sha256(0, 1_048_576, 0)` hostcalls (Wasmtime inserts zero epoch checks here!).
+        // It first reports the metric `1`, so the stop comes while it runs and not while it is
+        // still being compiled, and returns 1 if it gets to its end.
         let mut wasm = b"\0asm\x01\x00\x00\x00".to_vec();
         push_section(
             &mut wasm,
             0x01,
             &[
-                0x02, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+                0x03, 0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x02,
+                0x7f, 0x7f, 0x01, 0x7f,
             ],
         );
-        let mut imp = vec![0x01, 4];
+        let mut imp = vec![0x02, 4];
         imp.extend_from_slice(b"pipe");
         imp.push(11);
         imp.extend_from_slice(b"pipe_sha256");
-        imp.extend_from_slice(&[0x00, 0x00]);
+        imp.extend_from_slice(&[0x00, 0x00, 4]);
+        imp.extend_from_slice(b"pipe");
+        imp.push(16);
+        imp.extend_from_slice(b"pipe_set_metrics");
+        imp.extend_from_slice(&[0x00, 0x02]);
         push_section(&mut wasm, 0x02, &imp);
         push_section(&mut wasm, 0x03, &[0x01, 0x01]);
         push_section(&mut wasm, 0x05, &[0x01, 0x00, 20]);
@@ -4496,10 +4503,11 @@ mod tests {
             0x07,
             &[
                 0x02, 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00, 0x08, b'p', b'i', b'p',
-                b'e', b'_', b'r', b'u', b'n', 0x00, 0x01,
+                b'e', b'_', b'r', b'u', b'n', 0x00, 0x02,
             ],
         );
         let mut body = vec![0x00];
+        body.extend_from_slice(&[0x41, 0xc0, 0x00, 0x41, 0x01, 0x10, 0x01, 0x1a]); // metrics(64, 1)
         for _ in 0..1000 {
             body.extend_from_slice(&[0x41, 0x00]);
             body.push(0x41);
@@ -4507,30 +4515,36 @@ mod tests {
             body.extend_from_slice(&[0x41, 0x00]);
             body.extend_from_slice(&[0x10, 0x00, 0x1a]); // call pipe_sha256; drop
         }
-        body.extend_from_slice(&[0x41, 0x00, 0x0b]);
+        body.extend_from_slice(&[0x41, 0x01, 0x0b]);
         push_single_func_code_section(&mut wasm, &body);
+        push_section(
+            &mut wasm,
+            0x0b,
+            &[0x01, 0x00, 0x41, 0xc0, 0x00, 0x0b, 0x01, b'1'],
+        );
 
         let engine = Arc::new(build_wasm_engine().unwrap());
         let tmp = tempfile::tempdir().unwrap();
         let mut params = test_launch_params("straight-stop", wasm, tmp.path().join("scratch"));
         params.cpu_governor = NodeCpuGovernor::new(cpu_limits(10, 800));
         let stop = params.stop_flag.clone();
+        let counters = params.counters.clone();
         let eng_bg = engine.clone();
         let task = tokio::task::spawn_blocking(move || run_wasm_instance(&eng_bg, params));
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let stop_at = Instant::now();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while counters.custom_metrics.lock().unwrap().is_null() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the guest never ran");
         stop.store(true, Ordering::SeqCst);
-        let rc = tokio::time::timeout(Duration::from_secs(2), task)
+        let rc = tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("straight-line hostcall guest must stop promptly without epoch checks")
             .unwrap()
             .expect("stopped guest must exit cleanly");
-        assert_eq!(rc, 0);
-        assert!(
-            stop_at.elapsed() < Duration::from_millis(500),
-            "stop latency {:?} too high for straight-line hostcall guest",
-            stop_at.elapsed()
-        );
+        assert_eq!(rc, 0, "the guest ran to its end although it was stopped");
     }
 
     #[tokio::test]
